@@ -4,6 +4,7 @@
 
 #define TWEAK_ELF_MAG0 0x7F
 #define TWEAK_PT_LOAD 1u
+#define TWEAK_PT_DYNAMIC 2u
 #define TWEAK_PT_INTERP 3u
 #define TWEAK_PF_X 1u
 #define TWEAK_PF_W 2u

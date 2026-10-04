@@ -43,13 +43,21 @@ is still required. It is printed before any user process starts.
 | `syscall: pid=2` | `m1-worker` entered it too |
 | `sched: preempt` | The PIT switched user processes without a yield |
 | `proc: exit` | One process exited through `TWEAK_SYS_EXIT` |
-| `proc: fault` | A user page fault was contained |
+| `proc: fault` | A user fault was contained |
+| `vec=6` | `m1-ud` took `#UD` and the kernel continued |
+| `ud: enter` | That program ran in user mode before the opcode fault |
 | `init: mapped` | Init mapped anonymous memory through a handle and wrote it |
-| `M1_OK TweakKernel 0.2.0-m1` | All of the above had already happened |
+| `M1_OK TweakKernel 0.2.0-m1` | Ring 3, two syscalls, a preempt, an exit, and a fault had already happened |
 
-Host tests cover handle rejection, scheduler skip of dead/fault states,
-user-span checks, ELF rejection of a kernel virtual address, and the syscall
-number check. They do not replace the QEMU markers.
+`fault: leaked` and `ud: leaked` must not appear. Those strings sit after the
+faulting instruction.
+
+Host tests cover non-canonical spans, W^X, the SYSRET resume predicate,
+contained vectors versus NMI and double fault, generational handles (stale
+id, other table, kernel pointer), scheduler rejection of two `RUNNING` slots,
+map rollback when the handle is not installed, and ELF rejection of `ET_DYN`,
+overlap, write+execute, and a non-executable entry. They do not replace the
+QEMU markers. M1 is not frozen.
 
 
 Host tests cover the handoff magic, virtual-address split, UEFI descriptor

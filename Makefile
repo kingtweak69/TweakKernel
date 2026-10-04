@@ -96,8 +96,10 @@ $(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h 
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
-$(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf scripts/embed_user.py
-	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf
+$(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
+		$(BUILD)/user/ud.elf scripts/embed_user.py
+	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
+		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)

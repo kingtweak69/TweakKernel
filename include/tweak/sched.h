@@ -10,5 +10,7 @@ enum {
     PROC_FAULT = 4
 };
 
-/* Next runnable slot after cur, wrapping. Returns -1 if none. May return cur. */
+/* 0 when every state is known and at most one slot is RUNNING. */
+int sched_check(const u8 *state, int count);
+/* Next runnable slot after cur, wrapping. Returns -1 if none or the table is invalid. */
 int sched_pick(const u8 *state, int count, int cur);

@@ -2,10 +2,12 @@
 #include "tweak/layout.h"
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
+#include "tweak/userva.h"
 
 static u64 *g_pml4;
 static u64 g_pml4_phys;
 static int g_use_hhdm;
+static int g_nxe;
 
 static u64 *phys_ptr(u64 phys) {
     if (g_use_hhdm) {
@@ -52,6 +54,64 @@ void arch_paging_use_hhdm(void) {
     g_pml4 = phys_ptr(g_pml4_phys);
 }
 
+static u64 leaf_flags(u64 flags) {
+    if (g_nxe && (flags & TWEAK_VMM_WRITE)) {
+        flags |= TWEAK_VMM_NX;
+    }
+    return flags;
+}
+
+static void nx_writable(u64 *entry) {
+    if ((*entry & TWEAK_VMM_PRESENT) == 0) {
+        return;
+    }
+    if (*entry & TWEAK_VMM_WRITE) {
+        *entry |= TWEAK_VMM_NX;
+    }
+}
+
+void arch_paging_apply_nx(void) {
+    if (!g_use_hhdm || g_pml4 == 0) {
+        panic("NX retrofit before the higher-half map");
+    }
+    g_nxe = 1;
+    for (int i4 = 256; i4 < 512; i4++) {
+        u64 e4 = g_pml4[i4];
+        if ((e4 & TWEAK_VMM_PRESENT) == 0 || (e4 & TWEAK_VMM_PS)) {
+            continue;
+        }
+        u64 *pdpt = phys_ptr(e4 & 0x000FFFFFFFFFF000ULL);
+        for (int i3 = 0; i3 < 512; i3++) {
+            u64 e3 = pdpt[i3];
+            if ((e3 & TWEAK_VMM_PRESENT) == 0) {
+                continue;
+            }
+            if (e3 & TWEAK_VMM_PS) {
+                nx_writable(&pdpt[i3]);
+                continue;
+            }
+            u64 *pd = phys_ptr(e3 & 0x000FFFFFFFFFF000ULL);
+            for (int i2 = 0; i2 < 512; i2++) {
+                u64 e2 = pd[i2];
+                if ((e2 & TWEAK_VMM_PRESENT) == 0) {
+                    continue;
+                }
+                if (e2 & TWEAK_VMM_PS) {
+                    nx_writable(&pd[i2]);
+                    continue;
+                }
+                u64 *pt = phys_ptr(e2 & 0x000FFFFFFFFFF000ULL);
+                for (int i1 = 0; i1 < 512; i1++) {
+                    nx_writable(&pt[i1]);
+                }
+            }
+        }
+    }
+    u64 cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    __asm__ volatile("mov %0, %%cr3" ::"r"(cr3) : "memory");
+}
+
 int arch_map2m(u64 virt, u64 phys, u64 flags) {
     if (((virt | phys) & ((1ULL << 21) - 1)) != 0 || g_pml4 == 0) {
         return -1;
@@ -70,7 +130,7 @@ int arch_map2m(u64 virt, u64 phys, u64 flags) {
     if ((pd[i2] & TWEAK_VMM_PRESENT) && (pd[i2] & TWEAK_VMM_PS) == 0) {
         return -1;
     }
-    pd[i2] = (phys & ~((1ULL << 21) - 1)) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT | TWEAK_VMM_PS;
+    pd[i2] = (phys & ~((1ULL << 21) - 1)) | (leaf_flags(flags) & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT | TWEAK_VMM_PS;
     invlpg(virt);
     return 0;
 }
@@ -95,7 +155,7 @@ int arch_map4k(u64 virt, u64 phys, u64 flags) {
     if (next_table(&pd[i2], &pt) != 0) {
         return -1;
     }
-    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
+    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (leaf_flags(flags) & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
     invlpg(virt);
     return 0;
 }
@@ -212,7 +272,10 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     if (((virt | phys) & 0xFFF) != 0 || !g_use_hhdm) {
         return -1;
     }
-    if (virt >= TWEAK_USER_LIMIT) {
+    if (virt >= TWEAK_USER_LIMIT || (flags & TWEAK_VMM_USER) == 0) {
+        return -1;
+    }
+    if ((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) == 0) {
         return -1;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -237,25 +300,87 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     return 0;
 }
 
+int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {
+    if (!g_use_hhdm || (virt & 0xFFF) != 0 || virt >= TWEAK_USER_LIMIT) {
+        return -1;
+    }
+    u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
+    u64 i4 = (virt >> 39) & 0x1FF;
+    u64 i3 = (virt >> 30) & 0x1FF;
+    u64 i2 = (virt >> 21) & 0x1FF;
+    u64 i1 = (virt >> 12) & 0x1FF;
+    u64 e4 = root[i4];
+    if ((e4 & TWEAK_VMM_PRESENT) == 0 || (e4 & TWEAK_VMM_PS)) {
+        return -1;
+    }
+    u64 *pdpt = phys_ptr(e4 & 0x000FFFFFFFFFF000ULL);
+    u64 e3 = pdpt[i3];
+    if ((e3 & TWEAK_VMM_PRESENT) == 0 || (e3 & TWEAK_VMM_PS)) {
+        return -1;
+    }
+    u64 *pd = phys_ptr(e3 & 0x000FFFFFFFFFF000ULL);
+    u64 e2 = pd[i2];
+    if ((e2 & TWEAK_VMM_PRESENT) == 0 || (e2 & TWEAK_VMM_PS)) {
+        return -1;
+    }
+    u64 *pt = phys_ptr(e2 & 0x000FFFFFFFFFF000ULL);
+    u64 e1 = pt[i1];
+    if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
+        return -1;
+    }
+    u64 phys = e1 & 0x000FFFFFFFFFF000ULL;
+    pt[i1] = 0;
+    invlpg(virt);
+    if (phys_out) {
+        *phys_out = phys;
+    }
+    return 0;
+}
+
+static void capture_levels(u64 pml4_phys, u64 virt, u64 *e4, u64 *e3, u64 *e2, u64 *e1) {
+    *e4 = 0;
+    *e3 = 0;
+    *e2 = 0;
+    *e1 = 0;
+    if (!g_use_hhdm) {
+        return;
+    }
+    u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
+    u64 i4 = (virt >> 39) & 0x1FF;
+    u64 i3 = (virt >> 30) & 0x1FF;
+    u64 i2 = (virt >> 21) & 0x1FF;
+    u64 i1 = (virt >> 12) & 0x1FF;
+    *e4 = root[i4];
+    if ((*e4 & TWEAK_VMM_PRESENT) == 0 || (*e4 & TWEAK_VMM_PS)) {
+        return;
+    }
+    u64 *pdpt = phys_ptr(*e4 & 0x000FFFFFFFFFF000ULL);
+    *e3 = pdpt[i3];
+    if ((*e3 & TWEAK_VMM_PRESENT) == 0 || (*e3 & TWEAK_VMM_PS)) {
+        return;
+    }
+    u64 *pd = phys_ptr(*e3 & 0x000FFFFFFFFFF000ULL);
+    *e2 = pd[i2];
+    if ((*e2 & TWEAK_VMM_PRESENT) == 0 || (*e2 & TWEAK_VMM_PS)) {
+        return;
+    }
+    u64 *pt = phys_ptr(*e2 & 0x000FFFFFFFFFF000ULL);
+    *e1 = pt[i1];
+}
+
 int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write) {
-    if (len == 0 || !g_use_hhdm) {
+    if (user_span_ok(virt, len) != 0 || !g_use_hhdm) {
         return -1;
     }
     u64 addr = virt;
     u64 end = virt + len;
-    if (end < virt) {
-        return -1;
-    }
     while (addr < end) {
-        u64 got = 0;
-        u64 flags = 0;
-        if (translate_root(pml4_phys, addr, &got, &flags) != 0) {
-            return -1;
-        }
-        if ((flags & TWEAK_VMM_PRESENT) == 0 || (flags & TWEAK_VMM_USER) == 0 || (flags & TWEAK_VMM_PS)) {
-            return -1;
-        }
-        if (write && (flags & TWEAK_VMM_WRITE) == 0) {
+        u64 e4 = 0;
+        u64 e3 = 0;
+        u64 e2 = 0;
+        u64 e1 = 0;
+        capture_levels(pml4_phys, addr, &e4, &e3, &e2, &e1);
+        if (user_pte_chain_ok(e4, e3, e2, e1, write) != 0) {
             return -1;
         }
         u64 next = (addr + TWEAK_PAGE_SIZE) & ~0xFFFULL;

@@ -27,6 +27,7 @@ void arch_syscall_init(void) {
     u64 efer = rdmsr(MSR_EFER);
     efer |= 1ULL | (1ULL << 11);
     wrmsr(MSR_EFER, efer);
+    arch_paging_apply_nx();
     wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
     /* TF IF DF NT AC. IF stays set in the saved user RFLAGS, not in the kernel window. */

@@ -14,6 +14,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static int g_failed;
 static int g_passed;
@@ -134,11 +135,64 @@ static void test_elf(const char *path) {
     free(buf);
 }
 
-static void test_m1(void) {
+static void put_u16(u8 *p, u16 v) {
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+}
+
+static void put_u32(u8 *p, u32 v) {
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+    p[2] = (u8)(v >> 16);
+    p[3] = (u8)(v >> 24);
+}
+
+static void put_u64(u8 *p, u64 v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (u8)(v >> (8 * i));
+    }
+}
+
+static void elf_hdr(u8 *b, u16 type, u64 entry, u16 phnum) {
+    tweak_memset(b, 0, 256);
+    b[0] = 0x7F;
+    b[1] = 'E';
+    b[2] = 'L';
+    b[3] = 'F';
+    b[4] = 2;
+    b[5] = 1;
+    put_u16(b + 16, type);
+    put_u16(b + 18, TWEAK_EM_X86_64);
+    put_u64(b + 24, entry);
+    put_u64(b + 32, 64);
+    put_u16(b + 52, 64);
+    put_u16(b + 54, 56);
+    put_u16(b + 56, phnum);
+}
+
+static void elf_phdr(u8 *b, int index, u32 type, u32 flags, u64 vaddr, u64 memsz) {
+    u8 *p = b + 64 + index * 56;
+    put_u32(p + 0, type);
+    put_u32(p + 4, flags);
+    put_u64(p + 8, 0);
+    put_u64(p + 16, vaddr);
+    put_u64(p + 32, 1);
+    put_u64(p + 40, memsz);
+    put_u64(p + 48, 0x1000);
+}
+
+static void test_m1(const char *kernel_elf) {
+    expect(user_canonical(0x400000) && !user_canonical(0x0000800000000000ULL), "user canonical");
     expect(user_span_ok(0x400000, 16) == 0, "user span image");
     expect(user_span_ok(0xFFFFFFFF80000000ULL, 16) != 0, "user span rejects kernel");
+    expect(user_span_ok(0x0000800000000000ULL, 16) != 0, "user span rejects noncanonical");
     expect(user_span_ok(0x7FFFFFFFFFFFFFF0ULL, 32) != 0, "user span rejects wrap");
+    expect(user_span_ok(0x00007FFFFFFFFFFFULL, 2) != 0, "user span rejects past canonical");
+    expect(user_span_ok(0x00007FFFFFFFFFFFULL, 1) == 0, "user span last canonical byte");
     expect(user_span_ok(0x400000, 0) != 0, "user span rejects empty");
+    u64 pages = 0;
+    expect(user_span_pages(0x400FF0, 32, &pages) == 0 && pages == 2, "user span two pages");
+    expect(user_span_pages(0xFFFFFFFF80000000ULL, 16, &pages) != 0, "user span pages reject kernel");
 
     u64 flags = 0;
     expect(user_pte_flags(TWEAK_PF_R | TWEAK_PF_X, &flags) == 0, "pte exec");
@@ -146,59 +200,167 @@ static void test_m1(void) {
            "pte exec bits");
     expect(user_pte_flags(TWEAK_PF_R | TWEAK_PF_W, &flags) == 0, "pte write");
     expect((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) && (flags & TWEAK_VMM_USER), "pte write bits");
+    expect(user_pte_flags(TWEAK_PF_R | TWEAK_PF_W | TWEAK_PF_X, &flags) != 0, "pte rejects write+exec");
     expect(user_pte_flags(0, &flags) != 0, "pte empty rejected");
+
+    u64 parent = TWEAK_VMM_PRESENT | TWEAK_VMM_USER | TWEAK_VMM_WRITE;
+    u64 data = parent | TWEAK_VMM_NX;
+    u64 code = TWEAK_VMM_PRESENT | TWEAK_VMM_USER;
+    expect(user_pte_chain_ok(parent, parent, parent, data, 1) == 0, "user chain data");
+    expect(user_pte_chain_ok(parent, parent, parent, code, 0) == 0, "user chain read code");
+    expect(user_pte_chain_ok(parent, parent, parent, code, 1) != 0, "user chain write code");
+    expect(user_pte_chain_ok(parent & ~TWEAK_VMM_USER, parent, parent, data, 0) != 0, "user chain parent kernel");
+    expect(user_pte_chain_ok(parent, parent, parent | TWEAK_VMM_PS, data, 0) != 0, "user chain huge page");
+    expect(user_pte_chain_ok(parent, parent, parent & ~TWEAK_VMM_WRITE, data, 1) != 0, "user chain parent not writable");
+
+    expect(user_resume_sysret_ok(0x400000, 0x202, TWEAK_USER_CS) == 1, "sysret canonical");
+    expect(user_resume_sysret_ok(0x00007FFFFFFFFFFFULL, 0x202, TWEAK_USER_CS) == 1, "sysret last canonical");
+    expect(user_resume_sysret_ok(0x0000800000000000ULL, 0x202, TWEAK_USER_CS) == 0, "sysret noncanonical");
+    expect(user_resume_sysret_ok(0xFFFFFFFF80000000ULL, 0x202, TWEAK_USER_CS) == 0, "sysret kernel rip");
+    expect(user_resume_sysret_ok(0x400000, 0x202, TWEAK_KERNEL_CS) == 0, "sysret kernel cs");
+    expect(user_resume_sysret_ok(0x400000, 0x202 | (3ULL << 12), TWEAK_USER_CS) == 0, "sysret iopl");
+    expect(user_resume_sysret_ok(0x400000, 0x202 | (1ULL << 17), TWEAK_USER_CS) == 0, "sysret vm");
+    expect(user_resume_sysret_ok(0x400000, 0x202 | (1ULL << 14), TWEAK_USER_CS) == 0, "sysret nt");
+    expect(user_resume_sysret_ok(0x400000, 0x200, TWEAK_USER_CS) == 0, "sysret reserved flag");
+
+    expect(user_fault_contained(14, TWEAK_USER_CS) == 1, "contain page fault");
+    expect(user_fault_contained(13, TWEAK_USER_CS) == 1, "contain general protection");
+    expect(user_fault_contained(6, TWEAK_USER_CS) == 1, "contain undefined opcode");
+    expect(user_fault_contained(14, TWEAK_KERNEL_CS) == 0, "kernel fault not contained");
+    expect(user_fault_contained(8, TWEAK_USER_CS) == 0, "double fault not contained");
+    expect(user_fault_contained(2, TWEAK_USER_CS) == 0, "nmi not contained");
+    expect(user_fault_contained(18, TWEAK_USER_CS) == 0, "machine check not contained");
+
     expect(!tweak_syscall_supported(99) && tweak_syscall_supported(TWEAK_SYS_EXIT), "syscall numbers");
 
     HandleTable table;
+    HandleTable other;
     handle_init(&table);
+    handle_init(&other);
     i64 id = handle_open(&table, HANDLE_MAP, 0xA00000, 4096, TWEAK_VMM_WRITE);
     HandleEnt ent;
-    expect(id == 1 && handle_lookup(&table, id, &ent) == 0 && ent.base == 0xA00000, "handle open");
-    expect(handle_lookup(&table, 0, &ent) != 0 && handle_lookup(&table, 99, &ent) != 0, "handle reject");
-    expect(handle_lookup(&table, 2, &ent) != 0, "handle empty slot");
+    expect(id == ((1 << HANDLE_GEN_SHIFT) | 1), "handle id encodes generation");
+    expect(handle_lookup(&table, id, HANDLE_MAP, &ent) == 0 && ent.base == 0xA00000, "handle open");
+    expect(handle_lookup(&table, 0, HANDLE_MAP, &ent) != 0, "handle rejects zero");
+    expect(handle_lookup(&table, -1, HANDLE_MAP, &ent) != 0, "handle rejects negative");
+    expect(handle_lookup(&table, 1, HANDLE_MAP, &ent) != 0, "handle rejects bare slot");
+    expect(handle_lookup(&table, 0x7FFFFFFFFFFFFFFFLL, HANDLE_MAP, &ent) != 0, "handle rejects overflow");
+    expect(handle_lookup(&other, id, HANDLE_MAP, &ent) != 0, "handle rejects other table");
+    expect(handle_lookup(&table, id, HANDLE_MAP + 1, &ent) != 0, "handle rejects wrong type");
+    expect(handle_open(&table, HANDLE_MAP, 0xFFFFFFFF80000000ULL, 4096, 0) < 0, "handle rejects kernel pointer");
+    expect(handle_close(&table, id) == 0, "handle close");
+    expect(handle_lookup(&table, id, HANDLE_MAP, &ent) != 0, "handle stale after close");
+    i64 reopened = handle_open(&table, HANDLE_MAP, 0xA00000, 4096, TWEAK_VMM_WRITE);
+    expect(reopened == ((2 << HANDLE_GEN_SHIFT) | 1) && reopened != id, "handle generation bumped");
+    expect(handle_lookup(&table, reopened, HANDLE_MAP, &ent) == 0, "handle new generation");
+    expect(handle_lookup(&table, id, HANDLE_MAP, &ent) != 0, "handle old generation still dead");
+    handle_init(&table);
+    for (int i = 0; i < HANDLE_SLOTS; i++) {
+        table.ent[i].generation = 0;
+    }
+    expect(handle_open(&table, HANDLE_MAP, 0xA00000, 4096, 0) < 0, "handle generation exhausted");
 
     u8 state[3] = {PROC_RUNNING, PROC_READY, PROC_DEAD};
+    expect(sched_check(state, 3) == 0, "sched one running");
     expect(sched_pick(state, 3, 0) == 1, "sched next ready");
     state[1] = PROC_FAULT;
     expect(sched_pick(state, 3, 0) == 0, "sched skip fault");
-    u8 dead[2] = {PROC_DEAD, PROC_FAULT};
-    expect(sched_pick(dead, 2, 0) < 0, "sched none");
+    u8 dead[3] = {PROC_DEAD, PROC_FAULT, PROC_UNUSED};
+    expect(sched_pick(dead, 3, 0) < 0, "sched never picks dead");
+    u8 both[2] = {PROC_RUNNING, PROC_RUNNING};
+    expect(sched_check(both, 2) != 0 && sched_pick(both, 2, 0) < 0, "sched rejects two running");
+    u8 bad[1] = {9};
+    expect(sched_check(bad, 1) != 0 && sched_pick(bad, 1, 0) < 0, "sched rejects unknown state");
 
-    unsigned char good[128];
-    tweak_memset(good, 0, sizeof(good));
-    good[0] = 0x7F;
-    good[1] = 'E';
-    good[2] = 'L';
-    good[3] = 'F';
-    good[4] = 2;
-    good[5] = 1;
-    good[16] = 2;
-    good[18] = 62;
-    good[24] = 0x00;
-    good[25] = 0x00;
-    good[26] = 0x40;
-    good[32] = 64;
-    good[52] = 64;
-    good[54] = 56;
-    good[56] = 1;
-    good[64] = 1;
-    good[68] = TWEAK_PF_R | TWEAK_PF_X;
-    good[72] = 64;
-    good[80] = 0x00;
-    good[81] = 0x00;
-    good[82] = 0x40;
-    good[96] = 1;
-    good[104] = 1;
+    u64 cursor = TWEAK_USER_MAP_BASE;
+    UserMapTxn txn;
+    expect(user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, 0) != 0, "map rejects empty");
+    expect(user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, (1024u * 1024u) + 1) != 0,
+           "map rejects huge");
+    expect(user_map_txn_begin(&txn, TWEAK_USER_MAP_LIMIT - 4096, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, 8192) != 0,
+           "map rejects window overflow");
+    expect(user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, 100) == 0 && txn.bytes == 4096 &&
+               txn.need == 1,
+           "map rounds up");
+    user_map_txn_note(&txn);
+    expect(user_map_txn_finish(&txn, &cursor, 0) != 0 && cursor == TWEAK_USER_MAP_BASE, "map no commit without handle");
+    expect(user_map_txn_finish(&txn, &cursor, 1) == 0 && cursor == TWEAK_USER_MAP_BASE + 4096, "map commit");
+    u64 stuck = TWEAK_USER_MAP_BASE;
+    expect(user_map_txn_begin(&txn, stuck, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, 8192) == 0, "map two pages");
+    user_map_txn_note(&txn);
+    expect(user_map_txn_finish(&txn, &stuck, 1) != 0 && stuck == TWEAK_USER_MAP_BASE, "map rolls back short span");
+
+    unsigned char good[256];
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
     UserElf info;
     expect(userelf_validate(good, sizeof(good), &info) == 0 && info.entry == 0x400000 && info.segments == 1,
            "user elf accept");
-    good[82] = 0x80;
-    good[83] = 0xFF;
-    good[84] = 0xFF;
-    good[85] = 0xFF;
+    elf_hdr(good, 3, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects ET_DYN");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W | TWEAK_PF_X, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects write+exec");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_INTERP, TWEAK_PF_R, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects PT_INTERP");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x2000);
+    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R, 0x401000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects overlap");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0xFFFFFFFF80000000ULL, 0x1000);
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects kernel va");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects non-exec entry");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x401000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects entry outside");
     good[0] = 0;
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects bad magic");
+
+    const char *slash = strrchr(kernel_elf, '/');
+    if (slash == 0) {
+        expect(0, "user elf path");
+        return;
+    }
+    const char *names[] = {"init.elf", "worker.elf", "fault.elf", "ud.elf"};
+    for (unsigned n = 0; n < 4; n++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%.*s/user/%s", (int)(slash - kernel_elf), kernel_elf, names[n]);
+        FILE *elf = fopen(path, "rb");
+        expect(elf != 0, path);
+        if (!elf) {
+            continue;
+        }
+        if (fseek(elf, 0, SEEK_END) != 0) {
+            fclose(elf);
+            expect(0, "user elf size");
+            continue;
+        }
+        long sz = ftell(elf);
+        rewind(elf);
+        u8 *buf = malloc((size_t)sz);
+        int read_ok = buf != 0 && fread(buf, 1, (size_t)sz, elf) == (size_t)sz;
+        fclose(elf);
+        expect(read_ok, "user elf read");
+        if (!read_ok) {
+            free(buf);
+            continue;
+        }
+        int rc = userelf_validate(buf, (u64)sz, &info);
+        expect(rc == 0 && info.entry == 0x400000, info.error ? info.error : path);
+        int wx = 0;
+        for (u32 s = 0; s < info.segments; s++) {
+            if ((info.flags[s] & TWEAK_PF_W) && (info.flags[s] & TWEAK_PF_X)) {
+                wx = 1;
+            }
+        }
+        expect(!wx, "linked user elf is not write+exec");
+        free(buf);
+    }
 }
 
 static void test_handoff_magic(void) {
@@ -218,7 +380,7 @@ int main(int argc, char **argv) {
     test_pmm();
     test_heap();
     test_elf(elf);
-    test_m1();
+    test_m1(elf);
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

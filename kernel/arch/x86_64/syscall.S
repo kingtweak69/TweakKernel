@@ -2,10 +2,14 @@
 .global syscall_entry
 .global arch_enter_user
 .extern syscall_dispatch
+.extern user_resume_sysret_ok
 
 /* SYSCALL entry. CPU has set RCX=user RIP, R11=user RFLAGS, CS/SS from STAR.
  * GS is swapped to the kernel base. The frame matches InterruptFrame.
- * Same-process return uses SYSRET. A different frame is resumed with IRETQ.
+ * Same-process return uses SYSRET only when user_resume_sysret_ok accepts
+ * the RIP, CS, and RFLAGS. Anything else, including a different frame, uses
+ * IRETQ while still in the kernel so a non-canonical RIP cannot #GP after
+ * SYSRET has dropped privilege.
  */
 syscall_entry:
     swapgs
@@ -40,6 +44,15 @@ syscall_entry:
     movq %rax, %rsp
     cmpq %rax, %rbx
     jne syscall_iret_other
+    movq 136(%rsp), %rdi
+    movq 152(%rsp), %rsi
+    movq 144(%rsp), %rdx
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    call user_resume_sysret_ok
+    movq %rbx, %rsp
+    testl %eax, %eax
+    jz syscall_iret_other
     popq %r15
     popq %r14
     popq %r13
@@ -65,6 +78,8 @@ syscall_entry:
 
 syscall_iret_other:
     swapgs
+    /* NT, IOPL, VM, VIF, and VIP. IRET with NT set would task-switch. RF stays. */
+    andq $~0x1A7000, 152(%rsp)
     popq %r15
     popq %r14
     popq %r13

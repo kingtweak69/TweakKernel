@@ -101,6 +101,8 @@ for needle in \
     "sched: preempt" \
     "proc: exit" \
     "proc: fault" \
+    "vec=6" \
+    "ud: enter" \
     "init: mapped" \
     "M1_OK TweakKernel 0.2.0-m1"
 do
@@ -109,8 +111,8 @@ do
         fail=1
     fi
 done
-if grep -q "PANIC:" "$LOG"; then
-    echo "serial log contains PANIC" >&2
+if grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG"; then
+    echo "serial log contains PANIC or a fault that resumed" >&2
     fail=1
 fi
 if [ "$fail" -ne 0 ]; then

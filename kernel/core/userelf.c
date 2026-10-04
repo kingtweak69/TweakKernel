@@ -39,13 +39,34 @@ static int range_ok(u64 off, u64 len, u64 size) {
     return 1;
 }
 
-static int entry_in_segment(const UserElf *elf) {
+static int pages_overlap(u64 a, u64 asz, u64 b, u64 bsz) {
+    u64 a_end = a + asz;
+    u64 b_end = b + bsz;
+    if (a_end < a || b_end < b) {
+        return 1;
+    }
+    u64 a0 = a & ~0xFFFULL;
+    u64 b0 = b & ~0xFFFULL;
+    u64 a1 = (a_end + 0xFFF) & ~0xFFFULL;
+    u64 b1 = (b_end + 0xFFF) & ~0xFFFULL;
+    if (a1 < a0 || b1 < b0) {
+        return 1;
+    }
+    return a0 < b1 && b0 < a1;
+}
+
+static int entry_executable(const UserElf *elf) {
+    if (!user_canonical(elf->entry)) {
+        return 0;
+    }
     for (u32 i = 0; i < elf->segments; i++) {
         u64 begin = elf->vaddr[i];
         u64 end = begin + elf->memsz[i];
-        if (elf->entry >= begin && elf->entry < end) {
-            return 1;
+        if (elf->entry < begin || elf->entry >= end) {
+            continue;
         }
+        u32 flags = elf->flags[i];
+        return (flags & TWEAK_PF_X) != 0 && (flags & TWEAK_PF_W) == 0;
     }
     return 0;
 }
@@ -66,8 +87,8 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
         out->error = "not little-endian ELF64";
         return -1;
     }
-    if (eh.machine != TWEAK_EM_X86_64 || (eh.type != TWEAK_ET_EXEC && eh.type != 3)) {
-        out->error = "not an x86_64 executable";
+    if (eh.machine != TWEAK_EM_X86_64 || eh.type != TWEAK_ET_EXEC) {
+        out->error = "not an x86_64 ET_EXEC";
         return -1;
     }
     if (eh.phentsize != sizeof(UserPhdr) || eh.phnum == 0 || eh.phnum > 32) {
@@ -82,8 +103,8 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
     for (u16 i = 0; i < eh.phnum; i++) {
         UserPhdr ph;
         tweak_memcpy(&ph, base + eh.phoff + (u64)i * eh.phentsize, sizeof(ph));
-        if (ph.type == TWEAK_PT_INTERP) {
-            out->error = "PT_INTERP is not allowed";
+        if (ph.type == TWEAK_PT_INTERP || ph.type == TWEAK_PT_DYNAMIC) {
+            out->error = "dynamic linking is not allowed";
             return -1;
         }
         if (ph.type != TWEAK_PT_LOAD || ph.memsz == 0) {
@@ -93,8 +114,16 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
             out->error = "segment out of range";
             return -1;
         }
-        if ((ph.vaddr & 0xFFF) != 0) {
+        if ((ph.vaddr & 0xFFF) != 0 || (ph.offset & 0xFFF) != (ph.vaddr & 0xFFF)) {
             out->error = "segment is not page aligned";
+            return -1;
+        }
+        if ((ph.flags & TWEAK_PF_W) && (ph.flags & TWEAK_PF_X)) {
+            out->error = "segment is writable and executable";
+            return -1;
+        }
+        if ((ph.flags & (TWEAK_PF_R | TWEAK_PF_W | TWEAK_PF_X)) == 0) {
+            out->error = "segment has no access";
             return -1;
         }
         if (ph.memsz > (16ULL << 20) || ph.vaddr + ph.memsz < ph.vaddr) {
@@ -106,6 +135,12 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
             ph.vaddr + ph.memsz > stack_floor) {
             out->error = "segment is outside the user image window";
             return -1;
+        }
+        for (u32 prev = 0; prev < out->segments; prev++) {
+            if (pages_overlap(out->vaddr[prev], out->memsz[prev], ph.vaddr, ph.memsz)) {
+                out->error = "segments overlap";
+                return -1;
+            }
         }
         if (out->segments >= USER_ELF_SEGMENTS) {
             out->error = "too many segments";
@@ -123,8 +158,8 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
         return -1;
     }
     out->entry = eh.entry;
-    if (!entry_in_segment(out)) {
-        out->error = "entry is outside PT_LOAD";
+    if (!entry_executable(out)) {
+        out->error = "entry is not in an executable PT_LOAD";
         return -1;
     }
     return 0;

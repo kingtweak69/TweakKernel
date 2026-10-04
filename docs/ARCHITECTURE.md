@@ -156,8 +156,11 @@ M1 user mode, all x86_64:
 - GDT slots `0x28` / `0x30` / `0x38`. `0x30` is user data and `0x38` is 64-bit
   user code. Selectors seen from ring 3 are `0x33` and `0x3B`.
 - `STAR`, `LSTAR`, and `SFMASK` are programmed. `SYSCALL` enters
-  `syscall_entry`. The same-process return is `SYSRET`. A switch returns with
-  `IRETQ` so a preempted process and a syscall share one `InterruptFrame`.
+  `syscall_entry`. The same-process return is `SYSRET` when the resume RIP is
+  a canonical user address, CS is `0x3B`, and RFLAGS has no IOPL, NT, RF, VM,
+  VIF, or VIP. Otherwise the kernel returns with `IRETQ` before privilege
+  drops. A switched process always uses `IRETQ`. Both paths share one
+  `InterruptFrame`.
 - `GS` bases: user base 0, kernel base `g_arch_gs` (`kernel_rsp` at offset 0,
   saved user `rsp` at offset 16). `swapgs` runs on syscall entry and on the
   way back to user. Interrupt return does not swap `GS`.
@@ -166,7 +169,9 @@ M1 user mode, all x86_64:
 Each process (`kernel/core/process.c`) has a pid, state, name, CR3, user
 entry, kernel stack, saved frame, exit status, a 16-slot handle table, and a
 bump cursor for `TWEAK_SYS_MAP`. States are unused, ready, running, dead, and
-fault. `sched_pick` is the pure round-robin used by the timer path.
+fault. `sched_pick` is the pure round-robin used by the timer path. It never
+selects unused, dead, or faulted slots, and it refuses a table with two
+`RUNNING` slots or an unknown state.
 
 Address spaces: `arch_user_pml4_new` allocates a PML4 and copies kernel
 entries 256–511 with the user bit clear. The low identity map is not copied,
@@ -177,30 +182,41 @@ identity map is gone from user address spaces. Page-table walks after
 
 User image window is `0x400000` up to the user stack at `0x800000`.
 `TWEAK_SYS_MAP` pages live in `0xA00000`–`0xC00000`. Pointers passed to
-`TWEAK_SYS_DEBUG` must pass `user_span_ok` and a page-table walk that requires
-present and user.
+`TWEAK_SYS_DEBUG` must pass `user_span_ok` and a walk of every page. Each
+level of that walk must be present and user, and a write needs the writable
+bit at every level. User mappings reject write+execute. Non-executable user
+pages, including the stack and anonymous maps, carry NX. After `EFER.NXE` is
+set, writable leaves in the kernel half (HHDM, heap, kernel data) are marked
+NX. Kernel text stays executable. The low identity map is left as M0 mapped it.
 
-Faults: vector 13 or 14 with CS RPL 3 marks that process faulted, logs it,
-and resumes someone else. The same vectors in ring 0 still panic. The fault
-program stores to `0x1000`, which is not mapped.
+Faults: vectors 6 (`#UD`), 13 (`#GP`), and 14 (`#PF`) with CS RPL 3 mark that
+process faulted, log it, and resume someone else. NMI, double fault, and
+machine check are not contained. The same vectors in ring 0 still panic. The
+fault program stores to `0x1000`. `m1-ud` executes `ud2` after a debug write.
 
 Preemption is the PIT interrupt while the saved frame is ring 3. It is not a
 yield. The first switches in the M1 boot happen at the user entry RIP, before
 those programs have made a syscall. `TWEAK_SYS_YIELD` exists and is not what
 the acceptance boot uses to switch.
 
-Handles are process-local integers starting at 1. The kernel does not return
-a kernel pointer. Id 0 and empty slots fail. `TWEAK_SYS_HANDLE` returns the
-user virtual base of a map handle.
+Handles are process-local. The id is `(generation << 8) | slot`. Slot is
+1..16 and generation starts at 1. Close bumps the generation, so a stale id
+fails, as does id 0, a negative id, the wrong type, or the same id in another
+process table. The kernel does not return a kernel pointer. `TWEAK_SYS_HANDLE`
+returns the user virtual base of a map handle. `TWEAK_SYS_MAP` does not move
+the cursor or keep a handle unless every page was allocated. A failed attempt
+unmaps those pages and returns them to the physical allocator.
 
-User programs are freestanding ELF64 images linked at `0x400000`, embedded by
-`scripts/embed_user.py`, and checked by `userelf_validate` before any mapping.
-`PT_INTERP`, kernel virtual addresses, and an entry outside `PT_LOAD` are
-rejected. There is no dynamic linker.
+User programs are freestanding ELF64 `ET_EXEC` images linked at `0x400000`,
+embedded by `scripts/embed_user.py`, and checked by `userelf_validate` before
+any mapping. `ET_DYN`, `PT_INTERP`, `PT_DYNAMIC`, overlapping loads,
+write+execute, kernel virtual addresses, and an entry that is not inside an
+executable `PT_LOAD` are rejected. There is no dynamic linker.
 
 Still absent after M1: filesystem, storage drivers, networking, USB, audio,
 GPU, GUI, POSIX, Linux ABI, SMP, an APIC, reaping of a dead process's
 physical pages, and a full capability model. The handle table is only the
-map object. Kernel data remains executable. Unmap still does not free
-intermediate page-table pages. Single core only.
+map object. Unmap still does not free intermediate page-table pages. The
+identity map in the kernel CR3 is still executable. Single core only. M1 is
+not frozen.
 

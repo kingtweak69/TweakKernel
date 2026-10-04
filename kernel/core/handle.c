@@ -1,35 +1,89 @@
 #include "tweak/handle.h"
 #include "tweak/string.h"
+#include "tweak/userva.h"
 
 void handle_init(HandleTable *table) {
+    if (table == 0) {
+        return;
+    }
     tweak_memset(table, 0, sizeof(*table));
+    for (int i = 0; i < HANDLE_SLOTS; i++) {
+        table->ent[i].generation = 1;
+    }
+}
+
+static int slot_of(const HandleTable *table, i64 id, int *index_out) {
+    if (table == 0 || index_out == 0 || id <= 0) {
+        return -1;
+    }
+    u64 raw = (u64)id;
+    u64 max_id = ((u64)HANDLE_GEN_MAX << HANDLE_GEN_SHIFT) | HANDLE_SLOTS;
+    if (raw > max_id) {
+        return -1;
+    }
+    u32 slot = (u32)(raw & HANDLE_SLOT_MASK);
+    u32 gen = (u32)(raw >> HANDLE_GEN_SHIFT);
+    if (slot == 0 || slot > HANDLE_SLOTS || gen == 0 || gen > HANDLE_GEN_MAX) {
+        return -1;
+    }
+    const HandleEnt *ent = &table->ent[slot - 1];
+    if (ent->generation != gen || ent->type == HANDLE_NONE) {
+        return -1;
+    }
+    *index_out = (int)slot - 1;
+    return 0;
 }
 
 i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags) {
-    if (table == 0 || type == HANDLE_NONE) {
+    if (table == 0 || type != HANDLE_MAP) {
+        return -1;
+    }
+    if (user_span_ok(base, length) != 0) {
         return -1;
     }
     for (int i = 0; i < HANDLE_SLOTS; i++) {
-        if (table->ent[i].type != HANDLE_NONE) {
+        HandleEnt *ent = &table->ent[i];
+        if (ent->type != HANDLE_NONE) {
             continue;
         }
-        table->ent[i].type = type;
-        table->ent[i].flags = flags;
-        table->ent[i].base = base;
-        table->ent[i].length = length;
-        return (i64)i + 1;
+        if (ent->generation == 0 || ent->generation > HANDLE_GEN_MAX) {
+            continue;
+        }
+        ent->type = type;
+        ent->flags = flags;
+        ent->base = base;
+        ent->length = length;
+        return ((i64)ent->generation << HANDLE_GEN_SHIFT) | (i64)(i + 1);
     }
     return -1;
 }
 
-int handle_lookup(const HandleTable *table, i64 id, HandleEnt *out) {
-    if (table == 0 || out == 0 || id <= 0 || id > HANDLE_SLOTS) {
+int handle_lookup(const HandleTable *table, i64 id, u32 expect, HandleEnt *out) {
+    int index = 0;
+    if (out == 0 || expect == HANDLE_NONE || slot_of(table, id, &index) != 0) {
         return -1;
     }
-    const HandleEnt *ent = &table->ent[id - 1];
-    if (ent->type == HANDLE_NONE) {
+    if (table->ent[index].type != expect) {
         return -1;
     }
-    *out = *ent;
+    *out = table->ent[index];
+    return 0;
+}
+
+int handle_close(HandleTable *table, i64 id) {
+    int index = 0;
+    if (table == 0 || slot_of(table, id, &index) != 0) {
+        return -1;
+    }
+    HandleEnt *ent = &table->ent[index];
+    ent->type = HANDLE_NONE;
+    ent->flags = 0;
+    ent->base = 0;
+    ent->length = 0;
+    if (ent->generation >= HANDLE_GEN_MAX) {
+        ent->generation = 0;
+    } else {
+        ent->generation++;
+    }
     return 0;
 }

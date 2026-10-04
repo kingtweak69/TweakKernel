@@ -1,9 +1,9 @@
 # TweakKernel
 
 Freestanding x86_64 kernel for TweakOS. Milestone 1 (`0.2.0-m1` on
-`develop/m1`) boots the M0 UEFI path, enters ring 3, runs three isolated
+`develop/m1`) boots the M0 UEFI path, enters ring 3, runs four isolated
 user processes, takes Tweak-native syscalls, preempts on the PIT, contains
-a user page fault, and reaches `M1_OK`.
+user `#PF` and `#UD`, and reaches `M1_OK`. M1 is not frozen.
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.

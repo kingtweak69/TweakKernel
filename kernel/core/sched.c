@@ -1,7 +1,23 @@
 #include "tweak/sched.h"
 
+int sched_check(const u8 *state, int count) {
+    if (state == 0 || count < 0 || count > 64) {
+        return -1;
+    }
+    int running = 0;
+    for (int i = 0; i < count; i++) {
+        if (state[i] > PROC_FAULT) {
+            return -1;
+        }
+        if (state[i] == PROC_RUNNING) {
+            running++;
+        }
+    }
+    return running > 1 ? -1 : 0;
+}
+
 int sched_pick(const u8 *state, int count, int cur) {
-    if (state == 0 || count <= 0 || count > 64) {
+    if (sched_check(state, count) != 0 || count <= 0) {
         return -1;
     }
     int start = cur;

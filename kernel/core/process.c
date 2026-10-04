@@ -18,6 +18,9 @@
 #include "kernel/core/fbcon.h"
 
 _Static_assert(sizeof(InterruptFrame) == 176, "InterruptFrame must match the assembly pops");
+_Static_assert(__builtin_offsetof(InterruptFrame, rip) == 136, "rip offset");
+_Static_assert(__builtin_offsetof(InterruptFrame, cs) == 144, "cs offset");
+_Static_assert(__builtin_offsetof(InterruptFrame, rflags) == 152, "rflags offset");
 
 #define PROC_CAP 4
 #define KSTACK_BYTES 16384u
@@ -28,6 +31,8 @@ extern const unsigned char user_worker_elf[];
 extern const unsigned int user_worker_elf_len;
 extern const unsigned char user_fault_elf[];
 extern const unsigned int user_fault_elf_len;
+extern const unsigned char user_ud_elf[];
+extern const unsigned int user_ud_elf_len;
 
 typedef struct {
     u64 pid;
@@ -128,10 +133,20 @@ static u64 map_user_page(Proc *proc, u64 virt, u64 flags) {
         return 0;
     }
     if (arch_user_map4k(proc->cr3, virt, phys, flags) != 0) {
+        pmm_free(phys);
         return 0;
     }
     tweak_memset((void *)(uptr)vmm_hhdm(phys), 0, TWEAK_PAGE_SIZE);
     return phys;
+}
+
+static void rollback_user_pages(Proc *proc, u64 base, u32 pages) {
+    for (u32 i = 0; i < pages; i++) {
+        u64 phys = 0;
+        if (arch_user_unmap4k(proc->cr3, base + (u64)i * TWEAK_PAGE_SIZE, &phys) == 0 && phys != 0) {
+            pmm_free(phys);
+        }
+    }
 }
 
 static int load_image(Proc *proc, const void *image, u64 size) {
@@ -243,27 +258,39 @@ static i64 sys_map(Proc *proc, u64 len) {
     if (len == 0 || len > (1024u * 1024u)) {
         return -TWEAK_ERR_INVAL;
     }
-    u64 bytes = (len + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);
-    if (proc->map_next < TWEAK_USER_MAP_BASE || bytes > TWEAK_USER_MAP_LIMIT - proc->map_next) {
+    UserMapTxn txn;
+    if (user_map_txn_begin(&txn, proc->map_next, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
-    u64 base = proc->map_next;
-    for (u64 off = 0; off < bytes; off += TWEAK_PAGE_SIZE) {
-        if (map_user_page(proc, base + off, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX) == 0) {
+    u32 mapped = 0;
+    for (u64 off = 0; off < txn.bytes; off += TWEAK_PAGE_SIZE) {
+        if (map_user_page(proc, txn.base + off, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX) == 0) {
+            rollback_user_pages(proc, txn.base, mapped);
             return -TWEAK_ERR_NOMEM;
         }
+        mapped++;
+        user_map_txn_note(&txn);
     }
-    proc->map_next = base + bytes;
-    i64 id = handle_open(&proc->handles, HANDLE_MAP, base, bytes, TWEAK_VMM_WRITE);
-    if (id < 0) {
+    i64 id = handle_open(&proc->handles, HANDLE_MAP, txn.base, txn.bytes, TWEAK_VMM_WRITE);
+    if (user_map_txn_finish(&txn, &proc->map_next, id >= 0) != 0) {
+        if (id >= 0) {
+            handle_close(&proc->handles, id);
+        }
+        rollback_user_pages(proc, txn.base, mapped);
         return -TWEAK_ERR_NOMEM;
     }
     return id;
 }
 
-static i64 sys_handle(Proc *proc, i64 id) {
+static i64 sys_handle(Proc *proc, u64 raw) {
+    if (raw > 0x7FFFFFFFFFFFFFFFULL) {
+        return -TWEAK_ERR_BADH;
+    }
     HandleEnt ent;
-    if (handle_lookup(&proc->handles, id, &ent) != 0) {
+    if (handle_lookup(&proc->handles, (i64)raw, HANDLE_MAP, &ent) != 0) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (user_span_ok(ent.base, ent.length) != 0) {
         return -TWEAK_ERR_BADH;
     }
     return (i64)ent.base;
@@ -301,7 +328,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     } else if (num == TWEAK_SYS_MAP) {
         ret = sys_map(proc, arg0);
     } else if (num == TWEAK_SYS_HANDLE) {
-        ret = sys_handle(proc, (i64)arg0);
+        ret = sys_handle(proc, arg0);
     } else if (num == TWEAK_SYS_TICKS) {
         ret = (i64)timer_ticks();
     } else {
@@ -317,10 +344,7 @@ int process_user_exception(InterruptFrame *frame) {
     if (!g_active || g_cur < 0 || frame == 0) {
         return 0;
     }
-    if ((frame->cs & 3) != 3) {
-        return 0;
-    }
-    return frame->vector == 13 || frame->vector == 14;
+    return user_fault_contained(frame->vector, frame->cs);
 }
 
 InterruptFrame *process_resume_frame(InterruptFrame *frame) {
@@ -331,13 +355,18 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
         return 0;
     }
     note_ring3(frame);
-    if (frame->vector == 13 || frame->vector == 14) {
+    if (user_fault_contained(frame->vector, frame->cs)) {
         Proc *proc = &g_proc[g_cur];
         proc->state = PROC_FAULT;
         proc->exit_status = -1;
         g_faults++;
-        klog("proc: fault pid=%u vec=%u cr2=%p rip=%p name=%s\n", (unsigned)proc->pid,
-             (unsigned)frame->vector, (void *)arch_read_cr2(), (void *)frame->rip, proc->name);
+        if (frame->vector == 14) {
+            klog("proc: fault pid=%u vec=%u cr2=%p rip=%p name=%s\n", (unsigned)proc->pid,
+                 (unsigned)frame->vector, (void *)arch_read_cr2(), (void *)frame->rip, proc->name);
+        } else {
+            klog("proc: fault pid=%u vec=%u rip=%p name=%s\n", (unsigned)proc->pid, (unsigned)frame->vector,
+                 (void *)frame->rip, proc->name);
+        }
         check_m1();
         return switch_from(g_cur, frame, 0);
     }
@@ -368,6 +397,7 @@ void process_enter(void) {
     create_process("tweak-init", user_init_elf, user_init_elf_len);
     create_process("m1-worker", user_worker_elf, user_worker_elf_len);
     create_process("m1-fault", user_fault_elf, user_fault_elf_len);
+    create_process("m1-ud", user_ud_elf, user_ud_elf_len);
     klog("user: subsystem ready processes=%d\n", g_count);
     g_active = 1;
     InterruptFrame *frame = adopt(0);
