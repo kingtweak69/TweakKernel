@@ -1,0 +1,114 @@
+#!/bin/sh
+# Boot the TweakKernel disk image under QEMU and require the M0 idle proof.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+BUILD="$ROOT/build"
+IMG="$BUILD/disk.img"
+LOG="$BUILD/serial.log"
+TIMEOUT="${QEMU_TIMEOUT:-30}"
+
+if [ ! -f "$IMG" ]; then
+    echo "missing $IMG; run make first" >&2
+    exit 1
+fi
+
+if [ -n "${QEMU:-}" ]; then
+    QEMU_BIN=$QEMU
+elif command -v qemu-system-x86_64 >/dev/null 2>&1; then
+    QEMU_BIN=$(command -v qemu-system-x86_64)
+elif [ -x /opt/tweak-sys/usr/bin/qemu-system-x86_64 ]; then
+    QEMU_BIN=/opt/tweak-sys/usr/bin/qemu-system-x86_64
+else
+    echo "qemu-system-x86_64 not found. Install qemu-system-x86." >&2
+    exit 1
+fi
+
+pick_fw() {
+    for f in "$@"; do
+        if [ -f "$f" ]; then
+            echo "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+CODE=${OVMF_CODE:-$(pick_fw \
+    /usr/share/OVMF/OVMF_CODE_4M.fd \
+    /usr/share/ovmf/OVMF_CODE_4M.fd \
+    /opt/tweak-sys/usr/share/OVMF/OVMF_CODE_4M.fd \
+    /usr/share/OVMF/OVMF_CODE.fd || true)}
+VARS_SRC=${OVMF_VARS:-$(pick_fw \
+    /usr/share/OVMF/OVMF_VARS_4M.fd \
+    /usr/share/ovmf/OVMF_VARS_4M.fd \
+    /opt/tweak-sys/usr/share/OVMF/OVMF_VARS_4M.fd \
+    /usr/share/OVMF/OVMF_VARS.fd || true)}
+if [ -z "$CODE" ] || [ -z "$VARS_SRC" ]; then
+    echo "OVMF firmware not found. Install ovmf or set OVMF_CODE and OVMF_VARS." >&2
+    exit 1
+fi
+cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+
+case "$QEMU_BIN" in
+    /opt/tweak-sys/*)
+        export LD_LIBRARY_PATH="/opt/tweak-sys/usr/lib/x86_64-linux-gnu:/opt/tweak-sys/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        ;;
+esac
+
+rm -f "$LOG" "$BUILD/debugcon.log"
+set +e
+timeout "$TIMEOUT" "$QEMU_BIN" \
+    -machine q35 \
+    -m 512M \
+    -smp 1 \
+    -cpu qemu64 \
+    -no-reboot \
+    -no-shutdown \
+    -display none \
+    -vga std \
+    -nic none \
+    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+    -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
+    -device qemu-xhci,id=xhci \
+    -drive id=disk,if=none,format=raw,file="$IMG" \
+    -device usb-storage,drive=disk,bootindex=0 \
+    -serial file:"$LOG" \
+    -debugcon file:"$BUILD/debugcon.log"
+QEMU_RC=$?
+set -e
+
+if [ ! -f "$LOG" ]; then
+    echo "QEMU produced no serial log (status $QEMU_RC)" >&2
+    exit 1
+fi
+
+fail=0
+for needle in \
+    "tweakboot: jump" \
+    "TweakKernel 0.1.0-m0" \
+    "handoff: magic ok" \
+    "uefi-mem:" \
+    "pmm: self-test ok" \
+    "vmm: self-test ok" \
+    "heap: self-test ok" \
+    "idt: self-test ok" \
+    "timer: self-test ok" \
+    "task: worker ran" \
+    "M0_OK"
+do
+    if ! grep -q "$needle" "$LOG"; then
+        echo "missing serial marker: $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:" "$LOG"; then
+    echo "serial log contains PANIC" >&2
+    fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+    echo "----- serial log -----" >&2
+    tail -n 120 "$LOG" >&2 || true
+    exit 1
+fi
+echo "M0 acceptance passed (QEMU status $QEMU_RC)"
+exit 0

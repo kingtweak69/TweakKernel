@@ -1,0 +1,150 @@
+#include "tweak/arch.h"
+#include "tweak/bootinfo.h"
+#include "tweak/console.h"
+#include "tweak/heap.h"
+#include "tweak/layout.h"
+#include "tweak/panic.h"
+#include "tweak/pmm.h"
+#include "tweak/task.h"
+#include "tweak/timer.h"
+#include "tweak/uefi_mem.h"
+#include "tweak/version.h"
+#include "tweak/vmm.h"
+#include "kernel/core/fbcon.h"
+#include "kernel/platform/pc/pic.h"
+#include "kernel/platform/pc/pit.h"
+#include "tweak_build.h"
+
+static u64 g_heap_mapped;
+
+static int heap_grow(u64 new_total) {
+    while (g_heap_mapped < new_total) {
+        u64 phys = pmm_alloc();
+        if (phys == 0) {
+            return -1;
+        }
+        if (arch_map4k(TWEAK_HEAP_BASE + g_heap_mapped, phys, TWEAK_VMM_WRITE) != 0) {
+            return -1;
+        }
+        g_heap_mapped += TWEAK_PAGE_SIZE;
+    }
+    return 0;
+}
+
+static volatile u32 g_worker_hits;
+
+static void m0_worker(void) {
+    g_worker_hits++;
+    klog("task: worker ran id=%u name=%s\n", (unsigned)task_current_id(), task_current_name());
+}
+
+static void print_handoff(const TweakHandoff *h) {
+    klog("%s %s %s\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION, TWEAK_KERNEL_ARCH);
+    klog("build: %s %s\n", TWEAK_BUILD_ID, TWEAK_BUILD_DATE);
+    klog("handoff: magic ok protocol=%s v%u\n", TWEAK_BOOT_PROTOCOL, h->version);
+    klog("firmware: %s rev=%u\n", h->firmware_vendor[0] ? h->firmware_vendor : "(unknown)",
+         h->firmware_revision);
+    char vendor[13];
+    u32 family = 0;
+    u32 model = 0;
+    arch_cpu_describe(vendor, &family, &model);
+    klog("cpu: %s family=%u model=%u\n", vendor, family, model);
+    klog("entry=%p pml4=%p kernel-phys=%p-%p\n", (void *)h->kernel_entry, (void *)h->pml4_phys,
+         (void *)h->kernel_phys_lo, (void *)h->kernel_phys_hi);
+    if (h->rsdp_phys) {
+        klog("acpi: rsdp=%p recorded, not interpreted\n", (void *)h->rsdp_phys);
+    } else {
+        klog("acpi: rsdp not provided\n");
+    }
+    if (h->fb.base) {
+        klog("fb: %ux%u pitch=%u fmt=%u base=%p size=%u\n", h->fb.width, h->fb.height,
+             h->fb.pixels_per_scanline, h->fb.format, (void *)h->fb.base, (unsigned)h->fb.size);
+    } else {
+        klog("fb: not present, serial only\n");
+    }
+    u64 usable = 0;
+    klog("uefi-mem: %u regions\n", h->mem_count);
+    for (u32 i = 0; i < h->mem_count; i++) {
+        const PhysRegion *r = &h->mem[i];
+        klog("mem: base=%p len=%p kind=%s efi=%u\n", (void *)r->base, (void *)r->length,
+             tweak_mem_kind_name(r->kind), r->efi_type);
+        if (r->kind == TWEAK_MEM_USABLE) {
+            usable += r->length;
+        }
+    }
+    klog("mem: usable-bytes=%p\n", (void *)usable);
+}
+
+void kmain(TweakHandoff *handoff) {
+    FbInfo fb = {0};
+    if (handoff && handoff->fb.base != 0 && handoff->fb.base < TWEAK_IDENT_LIMIT) {
+        fb = handoff->fb;
+    }
+    console_init(handoff ? &fb : 0);
+    if (handoff == 0 || handoff->magic != TWEAK_HANDOFF_MAGIC ||
+        handoff->version != TWEAK_HANDOFF_VERSION) {
+        panic("bad TweakHandoff");
+    }
+    print_handoff(handoff);
+    if (fbcon_ready()) {
+        klog("fb: self-test ok\n");
+    }
+
+    pmm_init(handoff->mem, handoff->mem_count);
+    if (handoff->kernel_phys_hi > handoff->kernel_phys_lo) {
+        pmm_reserve(handoff->kernel_phys_lo, handoff->kernel_phys_hi - handoff->kernel_phys_lo);
+    }
+    for (u32 i = 0; i < handoff->reserve_count; i++) {
+        pmm_reserve(handoff->reserve[i].base, handoff->reserve[i].length);
+    }
+    if (handoff->fb.base && handoff->fb.size) {
+        pmm_reserve(handoff->fb.base, handoff->fb.size);
+    }
+    if (pmm_self_test() != 0) {
+        panic("pmm self-test failed");
+    }
+    klog("pmm: self-test ok free-pages=%u\n", (unsigned)pmm_free_pages());
+
+    vmm_init(handoff->pml4_phys);
+    if (vmm_self_test() != 0) {
+        panic("vmm self-test failed");
+    }
+    klog("vmm: self-test ok hhdm=%p\n", (void *)TWEAK_HHDM_BASE);
+
+    if (heap_grow(4 * TWEAK_PAGE_SIZE) != 0) {
+        panic("heap backing failed");
+    }
+    heap_init((void *)(uptr)TWEAK_HEAP_BASE, g_heap_mapped, TWEAK_HEAP_SIZE, heap_grow);
+    if (heap_self_test() != 0) {
+        panic("heap self-test failed");
+    }
+    klog("heap: self-test ok committed=%u\n", (unsigned)heap_committed());
+
+    arch_gdt_init();
+    klog("gdt: loaded\n");
+    arch_idt_init();
+    arch_idt_self_test();
+    klog("idt: self-test ok vector=0xF0\n");
+
+    pc_interrupts_init();
+    pit_init(100);
+    arch_sti();
+    if (timer_wait_ticks(3, 200000000ULL) != 0) {
+        panic("timer did not tick");
+    }
+    klog("timer: self-test ok ticks=%u source=pit\n", (unsigned)timer_ticks());
+
+    task_init();
+    task_spawn("m0-worker", m0_worker);
+    task_yield();
+    if (g_worker_hits != 1) {
+        panic("worker task did not run");
+    }
+    klog("task: idle resumed count=%u\n", task_count());
+
+    klog("M0_OK %s %s idle ticks=%u\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION,
+         (unsigned)timer_ticks());
+    for (;;) {
+        arch_halt();
+    }
+}

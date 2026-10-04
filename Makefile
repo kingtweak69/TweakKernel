@@ -1,0 +1,114 @@
+# TweakKernel M0
+#   make        build the UEFI disk image
+#   make test   host-side unit tests
+#   make qemu   boot under QEMU and check the serial proof
+#   make check  unit tests plus QEMU acceptance
+
+ROOT := $(abspath .)
+BUILD := $(ROOT)/build
+CC := gcc
+LD := ld
+OBJCOPY := objcopy
+PYTHON := python3
+
+KERNEL_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+	-mno-red-zone -mgeneral-regs-only -mcmodel=kernel -m64 \
+	-fno-omit-frame-pointer -fno-asynchronous-unwind-tables -fno-builtin \
+	-Wall -Wextra -Werror -Wno-unused-function \
+	-I$(ROOT)/include -I$(ROOT) -I$(BUILD)
+BOOT_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fshort-wchar \
+	-mno-red-zone -mgeneral-regs-only -m64 -fPIC -fno-asynchronous-unwind-tables \
+	-fno-builtin -Wall -Wextra -Werror \
+	-I$(ROOT)/include -I$(ROOT) -I$(ROOT)/boot/uefi
+HOST_CFLAGS := -std=c11 -Wall -Wextra -Werror -fno-builtin -I$(ROOT)/include -I$(ROOT) -I$(BUILD)
+
+KERNEL_SRCS := \
+	kernel/core/kmain.c \
+	kernel/core/string.c \
+	kernel/core/compiler_rt.c \
+	kernel/core/printf.c \
+	kernel/core/fbcon.c \
+	kernel/core/panic.c \
+	kernel/core/pmm.c \
+	kernel/core/vmm.c \
+	kernel/core/heap.c \
+	kernel/core/timer.c \
+	kernel/core/task.c \
+	kernel/platform/uefi/memmap.c \
+	kernel/platform/pc/uart.c \
+	kernel/platform/pc/pic.c \
+	kernel/platform/pc/pit.c \
+	kernel/arch/x86_64/cpu.c \
+	kernel/arch/x86_64/va.c \
+	kernel/arch/x86_64/paging.c \
+	kernel/arch/x86_64/gdt.c \
+	kernel/arch/x86_64/idt.c \
+	kernel/arch/x86_64/stack.c
+
+KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S
+BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c \
+	kernel/core/string.c kernel/core/compiler_rt.c kernel/platform/uefi/memmap.c
+
+KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
+	$(patsubst %.S,$(BUILD)/kernel/%.o,$(KERNEL_ASM)) \
+	$(BUILD)/kernel/isr.o
+BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
+
+.PHONY: all test qemu check clean
+
+all: $(BUILD)/disk.img
+
+$(BUILD)/tweak_build.h: | $(BUILD)
+	@id=$$(git -C $(ROOT) rev-parse --short HEAD 2>/dev/null || echo nogit); \
+	date=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+	printf '#define TWEAK_BUILD_ID "%s"\n#define TWEAK_BUILD_DATE "%s"\n' "$$id" "$$date" > $@
+
+$(BUILD)/isr.S $(BUILD)/isr_table.h: scripts/gen_isr.py | $(BUILD)
+	$(PYTHON) $(ROOT)/scripts/gen_isr.py
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/kernel/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/kernel/isr.o: $(BUILD)/isr.S
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/kernel.elf: $(KERNEL_OBJS) linker/kernel.ld
+	$(LD) -nostdlib -static -z max-page-size=0x1000 -T $(ROOT)/linker/kernel.ld -o $@ $(KERNEL_OBJS)
+
+$(BUILD)/boot/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(BOOT_CFLAGS) -c $< -o $@
+
+$(BUILD)/boot.so: $(BOOT_OBJS) linker/elf_x86_64_efi.lds
+	$(LD) -nostdlib -shared -Bsymbolic -z nocombreloc -T $(ROOT)/linker/elf_x86_64_efi.lds -o $@ $(BOOT_OBJS)
+
+$(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
+	sh $(ROOT)/scripts/elf2efi.sh $(OBJCOPY) $< $@
+
+$(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
+	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
+
+$(BUILD)/host-tests: tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c \
+		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c
+	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
+		kernel/core/pmm.c kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c \
+		kernel/arch/x86_64/va.c
+
+test: $(BUILD)/kernel.elf $(BUILD)/host-tests
+	$(BUILD)/host-tests $(BUILD)/kernel.elf
+
+qemu: $(BUILD)/disk.img
+	sh $(ROOT)/scripts/qemu.sh
+
+check: test qemu
+
+clean:
+	rm -rf $(BUILD)

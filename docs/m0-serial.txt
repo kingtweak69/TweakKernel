@@ -1,0 +1,157 @@
+tweakboot: tweakboot: TweakKernelTweakKernel UEFI loader  UEFI loader 0.1.0-m00.1.0-m0
+
+tweakboot: kernel entry tweakboot: kernel entry 0xffffffff800000000xffffffff80000000 phys  phys 0x00000000002000000x0000000000200000--0x000000000022f0000x000000000022f000
+
+tweakboot: framebuffer tweakboot: framebuffer 0x00000000c00000000x00000000c0000000
+
+tweakboot: exiting boot services
+tweakboot: exiting boot services
+tweakboot: jump
+K
+TweakKernel 0.1.0-m0 x86_64
+build: nogit 2026-10-04T19:40:23Z
+handoff: magic ok protocol=TweakHandoff v1
+firmware: EDK II rev=65536
+cpu: AuthenticAMD family=15 model=107
+entry=0xffffffff80000000 pml4=0x000000001e509000 kernel-phys=0x0000000000200000-0x000000000022f000
+acpi: rsdp=0x000000001f77d014 recorded, not interpreted
+fb: 1280x800 pitch=1280 fmt=1 base=0x00000000c0000000 size=4096000
+uefi-mem: 127 regions
+mem: base=0x0000000000000000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x0000000000001000 len=0x000000000009f000 kind=usable efi=7
+mem: base=0x0000000000100000 len=0x0000000000100000 kind=usable efi=7
+mem: base=0x0000000000200000 len=0x000000000002f000 kind=reserved efi=2
+mem: base=0x000000000022f000 len=0x00000000005d7000 kind=usable efi=7
+mem: base=0x0000000000806000 len=0x0000000000002000 kind=acpi-nvs efi=10
+mem: base=0x0000000000808000 len=0x0000000000008000 kind=usable efi=7
+mem: base=0x0000000000810000 len=0x00000000000f0000 kind=acpi-nvs efi=10
+mem: base=0x0000000000900000 len=0x0000000000c00000 kind=usable efi=4
+mem: base=0x0000000001500000 len=0x000000001a675000 kind=usable efi=7
+mem: base=0x000000001bb75000 len=0x0000000000020000 kind=usable efi=4
+mem: base=0x000000001bb95000 len=0x00000000023cc000 kind=usable efi=7
+mem: base=0x000000001df61000 len=0x0000000000020000 kind=reserved efi=2
+mem: base=0x000000001df81000 len=0x0000000000005000 kind=usable efi=4
+mem: base=0x000000001df86000 len=0x0000000000008000 kind=reserved efi=1
+mem: base=0x000000001df8e000 len=0x0000000000004000 kind=reserved efi=2
+mem: base=0x000000001df92000 len=0x0000000000575000 kind=usable efi=4
+mem: base=0x000000001e507000 len=0x0000000000003000 kind=reserved efi=2
+mem: base=0x000000001e50a000 len=0x000000000003a000 kind=usable efi=4
+mem: base=0x000000001e544000 len=0x000000000009e000 kind=usable efi=3
+mem: base=0x000000001e5e2000 len=0x000000000003f000 kind=usable efi=4
+mem: base=0x000000001e621000 len=0x0000000000005000 kind=usable efi=3
+mem: base=0x000000001e626000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001e627000 len=0x000000000001d000 kind=usable efi=3
+mem: base=0x000000001e644000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001e647000 len=0x000000000000a000 kind=usable efi=3
+mem: base=0x000000001e651000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001e653000 len=0x0000000000017000 kind=usable efi=3
+mem: base=0x000000001e66a000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001e66b000 len=0x0000000000008000 kind=usable efi=3
+mem: base=0x000000001e673000 len=0x0000000000004000 kind=usable efi=4
+mem: base=0x000000001e677000 len=0x0000000000017000 kind=usable efi=3
+mem: base=0x000000001e68e000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001e690000 len=0x0000000000017000 kind=usable efi=3
+mem: base=0x000000001e6a7000 len=0x000000000000b000 kind=usable efi=4
+mem: base=0x000000001e6b2000 len=0x0000000000015000 kind=usable efi=3
+mem: base=0x000000001e6c7000 len=0x0000000000008000 kind=usable efi=4
+mem: base=0x000000001e6cf000 len=0x0000000000023000 kind=usable efi=3
+mem: base=0x000000001e6f2000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001e6f4000 len=0x0000000000014000 kind=usable efi=3
+mem: base=0x000000001e708000 len=0x0000000000007000 kind=usable efi=4
+mem: base=0x000000001e70f000 len=0x0000000000019000 kind=usable efi=3
+mem: base=0x000000001e728000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001e72b000 len=0x0000000000006000 kind=usable efi=3
+mem: base=0x000000001e731000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001e733000 len=0x000000000000d000 kind=usable efi=3
+mem: base=0x000000001e740000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001e741000 len=0x0000000000062000 kind=usable efi=3
+mem: base=0x000000001e7a3000 len=0x0000000000005000 kind=usable efi=4
+mem: base=0x000000001e7a8000 len=0x0000000000015000 kind=usable efi=3
+mem: base=0x000000001e7bd000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001e7bf000 len=0x000000000000d000 kind=usable efi=3
+mem: base=0x000000001e7cc000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001e7cf000 len=0x0000000000002000 kind=usable efi=3
+mem: base=0x000000001e7d1000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001e7d4000 len=0x0000000000014000 kind=usable efi=3
+mem: base=0x000000001e7e8000 len=0x0000000000005000 kind=usable efi=4
+mem: base=0x000000001e7ed000 len=0x0000000000013000 kind=usable efi=3
+mem: base=0x000000001e800000 len=0x0000000000200000 kind=usable efi=4
+mem: base=0x000000001ea00000 len=0x0000000000012000 kind=usable efi=3
+mem: base=0x000000001ea12000 len=0x0000000000005000 kind=usable efi=4
+mem: base=0x000000001ea17000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001ea18000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001ea1a000 len=0x0000000000013000 kind=usable efi=3
+mem: base=0x000000001ea2d000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001ea30000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001ea31000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001ea32000 len=0x0000000000007000 kind=usable efi=3
+mem: base=0x000000001ea39000 len=0x0000000000007000 kind=usable efi=4
+mem: base=0x000000001ea40000 len=0x0000000000004000 kind=usable efi=3
+mem: base=0x000000001ea44000 len=0x0000000000008000 kind=usable efi=4
+mem: base=0x000000001ea4c000 len=0x000000000000e000 kind=usable efi=3
+mem: base=0x000000001ea5a000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001ea5c000 len=0x0000000000013000 kind=usable efi=3
+mem: base=0x000000001ea6f000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001ea71000 len=0x000000000001e000 kind=usable efi=3
+mem: base=0x000000001ea8f000 len=0x0000000000008000 kind=usable efi=4
+mem: base=0x000000001ea97000 len=0x0000000000003000 kind=usable efi=3
+mem: base=0x000000001ea9a000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001ea9d000 len=0x0000000000003000 kind=usable efi=3
+mem: base=0x000000001eaa0000 len=0x0000000000102000 kind=firmware efi=6
+mem: base=0x000000001eba2000 len=0x0000000000400000 kind=usable efi=4
+mem: base=0x000000001efa2000 len=0x000000000006f000 kind=usable efi=3
+mem: base=0x000000001f011000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f013000 len=0x000000000001b000 kind=usable efi=3
+mem: base=0x000000001f02e000 len=0x0000000000005000 kind=usable efi=4
+mem: base=0x000000001f033000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001f034000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001f035000 len=0x0000000000002000 kind=usable efi=3
+mem: base=0x000000001f037000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f039000 len=0x0000000000006000 kind=usable efi=3
+mem: base=0x000000001f03f000 len=0x0000000000012000 kind=usable efi=4
+mem: base=0x000000001f051000 len=0x0000000000016000 kind=usable efi=3
+mem: base=0x000000001f067000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f069000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001f06a000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001f06b000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001f06c000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001f06d000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001f06e000 len=0x0000000000001000 kind=usable efi=4
+mem: base=0x000000001f06f000 len=0x0000000000002000 kind=usable efi=3
+mem: base=0x000000001f071000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f073000 len=0x0000000000002000 kind=usable efi=3
+mem: base=0x000000001f075000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f077000 len=0x0000000000004000 kind=usable efi=3
+mem: base=0x000000001f07b000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f07d000 len=0x0000000000001000 kind=usable efi=3
+mem: base=0x000000001f07e000 len=0x0000000000002000 kind=usable efi=4
+mem: base=0x000000001f080000 len=0x0000000000009000 kind=usable efi=3
+mem: base=0x000000001f089000 len=0x0000000000003000 kind=usable efi=4
+mem: base=0x000000001f08c000 len=0x0000000000003000 kind=usable efi=3
+mem: base=0x000000001f08f000 len=0x000000000045d000 kind=usable efi=4
+mem: base=0x000000001f4ec000 len=0x0000000000100000 kind=firmware efi=6
+mem: base=0x000000001f5ec000 len=0x0000000000100000 kind=firmware efi=5
+mem: base=0x000000001f6ec000 len=0x0000000000080000 kind=reserved efi=0
+mem: base=0x000000001f76c000 len=0x0000000000012000 kind=acpi-reclaim efi=9
+mem: base=0x000000001f77e000 len=0x0000000000080000 kind=acpi-nvs efi=10
+mem: base=0x000000001f7fe000 len=0x0000000000602000 kind=usable efi=4
+mem: base=0x000000001fe00000 len=0x0000000000081000 kind=usable efi=7
+mem: base=0x000000001fe81000 len=0x0000000000020000 kind=usable efi=4
+mem: base=0x000000001fea1000 len=0x000000000002e000 kind=usable efi=3
+mem: base=0x000000001fecf000 len=0x0000000000011000 kind=usable efi=4
+mem: base=0x000000001fee0000 len=0x0000000000014000 kind=usable efi=3
+mem: base=0x000000001fef4000 len=0x0000000000084000 kind=firmware efi=6
+mem: base=0x000000001ff78000 len=0x0000000000088000 kind=acpi-nvs efi=10
+mem: base=0x00000000b0000000 len=0x0000000010000000 kind=reserved efi=0
+mem: base=0x00000000ffc00000 len=0x0000000000400000 kind=mmio efi=11
+mem: usable-bytes=0x000000001f930000
+fb: self-test ok
+pmm: self-test ok free-pages=129167
+vmm: self-test ok hhdm=0xffff800000000000
+heap: self-test ok committed=16384
+gdt: loaded
+idt: self-test ok vector=0xF0
+timer: self-test ok ticks=4 source=pit
+task: worker ran id=2 name=m0-worker
+task: idle resumed count=2
+M0_OK TweakKernel 0.1.0-m0 idle ticks=7
