@@ -88,6 +88,13 @@ int fbcon_init(const FbInfo *fb) {
     return 0;
 }
 
+void fbcon_use_hhdm(u64 hhdm_base) {
+    if (!g_fb_ok || hhdm_base == 0) {
+        return;
+    }
+    g_pix = (volatile u32 *)(uptr)(hhdm_base + g_fb.base);
+}
+
 void fbcon_putc(char c) {
     if (!g_fb_ok) {
         return;

@@ -34,6 +34,11 @@ KERNEL_SRCS := \
 	kernel/core/heap.c \
 	kernel/core/timer.c \
 	kernel/core/task.c \
+	kernel/core/handle.c \
+	kernel/core/sched.c \
+	kernel/core/userva.c \
+	kernel/core/userelf.c \
+	kernel/core/process.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
@@ -45,13 +50,14 @@ KERNEL_SRCS := \
 	kernel/arch/x86_64/idt.c \
 	kernel/arch/x86_64/stack.c
 
-KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S
+KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S kernel/arch/x86_64/syscall.S
 BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c \
 	kernel/core/string.c kernel/core/compiler_rt.c kernel/platform/uefi/memmap.c
 
 KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
 	$(patsubst %.S,$(BUILD)/kernel/%.o,$(KERNEL_ASM)) \
-	$(BUILD)/kernel/isr.o
+	$(BUILD)/kernel/isr.o \
+	$(BUILD)/kernel/user_blobs.o
 BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
 
 .PHONY: all test qemu check clean
@@ -80,6 +86,23 @@ $(BUILD)/kernel/%.o: %.S
 $(BUILD)/kernel/isr.o: $(BUILD)/isr.S
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
+USER_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone \
+	-mgeneral-regs-only -m64 -fno-pic -fno-pie -fno-builtin \
+	-fno-asynchronous-unwind-tables -Wall -Wextra -Werror -O2 -I$(ROOT)/user
+USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
+	-T $(ROOT)/user/user.ld
+
+$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
+
+$(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf scripts/embed_user.py
+	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf
+
+$(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) linker/kernel.ld
 	$(LD) -nostdlib -static -z max-page-size=0x1000 -T $(ROOT)/linker/kernel.ld -o $@ $(KERNEL_OBJS)
 
@@ -97,10 +120,12 @@ $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
 	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c \
-		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c
+		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
+		kernel/core/handle.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
 	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
 		kernel/core/pmm.c kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c \
-		kernel/arch/x86_64/va.c
+		kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/sched.c kernel/core/userva.c \
+		kernel/core/userelf.c
 
 test: $(BUILD)/kernel.elf $(BUILD)/host-tests
 	$(BUILD)/host-tests $(BUILD)/kernel.elf

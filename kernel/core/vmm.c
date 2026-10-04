@@ -14,6 +14,7 @@ void vmm_init(u64 pml4_phys) {
             panic("HHDM mapping failed");
         }
     }
+    arch_paging_use_hhdm();
 }
 
 u64 vmm_hhdm(u64 phys) {

@@ -7,6 +7,7 @@
 #include "tweak/pmm.h"
 #include "tweak/task.h"
 #include "tweak/timer.h"
+#include "tweak/process.h"
 #include "tweak/uefi_mem.h"
 #include "tweak/version.h"
 #include "tweak/vmm.h"
@@ -144,7 +145,5 @@ void kmain(TweakHandoff *handoff) {
 
     klog("M0_OK %s %s idle ticks=%u\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION,
          (unsigned)timer_ticks());
-    for (;;) {
-        arch_halt();
-    }
+    process_enter();
 }

@@ -33,6 +33,26 @@ void arch_dump_state(void);
 u64 arch_forge_stack(u64 stack_top, u64 entry);
 void arch_switch(u64 *old_rsp, u64 *new_rsp);
 
+void arch_paging_use_hhdm(void);
+u64 arch_user_pml4_new(void);
+int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags);
+int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write);
+void arch_load_cr3(u64 pml4_phys);
+void arch_set_user_kernel_stack(u64 top);
+void arch_syscall_init(void);
+
+struct InterruptFrame;
+void arch_enter_user(struct InterruptFrame *frame) TWEAK_NORETURN;
+
+/* GS base swapped in on SYSCALL. Offsets are part of the entry ABI. */
+typedef struct TWEAK_ALIGN(16) {
+    u64 kernel_rsp;
+    u64 scratch;
+    u64 user_rsp;
+} ArchGs;
+
+extern ArchGs g_arch_gs;
+
 typedef struct {
     u16 pml4;
     u16 pdpt;

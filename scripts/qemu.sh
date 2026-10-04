@@ -85,7 +85,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.1.0-m0" \
+    "TweakKernel 0.2.0-m1" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -94,7 +94,15 @@ for needle in \
     "idt: self-test ok" \
     "timer: self-test ok" \
     "task: worker ran" \
-    "M0_OK"
+    "M0_OK" \
+    "user: ring3" \
+    "syscall: pid=1" \
+    "syscall: pid=2" \
+    "sched: preempt" \
+    "proc: exit" \
+    "proc: fault" \
+    "init: mapped" \
+    "M1_OK TweakKernel 0.2.0-m1"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
@@ -110,5 +118,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 120 "$LOG" >&2 || true
     exit 1
 fi
-echo "M0 acceptance passed (QEMU status $QEMU_RC)"
+echo "M1 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

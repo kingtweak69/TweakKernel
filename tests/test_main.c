@@ -6,6 +6,11 @@
 #include "tweak/string.h"
 #include "tweak/uefi_mem.h"
 #include "tweak/arch.h"
+#include "tweak/handle.h"
+#include "tweak/sched.h"
+#include "tweak/syscall.h"
+#include "tweak/userelf.h"
+#include "tweak/userva.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,6 +134,73 @@ static void test_elf(const char *path) {
     free(buf);
 }
 
+static void test_m1(void) {
+    expect(user_span_ok(0x400000, 16) == 0, "user span image");
+    expect(user_span_ok(0xFFFFFFFF80000000ULL, 16) != 0, "user span rejects kernel");
+    expect(user_span_ok(0x7FFFFFFFFFFFFFF0ULL, 32) != 0, "user span rejects wrap");
+    expect(user_span_ok(0x400000, 0) != 0, "user span rejects empty");
+
+    u64 flags = 0;
+    expect(user_pte_flags(TWEAK_PF_R | TWEAK_PF_X, &flags) == 0, "pte exec");
+    expect((flags & TWEAK_VMM_USER) && (flags & TWEAK_VMM_NX) == 0 && (flags & TWEAK_VMM_WRITE) == 0,
+           "pte exec bits");
+    expect(user_pte_flags(TWEAK_PF_R | TWEAK_PF_W, &flags) == 0, "pte write");
+    expect((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) && (flags & TWEAK_VMM_USER), "pte write bits");
+    expect(user_pte_flags(0, &flags) != 0, "pte empty rejected");
+    expect(!tweak_syscall_supported(99) && tweak_syscall_supported(TWEAK_SYS_EXIT), "syscall numbers");
+
+    HandleTable table;
+    handle_init(&table);
+    i64 id = handle_open(&table, HANDLE_MAP, 0xA00000, 4096, TWEAK_VMM_WRITE);
+    HandleEnt ent;
+    expect(id == 1 && handle_lookup(&table, id, &ent) == 0 && ent.base == 0xA00000, "handle open");
+    expect(handle_lookup(&table, 0, &ent) != 0 && handle_lookup(&table, 99, &ent) != 0, "handle reject");
+    expect(handle_lookup(&table, 2, &ent) != 0, "handle empty slot");
+
+    u8 state[3] = {PROC_RUNNING, PROC_READY, PROC_DEAD};
+    expect(sched_pick(state, 3, 0) == 1, "sched next ready");
+    state[1] = PROC_FAULT;
+    expect(sched_pick(state, 3, 0) == 0, "sched skip fault");
+    u8 dead[2] = {PROC_DEAD, PROC_FAULT};
+    expect(sched_pick(dead, 2, 0) < 0, "sched none");
+
+    unsigned char good[128];
+    tweak_memset(good, 0, sizeof(good));
+    good[0] = 0x7F;
+    good[1] = 'E';
+    good[2] = 'L';
+    good[3] = 'F';
+    good[4] = 2;
+    good[5] = 1;
+    good[16] = 2;
+    good[18] = 62;
+    good[24] = 0x00;
+    good[25] = 0x00;
+    good[26] = 0x40;
+    good[32] = 64;
+    good[52] = 64;
+    good[54] = 56;
+    good[56] = 1;
+    good[64] = 1;
+    good[68] = TWEAK_PF_R | TWEAK_PF_X;
+    good[72] = 64;
+    good[80] = 0x00;
+    good[81] = 0x00;
+    good[82] = 0x40;
+    good[96] = 1;
+    good[104] = 1;
+    UserElf info;
+    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.entry == 0x400000 && info.segments == 1,
+           "user elf accept");
+    good[82] = 0x80;
+    good[83] = 0xFF;
+    good[84] = 0xFF;
+    good[85] = 0xFF;
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects kernel va");
+    good[0] = 0;
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects bad magic");
+}
+
 static void test_handoff_magic(void) {
     u8 bytes[8];
     u64 magic = TWEAK_HANDOFF_MAGIC;
@@ -146,6 +218,7 @@ int main(int argc, char **argv) {
     test_pmm();
     test_heap();
     test_elf(elf);
+    test_m1();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

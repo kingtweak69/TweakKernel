@@ -1,14 +1,18 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 0 boots a UEFI virtual
-machine, brings up memory, interrupts, a timer, and one kernel task, then
-idles without panicking.
+Freestanding x86_64 kernel for TweakOS. Milestone 1 (`0.2.0-m1` on
+`develop/m1`) boots the M0 UEFI path, enters ring 3, runs three isolated
+user processes, takes Tweak-native syscalls, preempts on the PIT, contains
+a user page fault, and reaches `M1_OK`.
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
+The syscall table is documented in [docs/SYSCALLS.md](docs/SYSCALLS.md).
 Future TweakDesktop, TweakShell, and TweakPkg are expected to sit on Tweak-native
 handles, not on Linux ABIs. POSIX, if it ever exists, would be a personality
 on top of that.
+
+The frozen M0 tag is `v0.1.0-m0` (`83e42f2`). M1 does not move it.
 
 ## Build
 

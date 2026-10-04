@@ -1,6 +1,8 @@
 #include "tweak/arch.h"
 #include "tweak/console.h"
+#include "tweak/frame.h"
 #include "tweak/panic.h"
+#include "tweak/process.h"
 
 typedef struct TWEAK_PACKED {
     u16 off0;
@@ -11,14 +13,6 @@ typedef struct TWEAK_PACKED {
     u32 off2;
     u32 zero;
 } IdtGate;
-
-typedef struct TWEAK_PACKED {
-    u64 r15, r14, r13, r12, r11, r10, r9, r8;
-    u64 rdi, rsi, rbp, rbx, rdx, rcx, rax;
-    u64 vector;
-    u64 err;
-    u64 rip, cs, rflags, rsp, ss;
-} InterruptFrame;
 
 static IdtGate g_idt[256];
 static ArchIrqFn g_irq[256];
@@ -55,6 +49,9 @@ static const char *exc_name(u64 vec) {
 void isr_dispatch(InterruptFrame *frame) {
     g_last = frame;
     if (frame->vector < 32) {
+        if (process_user_exception(frame)) {
+            return;
+        }
         klog("exception: vec=%u (%s) err=%x rip=%p cs=%x rflags=%x rsp=%p\n",
              (unsigned)frame->vector, exc_name(frame->vector), frame->err, (void *)frame->rip,
              (unsigned)frame->cs, frame->rflags, (void *)frame->rsp);

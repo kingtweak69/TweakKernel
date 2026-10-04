@@ -1,4 +1,39 @@
 #include "tweak/arch.h"
+#include "tweak/layout.h"
+
+ArchGs g_arch_gs;
+
+static u64 rdmsr(u32 msr) {
+    u32 lo;
+    u32 hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((u64)hi << 32) | lo;
+}
+
+static void wrmsr(u32 msr, u64 value) {
+    u32 lo = (u32)value;
+    u32 hi = (u32)(value >> 32);
+    __asm__ volatile("wrmsr" ::"a"(lo), "d"(hi), "c"(msr));
+}
+
+void arch_syscall_init(void) {
+    extern void syscall_entry(void);
+    const u32 MSR_EFER = 0xC0000080;
+    const u32 MSR_STAR = 0xC0000081;
+    const u32 MSR_LSTAR = 0xC0000082;
+    const u32 MSR_SFMASK = 0xC0000084;
+    const u32 MSR_GS_BASE = 0xC0000101;
+    const u32 MSR_KERNEL_GS_BASE = 0xC0000102;
+    u64 efer = rdmsr(MSR_EFER);
+    efer |= 1ULL | (1ULL << 11);
+    wrmsr(MSR_EFER, efer);
+    wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
+    wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
+    /* TF IF DF NT AC. IF stays set in the saved user RFLAGS, not in the kernel window. */
+    wrmsr(MSR_SFMASK, 0x44700ULL);
+    wrmsr(MSR_GS_BASE, 0);
+    wrmsr(MSR_KERNEL_GS_BASE, (u64)(uptr)&g_arch_gs);
+}
 
 void arch_halt(void) {
     __asm__ volatile("hlt");

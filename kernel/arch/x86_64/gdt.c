@@ -19,7 +19,7 @@ struct TWEAK_PACKED Tss {
     u16 iopb;
 };
 
-static u8 g_gdt[40];
+static u8 g_gdt[64];
 static struct Tss g_tss;
 static u8 g_df_stack[4096] TWEAK_ALIGN(16);
 
@@ -42,6 +42,10 @@ void arch_gdt_init(void) {
     g_tss.iopb = sizeof(g_tss);
     write_desc(1, 0, 0, 0x9A, 0x20);
     write_desc(2, 0, 0, 0x92, 0x00);
+    /* Index 5 is the SYSRET base. Index 6 is user data, index 7 is 64-bit user code. */
+    write_desc(5, 0, 0xFFFFF, 0xFA, 0xC0);
+    write_desc(6, 0, 0, 0xF2, 0x00);
+    write_desc(7, 0, 0, 0xFA, 0x20);
 
     u64 base = (u64)(uptr)&g_tss;
     u32 limit = sizeof(g_tss) - 1;
@@ -72,4 +76,9 @@ void arch_gdt_init(void) {
         "mov %%ax, %%gs\n\t"
         ::: "rax", "memory");
     __asm__ volatile("ltr %0" ::"r"((u16)0x18));
+}
+
+void arch_set_user_kernel_stack(u64 top) {
+    g_tss.rsp0 = top;
+    g_arch_gs.kernel_rsp = top;
 }

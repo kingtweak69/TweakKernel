@@ -14,7 +14,7 @@ Required serial markers, in the order the runner checks them:
 | Marker | What it proves |
 |---|---|
 | `tweakboot: jump` | UEFI loader left boot services and transferred to the kernel entry |
-| `TweakKernel 0.1.0-m0` | Kernel banner, version, and architecture string |
+| `TweakKernel 0.2.0-m1` | Kernel banner, version, and architecture string |
 | `handoff: magic ok` | `TweakHandoff` magic and protocol version matched |
 | `uefi-mem:` | Physical memory map was copied into the handoff and printed |
 | `pmm: self-test ok` | Allocate, free, and reallocate one physical page |
@@ -25,9 +25,32 @@ Required serial markers, in the order the runner checks them:
 | `task: worker ran` | A second kernel task ran on a switched stack and returned |
 | `M0_OK` | Idle loop reached after the worker exited |
 
-QEMU is expected to be stopped by the runner timeout after the idle `hlt`
-loop. Exit status 124 from `timeout` is success when the markers match.
-A missing marker or a panic line is failure.
+QEMU is expected to be stopped by the runner timeout after the system is
+idle in `tweak-init`. Exit status 124 from `timeout` is success when the
+markers match. A missing marker or a panic line is failure.
+
+The M0 version string in the banner is now `TweakKernel 0.2.0-m1`. `M0_OK`
+is still required. It is printed before any user process starts.
+
+## M1 acceptance
+
+`make qemu` also requires:
+
+| Marker | What it proves |
+|---|---|
+| `user: ring3` | A timer frame saved a ring-3 CS (`0x3B`) |
+| `syscall: pid=1` | `tweak-init` entered the Tweak syscall path |
+| `syscall: pid=2` | `m1-worker` entered it too |
+| `sched: preempt` | The PIT switched user processes without a yield |
+| `proc: exit` | One process exited through `TWEAK_SYS_EXIT` |
+| `proc: fault` | A user page fault was contained |
+| `init: mapped` | Init mapped anonymous memory through a handle and wrote it |
+| `M1_OK TweakKernel 0.2.0-m1` | All of the above had already happened |
+
+Host tests cover handle rejection, scheduler skip of dead/fault states,
+user-span checks, ELF rejection of a kernel virtual address, and the syscall
+number check. They do not replace the QEMU markers.
+
 
 Host tests cover the handoff magic, virtual-address split, UEFI descriptor
 stride, physical allocator, heap, and the linked ELF program headers
