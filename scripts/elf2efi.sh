@@ -20,7 +20,7 @@ TARGETS=$("$OBJCOPY" --info 2>/dev/null || true)
 case "$TARGETS" in
     *efi-app-x86_64*)
         # shellcheck disable=SC2086
-        "$OBJCOPY" $SECTIONS --target=efi-app-x86_64 "$INPUT" "$OUTPUT"
+        "$OBJCOPY" $SECTIONS -O efi-app-x86_64 "$INPUT" "$OUTPUT"
         ;;
     *pei-x86-64*)
         # Debian binutils 2.47 no longer exposes efi-app-x86_64, but the
