@@ -1,9 +1,10 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 2 (`0.3.0-m2` on
-`develop/m2`) keeps the frozen M1 ring-3 path and adds spawn, wait, sleep,
-anonymous map/unmap, a port IPC queue, handle rights, and reaping of user
-pages. It reaches `M2_OK` only after `M1_OK`. M2 is not tagged.
+Freestanding x86_64 kernel for TweakOS. Milestone 3 (`0.4.0-m3` on
+`develop/m3`) hardens anonymous VM, user copies, handle ownership and failure
+cleanup on the frozen M2 baseline. M0–M2 acceptance runs before M3 acceptance.
+M2 is frozen at annotated tag `v0.3.0-m2`
+(`b2337888de5688129890fd36c287b5a447d7185c`).
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
@@ -46,7 +47,7 @@ storage so OVMF can treat it as a removable ESP. Serial is COM1
 
 Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
-`task: worker ran`, `M0_OK`, the M1 ring-3 markers, and `M2_OK`, and that
+`task: worker ran`, `M0_OK`, the M1 ring-3 markers, and `M2_OK`, `M3_OK TweakKernel 0.4.0-m3`, and that
 does not contain `PANIC:`.
 
 ## Layout
@@ -69,7 +70,7 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 
 ## Status
 
-M0 and M1 are frozen. See [docs/M0-REPORT.md](docs/M0-REPORT.md) and
+M0, M1 and M2 are frozen. See [docs/M0-REPORT.md](docs/M0-REPORT.md) and
 [docs/M1-REPORT.md](docs/M1-REPORT.md). M2 evidence is
 [docs/M2-REPORT.md](docs/M2-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-is the design. [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) is the pass bar.
+is the design. M3 scope and evidence are in [docs/M3-REPORT.md](docs/M3-REPORT.md). [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) is the pass bar.

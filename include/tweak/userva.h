@@ -14,7 +14,7 @@ int user_pte_flags(u32 pf, u64 *out);
 int user_pte_chain_ok(u64 pml4e, u64 pdpte, u64 pde, u64 pte, int write);
 /* SYSRET is safe only for a canonical user RIP, user CS, and benign RFLAGS. */
 int user_resume_sysret_ok(u64 rip, u64 rflags, u64 cs);
-/* User #UD, #GP, and #PF. Not NMI, double fault, or machine check. Kernel CS never. */
+/* Synchronous user faults. Not NMI, double fault, or machine check; never kernel CS. */
 int user_fault_contained(u64 vector, u64 cs);
 
 /* Anonymous map commit. The cursor moves only when every page and the handle exist. */
