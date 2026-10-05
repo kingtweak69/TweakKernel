@@ -7,6 +7,7 @@
 #include "tweak/uefi_mem.h"
 #include "tweak/arch.h"
 #include "tweak/handle.h"
+#include "tweak/port.h"
 #include "tweak/sched.h"
 #include "tweak/syscall.h"
 #include "tweak/userelf.h"
@@ -232,6 +233,11 @@ static void test_m1(const char *kernel_elf) {
     expect(user_fault_contained(18, TWEAK_USER_CS) == 0, "machine check not contained");
 
     expect(!tweak_syscall_supported(99) && tweak_syscall_supported(TWEAK_SYS_EXIT), "syscall numbers");
+    expect(TWEAK_ABI_VERSION == 2, "abi version");
+    expect(tweak_syscall_supported(TWEAK_SYS_SLEEP) && tweak_syscall_supported(TWEAK_SYS_SPAWN) &&
+               tweak_syscall_supported(TWEAK_SYS_WAIT) && tweak_syscall_supported(TWEAK_SYS_INHERIT),
+           "m2 syscall numbers");
+    expect(!tweak_syscall_supported(TWEAK_SYS_COUNT), "syscall count is not a call");
 
     HandleTable table;
     HandleTable other;
@@ -260,6 +266,14 @@ static void test_m1(const char *kernel_elf) {
     }
     expect(handle_open(&table, HANDLE_MAP, 0xA00000, 4096, 0) < 0, "handle generation exhausted");
 
+    handle_init(&table);
+    i64 port_id = handle_open(&table, HANDLE_PORT, 1, 0, HANDLE_RIGHT_SEND);
+    expect(port_id > 0, "port handle open");
+    expect(handle_lookup_rights(&table, port_id, HANDLE_PORT, HANDLE_RIGHT_SEND, &ent) == 0, "rights allow send");
+    expect(handle_lookup_rights(&table, port_id, HANDLE_PORT, HANDLE_RIGHT_RECV, &ent) == -2, "rights deny recv");
+    expect(handle_lookup_rights(&table, port_id, HANDLE_MAP, HANDLE_RIGHT_SEND, &ent) == -1, "rights wrong type");
+    expect(handle_open(&table, HANDLE_PROC, 3, 9, HANDLE_RIGHT_WAIT) > 0, "proc handle open");
+
     u8 state[3] = {PROC_RUNNING, PROC_READY, PROC_DEAD};
     expect(sched_check(state, 3) == 0, "sched one running");
     expect(sched_pick(state, 3, 0) == 1, "sched next ready");
@@ -271,6 +285,30 @@ static void test_m1(const char *kernel_elf) {
     expect(sched_check(both, 2) != 0 && sched_pick(both, 2, 0) < 0, "sched rejects two running");
     u8 bad[1] = {9};
     expect(sched_check(bad, 1) != 0 && sched_pick(bad, 1, 0) < 0, "sched rejects unknown state");
+    u8 blocked[3] = {PROC_RUNNING, PROC_BLOCKED, PROC_READY};
+    expect(sched_check(blocked, 3) == 0 && sched_pick(blocked, 3, 0) == 2, "sched skips blocked");
+    u8 zombie[2] = {PROC_ZOMBIE, PROC_BLOCKED};
+    expect(sched_check(zombie, 2) == 0 && sched_pick(zombie, 2, 0) < 0, "sched skips zombie");
+
+    int port = port_create();
+    expect(port >= 0, "port create");
+    char ping[4] = {'p', 'i', 'n', 'g'};
+    expect(port_send(port, ping, 4) == 0, "port send");
+    char got[8];
+    u32 n = 0;
+    expect(port_recv(port, got, 8, &n) == 0 && n == 4 && got[0] == 'p' && got[3] == 'g', "port recv");
+    expect(port_recv(port, got, 8, &n) == -1, "port empty");
+    expect(port_send(port, ping, 4) == 0 && port_send(port, ping, 4) == 0 && port_send(port, ping, 4) == 0 &&
+               port_send(port, ping, 4) == 0 && port_send(port, ping, 4) == -1,
+           "port full");
+    port_unref(port);
+    expect(port_send(port, ping, 4) == -2, "port closed");
+    int again = port_create();
+    expect(again == port, "port slot reused");
+    port_ref(again);
+    port_unref(again);
+    expect(port_send(again, ping, 4) == 0, "port ref keeps queue");
+    port_unref(again);
 
     u64 cursor = TWEAK_USER_MAP_BASE;
     UserMapTxn txn;
@@ -326,8 +364,9 @@ static void test_m1(const char *kernel_elf) {
         expect(0, "user elf path");
         return;
     }
-    const char *names[] = {"init.elf", "worker.elf", "fault.elf", "ud.elf"};
-    for (unsigned n = 0; n < 4; n++) {
+    const char *names[] = {"init.elf", "worker.elf", "fault.elf", "ud.elf", "m2parent.elf",
+                           "m2child.elf", "m2hold.elf"};
+    for (unsigned n = 0; n < 7; n++) {
         char path[512];
         snprintf(path, sizeof(path), "%.*s/user/%s", (int)(slash - kernel_elf), kernel_elf, names[n]);
         FILE *elf = fopen(path, "rb");

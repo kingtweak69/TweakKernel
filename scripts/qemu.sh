@@ -85,7 +85,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.2.0-m1" \
+    "TweakKernel 0.3.0-m2" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -104,7 +104,22 @@ for needle in \
     "vec=6" \
     "ud: enter" \
     "init: mapped" \
-    "M1_OK TweakKernel 0.2.0-m1"
+    "M1_OK TweakKernel 0.3.0-m2" \
+    "sleep: woke" \
+    "anon: unmapped" \
+    "spawn: rejected" \
+    "child: perm" \
+    "ipc: recv" \
+    "proc: block" \
+    "proc: wake" \
+    "wait: stale" \
+    "reap: balanced" \
+    "orphan: detached" \
+    "orphan: child" \
+    "orphan: exited" \
+    "orphan: reused" \
+    "orphan: reaped" \
+    "M2_OK TweakKernel 0.3.0-m2"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
@@ -112,14 +127,14 @@ do
     fi
 done
 if grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
-    grep -q "init: invalid accepted" "$LOG"; then
-    echo "serial log contains PANIC or a fault that resumed" >&2
+    grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
+    echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
 fi
 first_line() {
     grep -n "$1" "$LOG" | head -n 1 | cut -d: -f1
 }
-ok_line=$(first_line "M1_OK TweakKernel 0.2.0-m1")
+ok_line=$(first_line "M1_OK TweakKernel 0.3.0-m2")
 if [ -n "$ok_line" ]; then
     for earlier in \
         "vec=6" \
@@ -137,10 +152,37 @@ if [ -n "$ok_line" ]; then
         fi
     done
 fi
+m2_line=$(first_line "M2_OK TweakKernel 0.3.0-m2")
+if [ -z "$ok_line" ] || [ -z "$m2_line" ] || [ "$m2_line" -lt "$ok_line" ]; then
+    echo "M2_OK is not after M1_OK" >&2
+    fail=1
+fi
+if [ -n "$m2_line" ]; then
+    for earlier in \
+        "sleep: woke" \
+        "anon: unmapped" \
+        "spawn: rejected" \
+        "child: perm" \
+        "ipc: recv" \
+        "reap: balanced" \
+        "wait: stale" \
+        "orphan: detached" \
+        "orphan: child" \
+        "orphan: exited" \
+        "orphan: reused" \
+        "orphan: reaped"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -gt "$m2_line" ]; then
+            echo "M2_OK is not after: $earlier" >&2
+            fail=1
+        fi
+    done
+fi
 if [ "$fail" -ne 0 ]; then
     echo "----- serial log -----" >&2
-    tail -n 120 "$LOG" >&2 || true
+    tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M1 acceptance passed (QEMU status $QEMU_RC)"
+echo "M2 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

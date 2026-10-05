@@ -7,7 +7,9 @@ enum {
     PROC_READY = 1,
     PROC_RUNNING = 2,
     PROC_DEAD = 3,
-    PROC_FAULT = 4
+    PROC_FAULT = 4,
+    PROC_BLOCKED = 5,
+    PROC_ZOMBIE = 6
 };
 
 /* 0 when every state is known and at most one slot is RUNNING. */

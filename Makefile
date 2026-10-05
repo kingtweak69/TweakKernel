@@ -35,6 +35,7 @@ KERNEL_SRCS := \
 	kernel/core/timer.c \
 	kernel/core/task.c \
 	kernel/core/handle.c \
+	kernel/core/port.c \
 	kernel/core/sched.c \
 	kernel/core/userva.c \
 	kernel/core/userelf.c \
@@ -75,7 +76,7 @@ $(BUILD)/isr.S $(BUILD)/isr_table.h: scripts/gen_isr.py | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h
+$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h $(wildcard $(ROOT)/include/tweak/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -97,9 +98,11 @@ $(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h 
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
-		$(BUILD)/user/ud.elf scripts/embed_user.py
+		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
+		$(BUILD)/user/m2hold.elf scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
-		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf
+		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)
@@ -123,11 +126,11 @@ $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
-		kernel/core/handle.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
+		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
 	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
 		kernel/core/pmm.c kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c \
-		kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/sched.c kernel/core/userva.c \
-		kernel/core/userelf.c
+		kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c kernel/core/sched.c \
+		kernel/core/userva.c kernel/core/userelf.c
 
 test: $(BUILD)/kernel.elf $(BUILD)/host-tests
 	$(BUILD)/host-tests $(BUILD)/kernel.elf

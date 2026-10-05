@@ -14,7 +14,7 @@ Required serial markers, in the order the runner checks them:
 | Marker | What it proves |
 |---|---|
 | `tweakboot: jump` | UEFI loader left boot services and transferred to the kernel entry |
-| `TweakKernel 0.2.0-m1` | Kernel banner, version, and architecture string |
+| `TweakKernel 0.3.0-m2` | Kernel banner, version, and architecture string |
 | `handoff: magic ok` | `TweakHandoff` magic and protocol version matched |
 | `uefi-mem:` | Physical memory map was copied into the handoff and printed |
 | `pmm: self-test ok` | Allocate, free, and reallocate one physical page |
@@ -29,8 +29,8 @@ QEMU is expected to be stopped by the runner timeout after the system is
 idle in `tweak-init`. Exit status 124 from `timeout` is success when the
 markers match. A missing marker or a panic line is failure.
 
-The M0 version string in the banner is now `TweakKernel 0.2.0-m1`. `M0_OK`
-is still required. It is printed before any user process starts.
+The banner version is `TweakKernel 0.3.0-m2`. `M0_OK` is still required. It is
+printed before any user process starts. The frozen M0 tag remains `v0.1.0-m0`.
 
 ## M1 acceptance
 
@@ -47,25 +47,53 @@ is still required. It is printed before any user process starts.
 | `vec=6` | `m1-ud` took `#UD` and the kernel continued |
 | `ud: enter` | That program ran in user mode before the opcode fault |
 | `init: mapped` | Init mapped anonymous memory through a handle and wrote it |
-| `M1_OK TweakKernel 0.2.0-m1` | Printed only after ring 3, two syscall entries, a preempt, `#PF`, `#UD`, init's map and handle, the rejected handle, the unknown syscall, clean exits from `tweak-init` and `m1-worker`, and every test process is dead or faulted |
+| `M1_OK TweakKernel 0.3.0-m2` | Printed only after ring 3, two syscall entries, a preempt, `#PF`, `#UD`, init's map and handle, the rejected handle, the unknown syscall, and clean exits from `tweak-init` and `m1-worker` |
 
-`fault: leaked`, `ud: leaked`, and `init: invalid accepted` must not appear.
-`M1_OK` must come after `vec=6`, `init: mapped`, `id=4 -> -5`, `id=99 -> -1`,
-both clean exits, and the page fault. The kernel then halts.
+`fault: leaked`, `ud: leaked`, `init: invalid accepted`, and `reap: leak` must
+not appear. `M1_OK` must come after `vec=6`, `init: mapped`, `id=4 -> -5`,
+`id=99 -> -1`, both clean exits, and the page fault. M1 does not halt. The
+frozen M1 tag remains `v0.2.0-m1`. Later processes may still be running.
 
 Host tests cover non-canonical spans, W^X, the SYSRET resume predicate,
 contained vectors versus NMI and double fault, generational handles (stale
-id, other table, kernel pointer), scheduler rejection of two `RUNNING` slots,
-map rollback when the handle is not installed, and ELF rejection of `ET_DYN`,
-overlap, write+execute, and a non-executable entry. They do not replace the
-QEMU markers. M1 is not frozen.
+id, other table, kernel pointer), scheduler rejection of two `RUNNING` slots
+and of unknown states, blocked and zombie slots not being picked, map
+rollback when the handle is not installed, ELF rejection of `ET_DYN`,
+overlap, write+execute, and a non-executable entry, capability rights, and
+the port queue. They do not replace the QEMU markers.
+
+## M2 acceptance
+
+`make qemu` also requires these markers, and `M2_OK` must come after `M1_OK`
+and after every marker in this list:
+
+| Marker | What it proves |
+|---|---|
+| `sleep: woke` | `m2-parent` blocked on `TWEAK_SYS_SLEEP` and resumed |
+| `proc: block` | A task left the run queue |
+| `proc: wake` | The timer made that sleeper runnable again |
+| `anon: unmapped` | Anonymous memory was mapped, written, and unmapped |
+| `spawn: rejected` | An unknown executable name did not create a process |
+| `child: perm` | The child's send-only port handle rejected receive |
+| `ipc: recv` | The parent received `ping` from the isolated child |
+| `wait: stale` | A second wait on the closed process handle failed |
+| `reap: balanced` | Four spawned children freed exactly the pages they held |
+| `orphan: detached` | `m2-parent` exited while `m2-hold` was still alive |
+| `orphan: child` | That child ran after the parent was gone |
+| `orphan: exited` | The child then exited and its pages were already released |
+| `orphan: reused` | The child's slot was allocated again |
+| `orphan: reaped` | The process that reused the slot exited and was reaped |
+| `M2_OK TweakKernel 0.3.0-m2` | All of the above, plus the parent's clean exit |
+
+M2 is not tagged. Out of scope: SMP, filesystems, storage, networking, USB,
+audio, GPU, a GUI, and any POSIX or Linux personality.
 
 
-Host tests cover the handoff magic, virtual-address split, UEFI descriptor
-stride, physical allocator, heap, and the linked ELF program headers
+
+Host tests also cover the handoff magic, virtual-address split, UEFI descriptor
+stride, physical allocator, heap, and the linked kernel ELF program headers
 (higher-half entry, load address `0x200000`, text not writable). They do not
 replace the QEMU boot.
 
-Out of scope for this bar: SMP, user mode, a syscall ABI, filesystems,
-networking, USB, audio, GPU acceleration, ACPI interpretation, and any
-POSIX personality.
+Out of scope for this bar: SMP, filesystems, networking, USB, audio, GPU
+acceleration, ACPI interpretation, and any POSIX personality.

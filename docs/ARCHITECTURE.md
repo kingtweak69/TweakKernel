@@ -213,10 +213,59 @@ any mapping. `ET_DYN`, `PT_INTERP`, `PT_DYNAMIC`, overlapping loads,
 write+execute, kernel virtual addresses, and an entry that is not inside an
 executable `PT_LOAD` are rejected. There is no dynamic linker.
 
-Still absent after M1: filesystem, storage drivers, networking, USB, audio,
-GPU, GUI, POSIX, Linux ABI, SMP, an APIC, reaping of a dead process's
-physical pages, and a full capability model. The handle table is only the
-map object. Unmap still does not free intermediate page-table pages. The
-identity map in the kernel CR3 is still executable. Single core only. M1 is
-not frozen.
+Still absent after M1, and still absent after M2: filesystem, storage drivers,
+networking, USB, audio, GPU, GUI, POSIX, Linux ABI, SMP, and an APIC. The
+identity map in the kernel CR3 is still executable. Single core only.
+
+M1 is frozen at tag `v0.2.0-m1` (`9dac452`). M2 does not move that tag.
+
+## What M2 adds
+
+M2 is a small native process runtime on the M1 isolation rules. The version
+string is `0.3.0-m2`. It is not tagged.
+
+- `kernel/core/process.c` creates up to eight processes. Boot still starts
+  `tweak-init`, `m1-worker`, `m1-fault`, and `m1-ud`. It also starts
+  `m2-parent`, which may spawn the embedded images `m2-child` and `m2-hold`.
+- Spawn returns a process handle with the wait right. The parent can pass one
+  of its port handles. The child receives a send-only duplicate and reads it
+  with `TWEAK_SYS_INHERIT`. Handle tables stay process-local.
+- Exit and contained `#PF`, `#UD`, and `#GP` call the same teardown. The user
+  half of the page tables (PML4 slots 0..255) is freed, including leaves and
+  the intermediate tables. Kernel slots 256..511 are not freed. The kernel
+  stack is a heap allocation, so it is freed only after the CPU has switched
+  to another stack. Handles are closed. A port's last reference frees the queue.
+- A spawned child is counted. Destroy must free exactly the pages charged to
+  that process (leaf pages plus page-table pages). Four balanced spawn/exit
+  cycles are required before `M2_OK`. A mismatch sets a leak and suppresses
+  the marker.
+- `TWEAK_SYS_ANON` and `TWEAK_SYS_UNMAP` share the M1 map window. Unmap frees
+  leaves and requires the write right. Page-table pages from that mapping are
+  reclaimed when the process dies.
+- `kernel/core/port.c` is a fixed kernel queue: 8 ports, 4 messages, 64 bytes.
+  Send copies from the sender and either wakes a blocked receiver or leaves
+  the bytes queued. It does not block. Receive copies into the receiver only
+  in that receiver's address space.
+- The scheduler states are unused, ready, running, dead, fault, blocked, and
+  zombie. `sched_pick` still returns only ready or running. Sleep, receive,
+  and wait are blocked. A dead child with a live parent is a zombie until
+  wait. The parent link is the parent's pid, not only the slot index. If the
+  parent exits or faults first, live children are detached and zombie children
+  are cleared, so a reused slot cannot inherit them. A detached child is
+  reaped when it exits. The idle path halts with interrupts enabled when
+  someone is blocked and nobody is runnable, so a timer tick can wake a
+  sleeper. `M1_OK` does not halt. `M2_OK` is printed only after `M1_OK` and
+  after the orphan test reuses the child's slot, and the kernel then halts
+  if nothing remains runnable.
+- Handle flags are capability rights (read, write, send, receive, wait), not
+  page-table bits. A missing right returns `TWEAK_ERR_PERM` (-6). A full port
+  returns `TWEAK_ERR_AGAIN` (-7).
+
+`M2_OK TweakKernel 0.3.0-m2` requires the M1 marker, a real sleep of the
+requested ticks, an anonymous map that unmapped cleanly, a rejected spawn
+name, a send/receive of `ping` between the two user processes, a send-only
+receive denied with `PERM`, a child exit status of 42 collected by wait, a
+stale second wait, four balanced reaps, and a clean parent exit. No
+filesystem, device, or second CPU was added to reach that.
+
 

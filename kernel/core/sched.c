@@ -6,7 +6,7 @@ int sched_check(const u8 *state, int count) {
     }
     int running = 0;
     for (int i = 0; i < count; i++) {
-        if (state[i] > PROC_FAULT) {
+        if (state[i] > PROC_ZOMBIE) {
             return -1;
         }
         if (state[i] == PROC_RUNNING) {

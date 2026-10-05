@@ -1,9 +1,9 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 1 (`0.2.0-m1` on
-`develop/m1`) boots the M0 UEFI path, enters ring 3, runs four isolated
-user processes, takes Tweak-native syscalls, preempts on the PIT, contains
-user `#PF` and `#UD`, and reaches `M1_OK`. M1 is not frozen.
+Freestanding x86_64 kernel for TweakOS. Milestone 2 (`0.3.0-m2` on
+`develop/m2`) keeps the frozen M1 ring-3 path and adds spawn, wait, sleep,
+anonymous map/unmap, a port IPC queue, handle rights, and reaping of user
+pages. It reaches `M2_OK` only after `M1_OK`. M2 is not tagged.
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
@@ -12,7 +12,8 @@ Future TweakDesktop, TweakShell, and TweakPkg are expected to sit on Tweak-nativ
 handles, not on Linux ABIs. POSIX, if it ever exists, would be a personality
 on top of that.
 
-The frozen M0 tag is `v0.1.0-m0` (`83e42f2`). M1 does not move it.
+The frozen M0 tag is `v0.1.0-m0` (`83e42f2`). The frozen M1 tag is
+`v0.2.0-m1` (`9dac452`). This branch does not move either tag.
 
 ## Build
 
@@ -45,7 +46,8 @@ storage so OVMF can treat it as a removable ESP. Serial is COM1
 
 Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
-`task: worker ran`, and `M0_OK`, and that does not contain `PANIC:`.
+`task: worker ran`, `M0_OK`, the M1 ring-3 markers, and `M2_OK`, and that
+does not contain `PANIC:`.
 
 ## Layout
 
@@ -59,7 +61,7 @@ include/tweak/        kernel-facing headers
 linker/               kernel ELF and EFI ELF scripts
 scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
-docs/                 architecture, acceptance, M0 report
+docs/                 architecture, acceptance, M0, M1, and M2 reports
 ```
 
 The bitmap font in `kernel/font/font8x8_basic.h` is public domain
@@ -67,6 +69,7 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 
 ## Status
 
-See [docs/M0-REPORT.md](docs/M0-REPORT.md). Read that before treating any
-subsystem as finished. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
-design, [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) is the pass bar.
+M0 and M1 are frozen. See [docs/M0-REPORT.md](docs/M0-REPORT.md) and
+[docs/M1-REPORT.md](docs/M1-REPORT.md). M2 evidence is
+[docs/M2-REPORT.md](docs/M2-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+is the design. [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) is the pass bar.

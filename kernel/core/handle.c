@@ -35,10 +35,14 @@ static int slot_of(const HandleTable *table, i64 id, int *index_out) {
 }
 
 i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags) {
-    if (table == 0 || type != HANDLE_MAP) {
+    if (table == 0 || type == HANDLE_NONE) {
         return -1;
     }
-    if (user_span_ok(base, length) != 0) {
+    if (type == HANDLE_MAP) {
+        if (user_span_ok(base, length) != 0) {
+            return -1;
+        }
+    } else if (type != HANDLE_PORT && type != HANDLE_PROC) {
         return -1;
     }
     for (int i = 0; i < HANDLE_SLOTS; i++) {
@@ -59,12 +63,19 @@ i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags) {
 }
 
 int handle_lookup(const HandleTable *table, i64 id, u32 expect, HandleEnt *out) {
+    return handle_lookup_rights(table, id, expect, 0, out);
+}
+
+int handle_lookup_rights(const HandleTable *table, i64 id, u32 expect, u32 need_rights, HandleEnt *out) {
     int index = 0;
     if (out == 0 || expect == HANDLE_NONE || slot_of(table, id, &index) != 0) {
         return -1;
     }
     if (table->ent[index].type != expect) {
         return -1;
+    }
+    if (need_rights != 0 && (table->ent[index].flags & need_rights) != need_rights) {
+        return -2;
     }
     *out = table->ent[index];
     return 0;

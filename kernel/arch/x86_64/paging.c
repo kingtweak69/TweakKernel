@@ -7,6 +7,21 @@
 static u64 *g_pml4;
 static u64 g_pml4_phys;
 static int g_use_hhdm;
+static u32 *g_user_charge;
+
+static void charge_page(void) {
+    if (g_user_charge) {
+        (*g_user_charge)++;
+    }
+}
+
+void arch_user_charge(u32 *counter) {
+    g_user_charge = counter;
+}
+
+u64 arch_kernel_cr3(void) {
+    return g_pml4_phys;
+}
 static int g_nxe;
 
 static u64 *phys_ptr(u64 phys) {
@@ -29,6 +44,7 @@ static u64 alloc_table(void) {
     for (int i = 0; i < 512; i++) {
         p[i] = 0;
     }
+    charge_page();
     return phys;
 }
 
@@ -390,6 +406,62 @@ int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write) {
         addr = next;
     }
     return 0;
+}
+
+static u32 free_owned(u64 entry) {
+    u64 phys = entry & 0x000FFFFFFFFFF000ULL;
+    if (phys == 0) {
+        return 0;
+    }
+    pmm_free(phys);
+    return 1;
+}
+
+u32 arch_user_as_destroy(u64 pml4_phys) {
+    if (!g_use_hhdm || pml4_phys == 0) {
+        return 0;
+    }
+    u64 root_phys = pml4_phys & ~0xFFFULL;
+    u64 *root = phys_ptr(root_phys);
+    u32 freed = 0;
+    for (int i4 = 0; i4 < 256; i4++) {
+        u64 e4 = root[i4];
+        if ((e4 & TWEAK_VMM_PRESENT) == 0 || (e4 & TWEAK_VMM_PS)) {
+            continue;
+        }
+        u64 *pdpt = phys_ptr(e4 & 0x000FFFFFFFFFF000ULL);
+        for (int i3 = 0; i3 < 512; i3++) {
+            u64 e3 = pdpt[i3];
+            if ((e3 & TWEAK_VMM_PRESENT) == 0 || (e3 & TWEAK_VMM_PS)) {
+                continue;
+            }
+            u64 *pd = phys_ptr(e3 & 0x000FFFFFFFFFF000ULL);
+            for (int i2 = 0; i2 < 512; i2++) {
+                u64 e2 = pd[i2];
+                if ((e2 & TWEAK_VMM_PRESENT) == 0 || (e2 & TWEAK_VMM_PS)) {
+                    continue;
+                }
+                u64 *pt = phys_ptr(e2 & 0x000FFFFFFFFFF000ULL);
+                for (int i1 = 0; i1 < 512; i1++) {
+                    u64 e1 = pt[i1];
+                    if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
+                        continue;
+                    }
+                    freed += free_owned(e1);
+                    pt[i1] = 0;
+                }
+                freed += free_owned(e2);
+                pd[i2] = 0;
+            }
+            freed += free_owned(e3);
+            pdpt[i3] = 0;
+        }
+        freed += free_owned(e4);
+        root[i4] = 0;
+    }
+    pmm_free(root_phys);
+    freed++;
+    return freed;
 }
 
 void arch_load_cr3(u64 pml4_phys) {
