@@ -47,10 +47,11 @@ is still required. It is printed before any user process starts.
 | `vec=6` | `m1-ud` took `#UD` and the kernel continued |
 | `ud: enter` | That program ran in user mode before the opcode fault |
 | `init: mapped` | Init mapped anonymous memory through a handle and wrote it |
-| `M1_OK TweakKernel 0.2.0-m1` | Ring 3, two syscalls, a preempt, an exit, and a fault had already happened |
+| `M1_OK TweakKernel 0.2.0-m1` | Printed only after ring 3, two syscall entries, a preempt, `#PF`, `#UD`, init's map and handle, the rejected handle, the unknown syscall, clean exits from `tweak-init` and `m1-worker`, and every test process is dead or faulted |
 
-`fault: leaked` and `ud: leaked` must not appear. Those strings sit after the
-faulting instruction.
+`fault: leaked`, `ud: leaked`, and `init: invalid accepted` must not appear.
+`M1_OK` must come after `vec=6`, `init: mapped`, `id=4 -> -5`, `id=99 -> -1`,
+both clean exits, and the page fault. The kernel then halts.
 
 Host tests cover non-canonical spans, W^X, the SYSRET resume predicate,
 contained vectors versus NMI and double fault, generational handles (stale

@@ -53,8 +53,14 @@ static int g_count;
 static int g_cur = -1;
 static int g_active;
 static int g_preempts;
-static int g_faults;
-static int g_exits;
+static int g_pf;
+static int g_ud;
+static int g_map_ok;
+static int g_handle_ok;
+static int g_bad_handle;
+static int g_bad_nosys;
+static int g_init_exit;
+static int g_worker_exit;
 static unsigned g_ring3;
 static unsigned g_sysmask;
 static int g_m1_done;
@@ -62,6 +68,19 @@ static int g_sys_logs;
 static int g_tick_logged;
 
 InterruptFrame *syscall_dispatch(InterruptFrame *frame);
+
+static int procs_settled(void) {
+    if (g_count <= 0) {
+        return 0;
+    }
+    for (int i = 0; i < g_count; i++) {
+        u8 st = g_proc[i].state;
+        if (st != PROC_DEAD && st != PROC_FAULT) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 static void check_m1(void) {
     if (g_m1_done) {
@@ -77,10 +96,22 @@ static void check_m1(void) {
             sys++;
         }
     }
-    if (rings >= 2 && sys >= 2 && g_preempts >= 1 && g_exits >= 1 && g_faults >= 1) {
-        g_m1_done = 1;
-        klog("M1_OK %s %s\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION);
+    /* Printed only after the acceptance processes have all stopped and the
+     * runtime checks have actually happened: ring 3, syscalls, preemption,
+     * #PF, #UD, a live map, the rejected handle, the unknown syscall, and
+     * clean exits from tweak-init and m1-worker.
+     */
+    if (rings < 2 || sys < 2 || g_preempts < 1 || !procs_settled()) {
+        return;
     }
+    if (!g_pf || !g_ud || !g_map_ok || !g_handle_ok || !g_bad_handle || !g_bad_nosys) {
+        return;
+    }
+    if (!g_init_exit || !g_worker_exit) {
+        return;
+    }
+    g_m1_done = 1;
+    klog("M1_OK %s %s\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION);
 }
 
 static void note_ring3(const InterruptFrame *frame) {
@@ -119,7 +150,14 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
     }
     int next = pick_from(cur);
     if (next < 0) {
-        panic("no runnable process");
+        check_m1();
+        if (!g_m1_done) {
+            panic("no runnable process");
+        }
+        arch_cli();
+        for (;;) {
+            arch_halt();
+        }
     }
     if (next == cur) {
         return frame;
@@ -234,10 +272,12 @@ static void log_syscall(const Proc *proc, u64 num, i64 ret) {
         klog("syscall: pid=%u id=%u -> ticks\n", (unsigned)proc->pid, (unsigned)num);
         return;
     }
-    if (g_sys_logs >= 12) {
+    if (g_sys_logs >= 12 && ret >= 0) {
         return;
     }
-    g_sys_logs++;
+    if (ret >= 0) {
+        g_sys_logs++;
+    }
     klog("syscall: pid=%u id=%u -> %d\n", (unsigned)proc->pid, (unsigned)num, (int)ret);
 }
 
@@ -308,7 +348,12 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     if (num == TWEAK_SYS_EXIT) {
         proc->exit_status = (int)arg0;
         proc->state = PROC_DEAD;
-        g_exits++;
+        if (proc->exit_status == 0 && tweak_strcmp(proc->name, "tweak-init") == 0) {
+            g_init_exit = 1;
+        }
+        if (proc->exit_status == 0 && tweak_strcmp(proc->name, "m1-worker") == 0) {
+            g_worker_exit = 1;
+        }
         klog("proc: exit pid=%u status=%d name=%s\n", (unsigned)proc->pid, proc->exit_status, proc->name);
         klog("syscall: pid=%u id=%u -> exit\n", (unsigned)proc->pid, (unsigned)num);
         check_m1();
@@ -335,6 +380,16 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = -TWEAK_ERR_NOSYS;
     }
     log_syscall(proc, num, ret);
+    if (num == TWEAK_SYS_MAP && ret > 0) {
+        g_map_ok = 1;
+    } else if (num == TWEAK_SYS_HANDLE && ret > 0) {
+        g_handle_ok = 1;
+    } else if (num == TWEAK_SYS_HANDLE && ret == -TWEAK_ERR_BADH) {
+        g_bad_handle = 1;
+    }
+    if (ret == -TWEAK_ERR_NOSYS) {
+        g_bad_nosys = 1;
+    }
     frame->rax = (u64)ret;
     check_m1();
     return frame;
@@ -359,13 +414,16 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
         Proc *proc = &g_proc[g_cur];
         proc->state = PROC_FAULT;
         proc->exit_status = -1;
-        g_faults++;
         if (frame->vector == 14) {
+            g_pf = 1;
             klog("proc: fault pid=%u vec=%u cr2=%p rip=%p name=%s\n", (unsigned)proc->pid,
                  (unsigned)frame->vector, (void *)arch_read_cr2(), (void *)frame->rip, proc->name);
         } else {
-            klog("proc: fault pid=%u vec=%u rip=%p name=%s\n", (unsigned)proc->pid, (unsigned)frame->vector,
-                 (void *)frame->rip, proc->name);
+            if (frame->vector == 6) {
+                g_ud = 1;
+            }
+            klog("proc: fault pid=%u vec=%u rip=%p name=%s\n", (unsigned)proc->pid,
+                 (unsigned)frame->vector, (void *)frame->rip, proc->name);
         }
         check_m1();
         return switch_from(g_cur, frame, 0);

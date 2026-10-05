@@ -111,9 +111,31 @@ do
         fail=1
     fi
 done
-if grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG"; then
+if grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+    grep -q "init: invalid accepted" "$LOG"; then
     echo "serial log contains PANIC or a fault that resumed" >&2
     fail=1
+fi
+first_line() {
+    grep -n "$1" "$LOG" | head -n 1 | cut -d: -f1
+}
+ok_line=$(first_line "M1_OK TweakKernel 0.2.0-m1")
+if [ -n "$ok_line" ]; then
+    for earlier in \
+        "vec=6" \
+        "init: mapped" \
+        "id=4 -> -5" \
+        "id=99 -> -1" \
+        "proc: exit pid=1" \
+        "proc: exit pid=2" \
+        "proc: fault pid=3"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -gt "$ok_line" ]; then
+            echo "M1_OK is not after: $earlier" >&2
+            fail=1
+        fi
+    done
 fi
 if [ "$fail" -ne 0 ]; then
     echo "----- serial log -----" >&2

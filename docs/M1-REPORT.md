@@ -15,10 +15,11 @@ showed, without `PANIC:`, `fault: leaked`, or `ud: leaked`:
 - `syscall:` from the live processes, including map handle `257` (`(1 << 8) | 1`)
 - `init: mapped` after a handle was turned into a user pointer and written
 - `proc: fault pid=3 vec=14 cr2=0x1000` and the kernel kept scheduling
-- `proc: fault pid=4 vec=6` from `ud2` after `ud: enter` (this line can land after `M1_OK`; the kernel still does not panic)
-- `proc: exit pid=2 status=0`
-- `syscall: pid=1 id=4 -> -5` and `id=99 -> -1` (bad handle, unknown number)
-- `M1_OK TweakKernel 0.2.0-m1`
+- `proc: fault pid=4 vec=6` from `ud2` after `ud: enter`
+- `proc: exit pid=2 status=0` and `proc: exit pid=1 status=0` after init's map,
+  rejected handle (`id=4 -> -5`), and unknown syscall (`id=99 -> -1`)
+- `M1_OK TweakKernel 0.2.0-m1` only once every test process is dead or faulted
+  and those checks have already been logged. The kernel then halts.
 
 ## Hardening in this tree
 

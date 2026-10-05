@@ -26,8 +26,11 @@ void main(void) {
         write_str("init: invalid accepted\n");
         tweak_exit(1);
     }
-    for (;;) {
+    /* Checks are done. Stay runnable so the PIT can preempt before exit. */
+    unsigned long start = tweak_ticks();
+    while (tweak_ticks() - start < 2) {
         for (volatile int spin = 0; spin < 200000; spin++) {
         }
     }
+    tweak_exit(0);
 }
