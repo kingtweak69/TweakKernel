@@ -113,3 +113,69 @@ and defer the kernel stack until the CPU has left it. If a parent is already
 waiting, it is woken with the status and the process slot is reused. Otherwise
 the slot stays a zombie until `TWEAK_SYS_WAIT`. A second wait on the closed
 handle returns `BADH`.
+
+## M3 additive extension (ABI 2)
+
+M2's numbers, ABI query result `2`, and existing programs are preserved.
+M3 appends calls; unknown calls still return NOSYS, permitting feature probes.
+The old reports above describe M2. The image registry now also contains the
+embedded M3 acceptance images; it is still not a general executable service.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 16 | `TWEAK_SYS_CLOSE` | `rdi` handle | 0; release map, port reference, or child observation |
+| 17 | `TWEAK_SYS_PROTECT` | `rdi` map handle, `rsi` permission bits | 0; change the entire owned mapping |
+| 18 | `TWEAK_SYS_DUP_PORT` | `rdi` port handle, `rsi` rights subset | new independent port handle |
+
+These calls use the same fixed 64-bit argument/result registers as M2, expose
+no internal structures, and add no error codes. Unused registers are ignored.
+All ids are process-local names: the same numeric id may name different
+objects in different processes. A foreign numeric value never accesses the
+other process's table; it either fails or names the caller's own object.
+
+**CLOSE:** zero, negative, wrong-generation and already-closed ids return BADH.
+Closing a map releases all of its pages even if it was created read-only.
+Legacy UNMAP still requires the immutable WRITE right for compatibility.
+Closing a live process handle detaches the child; it does not terminate it.
+Closing a zombie process handle reaps it without returning its status.
+A port remains usable through other duplicates until its last reference closes;
+then all queued messages are discarded. Closing the inherited handle also
+makes INHERIT return 0. Closing never blocks. Process handles are unique;
+there is no generic duplication operation.
+
+**PROTECT:** requires a map handle with MANAGE (bit 32). All M3 MAP and ANON
+allocations grant MANAGE at creation; it does not change during protection.
+Permission bits are READ=1, WRITE=2, EXEC=4. Zero, unknown bits, and W+X return
+INVAL. On x86_64 WRITE or EXEC also implies readable memory, as in M2 ANON.
+There is no no-access mode or partial-range protect in M3. Every leaf is
+validated before mutation; missing mappings return FAULT with no permission
+change. Contents and addresses are preserved. Rights do not change when page
+permissions change: MANAGE explicitly authorizes RW↔RX and read-only
+transitions. Read-only creation still lacks legacy UNMAP's WRITE right; use
+CLOSE to release it. Port and process handles return BADH.
+
+**DUP_PORT:** only port handles are accepted (otherwise BADH). The rights mask
+must be a nonempty subset of the source's immutable SEND=4/RECV=8 mask; zero,
+unknown bits, high bits, or attempted amplification return PERM. A full table
+or exhausted reference budget returns NOMEM without installing a handle or
+leaking a reference. Closing either handle does not invalidate the other.
+Spawn continues to grant SEND only, including when the source is a duplicate.
+There is no transfer of arbitrary handles inside messages.
+
+**Copies and queues:** invalid user ranges return FAULT before copying any
+bytes. Zero-length DEBUG remains FAULT; SEND/RECV lengths outside 1..64 remain
+INVAL. Queue capacity remains four messages, SEND remains nonblocking, and
+RECV retains M2's truncation contract: a smaller buffer consumes the message
+and returns the copied prefix. These are shared mailboxes, not paired stream
+endpoints; loss of another sender is not EOF and does not cancel a receiver.
+A receiver owns its reference throughout blocking, preventing destruction of
+its wait object. Delayed delivery revalidates the destination on resume.
+Future cancellation, receive deadlines, and peer-closure semantics require
+separate explicit native contracts.
+
+**Execution:** ABI 2 user programs currently use scalar general registers only.
+FP/SIMD instructions terminate the process through a contained #NM until
+context-save/restore support is implemented. Divide faults are likewise
+contained. WAIT preserves the M2 signed status contract, including -1 for a
+faulted child; negative child statuses remain ambiguous with syscall errors.
+A future versioned wait-result structure should separate these domains.

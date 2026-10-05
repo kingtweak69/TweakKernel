@@ -29,3 +29,9 @@ long tweak_send(long id, const char *buf, unsigned long len);
 long tweak_recv(long id, char *buf, unsigned long len);
 long tweak_abi(void);
 long tweak_inherit(void);
+
+#define TWEAK_RIGHT_SEND 4u
+#define TWEAK_RIGHT_RECV 8u
+long tweak_close(long id);
+long tweak_protect(long id, unsigned long prot);
+long tweak_dup_port(long id, unsigned long rights);

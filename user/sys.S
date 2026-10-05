@@ -105,3 +105,20 @@ tweak_inherit:
     ret
 
 .section .note.GNU-stack, "", @progbits
+
+.section .text
+.global tweak_close
+.global tweak_protect
+.global tweak_dup_port
+tweak_close:
+    movq $16, %rax
+    syscall
+    ret
+tweak_protect:
+    movq $17, %rax
+    syscall
+    ret
+tweak_dup_port:
+    movq $18, %rax
+    syscall
+    ret

@@ -13,6 +13,7 @@
 #include "tweak/timer.h"
 #include "tweak/userelf.h"
 #include "tweak/userva.h"
+#include "tweak/usercopy.h"
 #include "tweak/version.h"
 #include "tweak/vmm.h"
 #include "tweak/port.h"
@@ -48,6 +49,13 @@ extern const unsigned int user_m2_child_elf_len;
 extern const unsigned char user_m2_hold_elf[];
 extern const unsigned int user_m2_hold_elf_len;
 
+extern const unsigned char user_m3_parent_elf[], user_m3_sender_elf[], user_m3_hold_elf[];
+extern const unsigned char user_m3_ro_elf[], user_m3_nx_elf[], user_m3_div_elf[], user_m3_fp_elf[];
+extern const unsigned int user_m3_parent_elf_len, user_m3_sender_elf_len, user_m3_hold_elf_len;
+extern const unsigned int user_m3_ro_elf_len, user_m3_nx_elf_len, user_m3_div_elf_len, user_m3_fp_elf_len;
+
+static int create_process(const char *name, const void *image, u64 size, int spawned);
+
 typedef struct {
     u64 pid;
     u8 state;
@@ -58,7 +66,6 @@ typedef struct {
     u8 *kstack;
     InterruptFrame *frame;
     HandleTable handles;
-    u64 map_next;
     int exit_status;
     u32 pages;
     int spawned;
@@ -71,7 +78,6 @@ typedef struct {
     int block_port;
     u64 block_user;
     u32 block_len;
-    u64 wake_tick;
     u64 sleep_from;
     u64 sleep_need;
     i64 inherit_id;
@@ -104,6 +110,8 @@ static int g_spawn_reject;
 static int g_balanced;
 static int g_leak;
 static int g_m2_done;
+static int g_m3_done;
+static int g_m3_exited;
 static int g_orphan_ok;
 static u64 g_reuse_pid;
 static u64 g_next_pid = 1;
@@ -144,7 +152,7 @@ static void check_m1(void) {
         return;
     }
     g_m1_done = 1;
-    klog("M1_OK %s %s\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION);
+    klog("M1_OK TweakKernel 0.3.0-m2\n");
     check_m2();
 }
 
@@ -180,7 +188,11 @@ static void deliver_pending(Proc *proc) {
     if (!proc->pending_copy) {
         return;
     }
-    tweak_memcpy((void *)(uptr)proc->pending_user, proc->kbuf, proc->pending_len);
+    if (copy_to_user(proc->cr3, proc->pending_user, proc->kbuf, proc->pending_len)) {
+        proc->frame->rax = (u64)-TWEAK_ERR_FAULT;
+        proc->pending_copy = 0;
+        return;
+    }
     if (proc->pending_len == 4 && proc->kbuf[0] == 'p' && proc->kbuf[1] == 'i' && proc->kbuf[2] == 'n' &&
         proc->kbuf[3] == 'g') {
         g_ipc_ok = 1;
@@ -235,6 +247,7 @@ static void defer_kstack(u8 *stack) {
             return;
         }
     }
+    panic("deferred stack table overflow");
 }
 
 static void note_balance(Proc *proc, u32 freed) {
@@ -299,7 +312,7 @@ static void wake_sleepers(void) {
         if (proc->state != PROC_BLOCKED || proc->block_kind != BLOCK_SLEEP) {
             continue;
         }
-        if (now < proc->wake_tick) {
+        if (now - proc->sleep_from < proc->sleep_need) {
             continue;
         }
         proc->state = PROC_READY;
@@ -326,7 +339,9 @@ static void check_m2(void) {
         return;
     }
     g_m2_done = 1;
-    klog("M2_OK %s %s\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION);
+    klog("M2_OK TweakKernel 0.3.0-m2\n");
+    if (create_process("m3-parent", user_m3_parent_elf, user_m3_parent_elf_len, 1) < 0)
+        panic("M3 acceptance process creation failed");
 }
 
 static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_ready) {
@@ -352,17 +367,22 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
         if (!any_blocked()) {
             check_m1();
             check_m2();
-            if (!g_m2_done) {
-                panic("no runnable process");
+            int empty = 1;
+            for (int i = 0; i < PROC_CAP; i++)
+                if (g_proc[i].state != PROC_UNUSED || g_proc[i].pid) empty = 0;
+            if (empty && g_m2_done && g_m3_exited && !g_leak && !g_m3_done) {
+                g_m3_done = 1;
+                klog("M3_OK TweakKernel 0.4.0-m3\n");
+            }
+            if (!g_m3_done) {
+                klog("acceptance: incomplete, no runnable process\n");
             }
             arch_cli();
             for (;;) {
                 arch_halt();
             }
         }
-        arch_sti();
-        arch_halt();
-        arch_cli();
+        arch_idle_wait();
     }
 }
 
@@ -455,7 +475,7 @@ static int create_in_slot(const char *name, const void *image, u64 size, int spa
     } else if (want >= PROC_CAP || g_proc[want].state != PROC_UNUSED || g_proc[want].pid != 0) {
         return -1;
     }
-    if (slot < 0 || image == 0) {
+    if (slot < 0 || image == 0 || g_next_pid == 0) {
         return -1;
     }
     Proc *proc = &g_proc[slot];
@@ -472,12 +492,11 @@ static int create_in_slot(const char *name, const void *image, u64 size, int spa
         return -1;
     }
     proc->kstack_top = ((u64)(uptr)proc->kstack + KSTACK_BYTES) & ~15ULL;
-    proc->map_next = TWEAK_USER_MAP_BASE;
     handle_init(&proc->handles);
     arch_user_charge(&proc->pages);
     proc->cr3 = arch_user_pml4_new();
     arch_user_charge(0);
-    if (load_image(proc, image, size) != 0) {
+    if (!proc->cr3 || load_image(proc, image, size) != 0) {
         release_memory(proc, 0, 0);
         tweak_memset(proc, 0, sizeof(*proc));
         return -1;
@@ -530,11 +549,8 @@ static i64 sys_debug(Proc *proc, u64 ptr, u64 len) {
     if (len > 256) {
         return -TWEAK_ERR_INVAL;
     }
-    if (user_span_ok(ptr, len) != 0 || arch_user_accessible(proc->cr3, ptr, len, 0) != 0) {
-        return -TWEAK_ERR_FAULT;
-    }
     char buf[256];
-    tweak_memcpy(buf, (const void *)(uptr)ptr, len);
+    if (copy_from_user(proc->cr3, buf, ptr, len)) return -TWEAK_ERR_FAULT;
     console_write(buf, len);
     return (i64)len;
 }
@@ -544,7 +560,9 @@ static i64 sys_map(Proc *proc, u64 len) {
         return -TWEAK_ERR_INVAL;
     }
     UserMapTxn txn;
-    if (user_map_txn_begin(&txn, proc->map_next, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
+    u64 cursor;
+    if (handle_map_gap(&proc->handles, len, &cursor)) return -TWEAK_ERR_NOMEM;
+    if (user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     u32 mapped = 0;
@@ -557,8 +575,8 @@ static i64 sys_map(Proc *proc, u64 len) {
         user_map_txn_note(&txn);
     }
     i64 id = handle_open(&proc->handles, HANDLE_MAP, txn.base, txn.bytes,
-                         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE);
-    if (user_map_txn_finish(&txn, &proc->map_next, id >= 0) != 0) {
+                         HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_MANAGE);
+    if (user_map_txn_finish(&txn, &cursor, id >= 0) != 0) {
         if (id >= 0) {
             handle_close(&proc->handles, id);
         }
@@ -583,19 +601,11 @@ static i64 sys_handle(Proc *proc, u64 raw) {
 }
 
 static int user_read(Proc *proc, void *dst, u64 ptr, u64 len) {
-    if (user_span_ok(ptr, len) != 0 || arch_user_accessible(proc->cr3, ptr, len, 0) != 0) {
-        return -1;
-    }
-    tweak_memcpy(dst, (const void *)(uptr)ptr, len);
-    return 0;
+    return copy_from_user(proc->cr3, dst, ptr, len);
 }
 
 static int user_write(Proc *proc, u64 ptr, const void *src, u64 len) {
-    if (user_span_ok(ptr, len) != 0 || arch_user_accessible(proc->cr3, ptr, len, 1) != 0) {
-        return -1;
-    }
-    tweak_memcpy((void *)(uptr)ptr, src, len);
-    return 0;
+    return copy_to_user(proc->cr3, ptr, src, len);
 }
 
 static void note_ping(Proc *proc, const u8 *bytes, u32 len) {
@@ -685,6 +695,8 @@ static void orphan_children(int slot, u64 parent_pid) {
 }
 
 static void finish_process(Proc *proc, int status) {
+    if (proc->state != PROC_RUNNING || !proc->pid || !proc->cr3)
+        panic("termination of non-running process");
     int slot = (int)(proc - g_proc);
     u64 pid = proc->pid;
     int parent = proc->parent_slot;
@@ -750,6 +762,19 @@ static int image_find(const char *name, const u8 **elf, u32 *len) {
         *len = user_m2_hold_elf_len;
         return 0;
     }
+    const struct { const char *name; const u8 *data; u32 size; } images[] = {
+        {"m3-sender", user_m3_sender_elf, user_m3_sender_elf_len},
+        {"m3-hold", user_m3_hold_elf, user_m3_hold_elf_len},
+        {"m3-ro", user_m3_ro_elf, user_m3_ro_elf_len},
+        {"m3-nx", user_m3_nx_elf, user_m3_nx_elf_len},
+        {"m3-div", user_m3_div_elf, user_m3_div_elf_len},
+        {"m3-fp", user_m3_fp_elf, user_m3_fp_elf_len},
+    };
+    for (u32 i = 0; i < sizeof(images) / sizeof(images[0]); i++) {
+        if (!tweak_strcmp(name, images[i].name)) {
+            *elf = images[i].data; *len = images[i].size; return 0;
+        }
+    }
     return -1;
 }
 
@@ -769,7 +794,6 @@ static i64 sys_sleep(Proc *proc, InterruptFrame *frame, u64 ticks, int *blocked)
     }
     proc->sleep_from = timer_ticks();
     proc->sleep_need = ticks;
-    proc->wake_tick = proc->sleep_from + ticks;
     frame->rax = 0;
     block_proc(proc, frame, BLOCK_SLEEP, "sleep");
     *blocked = 1;
@@ -784,6 +808,7 @@ static i64 sys_spawn(Proc *parent, u64 ptr, u64 len, u64 grant) {
     if (user_read(parent, name, ptr, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
+    for (u64 i = 0; i < len; i++) if (!name[i]) return -TWEAK_ERR_INVAL;
     name[len] = 0;
     const u8 *elf = 0;
     u32 elf_len = 0;
@@ -814,7 +839,12 @@ static i64 sys_spawn(Proc *parent, u64 ptr, u64 len, u64 grant) {
             return rc == -2 ? -TWEAK_ERR_PERM : -TWEAK_ERR_BADH;
         }
         int port = (int)ent.base - 1;
-        port_ref(port);
+        if (port_ref(port)) {
+            release_memory(child, 0, 0);
+            handle_close(&parent->handles, id);
+            tweak_memset(child, 0, sizeof(*child));
+            return -TWEAK_ERR_NOMEM;
+        }
         i64 cid = handle_open(&child->handles, HANDLE_PORT, ent.base, 0, HANDLE_RIGHT_SEND);
         if (cid < 0) {
             port_unref(port);
@@ -871,7 +901,7 @@ static i64 sys_anon(Proc *proc, u64 len, u64 prot) {
         return -TWEAK_ERR_INVAL;
     }
     u64 pte = TWEAK_VMM_USER | TWEAK_VMM_NX;
-    u32 rights = HANDLE_RIGHT_READ;
+    u32 rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_MANAGE;
     if (prot & TWEAK_PROT_WRITE) {
         pte |= TWEAK_VMM_WRITE;
         rights |= HANDLE_RIGHT_WRITE;
@@ -880,7 +910,9 @@ static i64 sys_anon(Proc *proc, u64 len, u64 prot) {
         pte &= ~TWEAK_VMM_NX;
     }
     UserMapTxn txn;
-    if (user_map_txn_begin(&txn, proc->map_next, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
+    u64 cursor;
+    if (handle_map_gap(&proc->handles, len, &cursor)) return -TWEAK_ERR_NOMEM;
+    if (user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     u32 mapped = 0;
@@ -893,7 +925,7 @@ static i64 sys_anon(Proc *proc, u64 len, u64 prot) {
         user_map_txn_note(&txn);
     }
     i64 id = handle_open(&proc->handles, HANDLE_MAP, txn.base, txn.bytes, rights);
-    if (user_map_txn_finish(&txn, &proc->map_next, id >= 0) != 0) {
+    if (user_map_txn_finish(&txn, &cursor, id >= 0) != 0) {
         if (id >= 0) {
             handle_close(&proc->handles, id);
         }
@@ -1026,6 +1058,56 @@ static i64 sys_recv(Proc *proc, InterruptFrame *frame, i64 id, u64 ptr, u64 len,
     return (i64)n;
 }
 
+/* Closing is an ownership operation, independent of current page permissions.
+ * A process handle is unique; close detaches a live child or reaps a zombie.
+ */
+static i64 sys_close(Proc *proc, i64 id) {
+    HandleEnt ent;
+    if (handle_get(&proc->handles, id, &ent)) return -TWEAK_ERR_BADH;
+    if (ent.type == HANDLE_MAP) {
+        rollback_user_pages(proc, ent.base, (u32)(ent.length / TWEAK_PAGE_SIZE));
+    } else if (ent.type == HANDLE_PORT) {
+        port_unref((int)ent.base - 1);
+    } else if (ent.type == HANDLE_PROC) {
+        if (ent.base >= PROC_CAP || g_proc[ent.base].pid != ent.length)
+            return -TWEAK_ERR_BADH;
+        Proc *child = &g_proc[ent.base];
+        if (child->state == PROC_ZOMBIE) {
+            tweak_memset(child, 0, sizeof(*child));
+        } else {
+            child->parent_slot = -1;
+            child->parent_pid = 0;
+            child->orphaned = 1;
+        }
+    }
+    handle_close(&proc->handles, id);
+    if (proc->inherit_id == id) proc->inherit_id = 0;
+    return 0;
+}
+
+static i64 sys_protect(Proc *proc, i64 id, u64 prot) {
+    HandleEnt ent;
+    int rc = handle_lookup_rights(&proc->handles, id, HANDLE_MAP, HANDLE_RIGHT_MANAGE, &ent);
+    if (rc) return rc == -2 ? -TWEAK_ERR_PERM : -TWEAK_ERR_BADH;
+    if (!prot || (prot & ~7ULL) || ((prot & TWEAK_PROT_WRITE) && (prot & TWEAK_PROT_EXEC)))
+        return -TWEAK_ERR_INVAL;
+    u64 flags = TWEAK_VMM_USER;
+    if (prot & TWEAK_PROT_WRITE) flags |= TWEAK_VMM_WRITE;
+    if (!(prot & TWEAK_PROT_EXEC)) flags |= TWEAK_VMM_NX;
+    return arch_user_protect(proc->cr3, ent.base, ent.length, flags) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_dup_port(Proc *proc, i64 id, u64 rights) {
+    HandleEnt ent;
+    if (handle_lookup(&proc->handles, id, HANDLE_PORT, &ent)) return -TWEAK_ERR_BADH;
+    if (!rights || (rights & ~((u64)ent.flags))) return -TWEAK_ERR_PERM;
+    int port = (int)ent.base - 1;
+    if (port_ref(port)) return -TWEAK_ERR_NOMEM;
+    i64 dup = handle_dup_port(&proc->handles, id, (u32)rights);
+    if (dup < 0) { port_unref(port); return -TWEAK_ERR_NOMEM; }
+    return dup;
+}
+
 InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     if (g_cur < 0 || g_cur >= PROC_CAP) {
         panic("syscall without a process");
@@ -1039,6 +1121,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     u64 arg1 = frame->rsi;
     u64 arg2 = frame->rdx;
     if (num == TWEAK_SYS_EXIT) {
+        if (!arg0 && !tweak_strcmp(proc->name, "m3-parent")) g_m3_exited = 1;
         proc->exit_status = (int)arg0;
         if (proc->exit_status == 0 && tweak_strcmp(proc->name, "tweak-init") == 0) {
             g_init_exit = 1;
@@ -1090,6 +1173,12 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = sys_send(proc, (i64)arg0, arg1, arg2);
     } else if (num == TWEAK_SYS_RECV) {
         ret = sys_recv(proc, frame, (i64)arg0, arg1, arg2, &blocked);
+    } else if (num == TWEAK_SYS_CLOSE) {
+        ret = sys_close(proc, (i64)arg0);
+    } else if (num == TWEAK_SYS_PROTECT) {
+        ret = sys_protect(proc, (i64)arg0, arg1);
+    } else if (num == TWEAK_SYS_DUP_PORT) {
+        ret = sys_dup_port(proc, (i64)arg0, arg1);
     } else if (num == TWEAK_SYS_ABI) {
         ret = TWEAK_ABI_VERSION;
     } else if (num == TWEAK_SYS_INHERIT) {

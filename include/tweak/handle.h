@@ -16,6 +16,7 @@
 #define HANDLE_RIGHT_SEND 4u
 #define HANDLE_RIGHT_RECV 8u
 #define HANDLE_RIGHT_WAIT 16u
+#define HANDLE_RIGHT_MANAGE 32u
 
 typedef struct {
     u32 type;
@@ -30,6 +31,11 @@ typedef struct {
 } HandleTable;
 
 void handle_init(HandleTable *table);
+int handle_get(const HandleTable *table, i64 id, HandleEnt *out);
+/* Bounded first-fit in the anonymous window, using live MAP ownership. */
+int handle_map_gap(const HandleTable *table, u64 len, u64 *base);
+/* Port only, rights may be narrowed but never added. Caller owns refcount. */
+i64 handle_dup_port(HandleTable *table, i64 id, u32 rights);
 /* Id is (generation << 8) | slot, slot in 1..16. Returns -1 on failure. */
 i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags);
 /* 0 on success. expect is the required type. Rejects 0, negative, stale, and foreign ids. */

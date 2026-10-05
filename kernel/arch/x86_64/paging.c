@@ -25,20 +25,17 @@ u64 arch_kernel_cr3(void) {
 static int g_nxe;
 
 static u64 *phys_ptr(u64 phys) {
-    if (g_use_hhdm) {
-        return (u64 *)(uptr)(TWEAK_HHDM_BASE + phys);
-    }
-    return (u64 *)(uptr)phys;
+    return arch_page_pointer(phys, g_use_hhdm);
 }
 
 static void invlpg(u64 virt) {
-    __asm__ volatile("invlpg (%0)" ::"r"(virt) : "memory");
+    arch_invalidate_page(virt);
 }
 
 static u64 alloc_table(void) {
     u64 phys = pmm_alloc();
     if (phys == 0) {
-        panic("page-table allocation failed");
+        return 0;
     }
     u64 *p = phys_ptr(phys);
     for (int i = 0; i < 512; i++) {
@@ -54,6 +51,7 @@ static int next_table(u64 *entry, u64 **out) {
     }
     if ((*entry & TWEAK_VMM_PRESENT) == 0) {
         u64 phys = alloc_table();
+        if (!phys) return -1;
         *entry = (phys & 0x000FFFFFFFFFF000ULL) | TWEAK_VMM_PRESENT | TWEAK_VMM_WRITE;
     }
     *out = phys_ptr(*entry & 0x000FFFFFFFFFF000ULL);
@@ -123,9 +121,7 @@ void arch_paging_apply_nx(void) {
             }
         }
     }
-    u64 cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-    __asm__ volatile("mov %0, %%cr3" ::"r"(cr3) : "memory");
+    arch_load_cr3(arch_read_cr3());
 }
 
 int arch_map2m(u64 virt, u64 phys, u64 flags) {
@@ -264,9 +260,10 @@ static int user_next(u64 *entry, u64 **out, u64 flags) {
     }
     if ((*entry & TWEAK_VMM_PRESENT) == 0) {
         u64 phys = alloc_table();
+        if (!phys) return -1;
         *entry = (phys & 0x000FFFFFFFFFF000ULL) | TWEAK_VMM_PRESENT | TWEAK_VMM_WRITE | user;
     } else if (user && (*entry & TWEAK_VMM_USER) == 0) {
-        *entry |= TWEAK_VMM_USER;
+        return -1;
     }
     *out = phys_ptr(*entry & 0x000FFFFFFFFFF000ULL);
     return 0;
@@ -277,6 +274,7 @@ u64 arch_user_pml4_new(void) {
         panic("user page tables require the higher-half map");
     }
     u64 phys = alloc_table();
+    if (!phys) return 0;
     u64 *dst = phys_ptr(phys);
     for (int i = 256; i < 512; i++) {
         dst[i] = g_pml4[i] & ~TWEAK_VMM_USER;
@@ -285,10 +283,12 @@ u64 arch_user_pml4_new(void) {
 }
 
 int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
-    if (((virt | phys) & 0xFFF) != 0 || !g_use_hhdm) {
+    if (((virt | phys | pml4_phys) & 0xFFF) != 0 || !g_use_hhdm || !pml4_phys || !phys) {
         return -1;
     }
-    if (virt >= TWEAK_USER_LIMIT || (flags & TWEAK_VMM_USER) == 0) {
+    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= TWEAK_PMM_MAX_PHYS ||
+        (flags & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) ||
+        (flags & TWEAK_VMM_USER) == 0) {
         return -1;
     }
     if ((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) == 0) {
@@ -311,13 +311,14 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     if (user_next(&pd[i2], &pt, flags) != 0) {
         return -1;
     }
+    if (pt[i1] & TWEAK_VMM_PRESENT) return -1;
     pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
     invlpg(virt);
     return 0;
 }
 
 int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {
-    if (!g_use_hhdm || (virt & 0xFFF) != 0 || virt >= TWEAK_USER_LIMIT) {
+    if (!g_use_hhdm || !pml4_phys || ((virt | pml4_phys) & 0xFFF) != 0 || virt >= TWEAK_USER_LIMIT) {
         return -1;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -358,7 +359,7 @@ static void capture_levels(u64 pml4_phys, u64 virt, u64 *e4, u64 *e3, u64 *e2, u
     *e3 = 0;
     *e2 = 0;
     *e1 = 0;
-    if (!g_use_hhdm) {
+    if (!g_use_hhdm || !pml4_phys || (pml4_phys & 0xFFF)) {
         return;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -464,7 +465,23 @@ u32 arch_user_as_destroy(u64 pml4_phys) {
     return freed;
 }
 
-void arch_load_cr3(u64 pml4_phys) {
-    u64 value = pml4_phys & ~0xFFFULL;
-    __asm__ volatile("mov %0, %%cr3" ::"r"(value) : "memory");
+/* Validate every page before mutation: failure never partially protects a map.
+ * Called only with IRQs disabled on UP; future SMP needs an AS lock + shootdown.
+ */
+int arch_user_protect(u64 root_phys, u64 base, u64 len, u64 flags) {
+    if (!root_phys || ((root_phys | base | len) & 0xFFF) ||
+        (flags & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) ||
+        !(flags & TWEAK_VMM_USER) ||
+        ((flags & TWEAK_VMM_WRITE) && !(flags & TWEAK_VMM_NX)) ||
+        arch_user_accessible(root_phys, base, len, 0)) return -1;
+    for (u64 va = base; va < base + len; va += TWEAK_PAGE_SIZE) {
+        u64 *p = phys_ptr(root_phys);
+        p = phys_ptr(p[(va >> 39) & 511] & 0x000FFFFFFFFFF000ULL);
+        p = phys_ptr(p[(va >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
+        p = phys_ptr(p[(va >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
+        u64 *leaf = &p[(va >> 12) & 511];
+        *leaf = (*leaf & ~(TWEAK_VMM_WRITE | TWEAK_VMM_NX)) | flags;
+        invlpg(va);
+    }
+    return 0;
 }

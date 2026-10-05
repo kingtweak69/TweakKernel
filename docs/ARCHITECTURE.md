@@ -269,3 +269,105 @@ stale second wait, four balanced reaps, and a clean parent exit. No
 filesystem, device, or second CPU was added to reach that.
 
 
+
+## M3: address-space and ownership hardening
+
+This section supersedes the historical M0–M2 descriptions where stated.
+The frozen M2 commit is `b2337888de5688129890fd36c287b5a447d7185c`, annotated
+`v0.3.0-m2`. M3 is a focused increment, not a new scheduler or a compatibility
+personality. It keeps one execution context per process, one CPU, eight
+process slots, sixteen handles per process, and the existing native ABI 2.
+Multiple user threads, shared mappings, TLS and fault delivery are next-stage
+work; this milestone does not claim to provide a complete TweakWin substrate.
+
+### Serialization and wait ownership
+
+User syscall entry masks interrupts; interrupt gates do the same. Kernel
+execution is non-preemptible. Creation, mapping validation/copy, handle
+mutation, queue mutation, block publication, and wake completion execute in
+that exclusion window. There are no SMP locks and no SMP safety claim.
+Adding a CPU or preemptible kernel requires per-address-space, handle-table,
+port and scheduler synchronization, with a documented acquisition order.
+No sleeping operation may hold one of those future locks.
+
+An empty receive retains its process-local port handle, hence a reference to
+the queue, for the entire wait. Destruction cannot race that receiver: another
+process cannot close its handle and there is only one thread in that address
+space. The receiver's kernel stack owns its saved frame and pending copy.
+Wake changes BLOCKED to READY once; subsequent send/timer scans skip it.
+Process wait records both slot and pid. Sleep uses unsigned elapsed ticks,
+which remains correct across counter wrap for its bounded 1000-tick duration.
+The idle handoff is a single architecture operation (`sti; hlt; cli`), so a
+wakeup cannot land in a function-return gap between enabling interrupts and
+halting. Timer scans remain bounded by eight slots.
+
+### Anonymous ownership and permissions
+
+Live map handles are the allocation ownership registry. A bounded first-fit
+search over at most sixteen handles chooses a free contiguous range in the
+existing 2 MiB anonymous window. Unmap/close releases leaf frames and the
+handle, so its range can be reused and newly allocated pages are zeroed.
+Intermediate tables remain charged until address-space destruction, as in M2.
+Partially built tables on allocation failure also remain charged, reachable,
+and reclaimed on exit; no unowned leaf or handle is published.
+
+User page-table allocation now fails rather than panicking on exhaustion.
+A null root is rejected before loading an image. Mapping never replaces a
+present leaf and never upgrades a supervisor-only parent to user-accessible.
+Protection validates the entire map before changing any leaf, enforces W^X,
+and invalidates local translations. The new immutable MANAGE capability
+allows an owner to change its map's permissions independently of the original
+WRITE capability. No map duplication or transfer is provided, so no alias can
+remain writable while the same user frame is executable.
+
+The architecture seam `arch_page_pointer`/`arch_invalidate_page` contains
+hardware memory access. Host paging tests link alternate implementations of
+these functions and the physical allocator; they execute the production
+page-table code. Runtime objects never link test stubs or conditional test
+branches. TLB behavior and actual page protection are tested separately in QEMU.
+
+### User memory boundary
+
+All syscall copies, including delayed receive delivery, use `copy_from_user`
+or `copy_to_user`. They require the named address space to be current, validate
+the entire nonempty canonical range and every page-table level, and only then
+copy bytes. A failed validation writes zero bytes. Stable mappings are
+provided by the UP exclusion window, not by a fault-recovery handler. This
+contract must be revisited before introducing multiple runnable threads per
+address space or kernel preemption.
+
+### Lifetime and execution
+
+CLOSE releases a map, a port reference, or a unique child-observation handle.
+Closing a live child handle detaches the child; closing a zombie reaps its
+record. Process exit still destroys the user address space, closes all owned
+handles, and defers its currently executing kernel stack. Deferred-stack
+capacity failure is an internal invariant failure rather than a silent leak.
+The final halted acceptance context necessarily retains the stack it is using;
+all earlier deferred stacks are reclaimed after switching away.
+
+DUP_PORT only copies a subset of existing rights and owns a checked reference.
+The port reference count is bounded at 256 (above the present 8×16 handle
+bound, including transient ownership during installation). Failed duplicate
+installation releases its temporary reference. Last-reference destruction
+clears queued data. Port ids remain private slot indexes; user authority comes
+only from generational handles, never those indexes. Generations retire at
+exhaustion instead of wrapping.
+
+Synchronous user-caused exceptions, including divide error and device-not-
+available, terminate the process through the common cleanup path. NMI, double
+fault, machine check, and kernel faults remain fatal. User FP/SIMD execution
+is explicitly disabled with CR0.TS until per-execution-context FP state exists;
+it raises contained #NM instead of sharing registers between processes.
+The compiler continues to use general registers only. Interrupt entry clears
+DF before calling C while retaining the user's saved flags in the frame.
+
+### Acceptance versus runtime
+
+The embedded boot workload remains an acceptance harness. M0/M1/M2 evidence
+is preserved. M3 starts after M2 and emits its marker only after the M3 parent
+exits successfully, all process records are empty, and page accounting has
+balanced. A workload that ends without satisfying acceptance logs
+`acceptance: incomplete` and halts without a success marker; ordinary process
+failure is not an internal kernel panic. No new filesystem, desktop, Linux,
+POSIX, Win32, NT, or PE-loader policy is part of this increment.

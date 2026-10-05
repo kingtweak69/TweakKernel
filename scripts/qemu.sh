@@ -85,7 +85,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.3.0-m2" \
+    "TweakKernel 0.4.0-m3" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -119,20 +119,25 @@ for needle in \
     "orphan: exited" \
     "orphan: reused" \
     "orphan: reaped" \
-    "M2_OK TweakKernel 0.3.0-m2"
+    "M2_OK TweakKernel 0.3.0-m2" \
+    "m3: copy and protect" \
+    "m3: vm reuse and exhaustion" \
+    "m3: handles and queues" \
+    "m3: lifecycle and faults" \
+    "M3_OK TweakKernel 0.4.0-m3"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
 fi
 first_line() {
-    grep -n "$1" "$LOG" | head -n 1 | cut -d: -f1
+    grep -n -m 1 "$1" "$LOG" | cut -d: -f1
 }
 ok_line=$(first_line "M1_OK TweakKernel 0.3.0-m2")
 if [ -n "$ok_line" ]; then
@@ -179,10 +184,26 @@ if [ -n "$m2_line" ]; then
         fi
     done
 fi
+m3_line=$(first_line "M3_OK TweakKernel 0.4.0-m3")
+if [ -n "$m3_line" ]; then
+    for earlier in "M2_OK" "m3: copy and protect" "m3: vm reuse and exhaustion" \
+        "m3: handles and queues" "m3: lifecycle and faults" "status=0 name=m3-parent"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m3_line" ]; then
+            echo "M3_OK is not after: $earlier" >&2
+            fail=1
+        fi
+    done
+fi
+if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
+    echo "unexpected QEMU failure: $QEMU_RC" >&2
+    fail=1
+fi
 if [ "$fail" -ne 0 ]; then
     echo "----- serial log -----" >&2
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M2 acceptance passed (QEMU status $QEMU_RC)"
+echo "M3 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

@@ -6,6 +6,12 @@ void arch_halt(void);
 void arch_cli(void);
 void arch_sti(void);
 void arch_pause(void);
+/* Atomic UP idle handoff: caller has interrupts disabled. */
+void arch_idle_wait(void);
+/* Architecture memory-access seam, also used by the host paging harness. */
+void *arch_page_pointer(u64 phys, int hhdm);
+void arch_invalidate_page(u64 virt);
+int arch_user_protect(u64 root, u64 base, u64 len, u64 flags);
 u64 arch_read_cr0(void);
 u64 arch_read_cr2(void);
 u64 arch_read_cr3(void);

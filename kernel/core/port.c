@@ -32,11 +32,11 @@ static Port *live(int id) {
     return &g_port[id];
 }
 
-void port_ref(int id) {
+int port_ref(int id) {
     Port *port = live(id);
-    if (port) {
-        port->refs++;
-    }
+    if (!port || port->refs >= PORT_REF_MAX) return -1;
+    port->refs++;
+    return 0;
 }
 
 void port_unref(int id) {

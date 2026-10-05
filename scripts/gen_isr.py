@@ -19,6 +19,7 @@ def main() -> None:
     asm.append("isr_common:")
     for reg in ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
         asm.append(f"    pushq %{reg}")
+    asm.append("    cld")
     asm.append("    movq %rsp, %rdi")
     asm.append("    movq %rsp, %rbx")
     asm.append("    andq $-16, %rsp")

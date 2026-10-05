@@ -14,7 +14,7 @@ Required serial markers, in the order the runner checks them:
 | Marker | What it proves |
 |---|---|
 | `tweakboot: jump` | UEFI loader left boot services and transferred to the kernel entry |
-| `TweakKernel 0.3.0-m2` | Kernel banner, version, and architecture string |
+| `TweakKernel 0.4.0-m3` | Kernel banner, version, and architecture string |
 | `handoff: magic ok` | `TweakHandoff` magic and protocol version matched |
 | `uefi-mem:` | Physical memory map was copied into the handoff and printed |
 | `pmm: self-test ok` | Allocate, free, and reallocate one physical page |
@@ -29,7 +29,7 @@ QEMU is expected to be stopped by the runner timeout after the system is
 idle in `tweak-init`. Exit status 124 from `timeout` is success when the
 markers match. A missing marker or a panic line is failure.
 
-The banner version is `TweakKernel 0.3.0-m2`. `M0_OK` is still required. It is
+The banner version is `TweakKernel 0.4.0-m3`. `M0_OK` is still required. It is
 printed before any user process starts. The frozen M0 tag remains `v0.1.0-m0`.
 
 ## M1 acceptance
@@ -85,7 +85,7 @@ and after every marker in this list:
 | `orphan: reaped` | The process that reused the slot exited and was reaped |
 | `M2_OK TweakKernel 0.3.0-m2` | All of the above, plus the parent's clean exit |
 
-M2 is not tagged. Out of scope: SMP, filesystems, storage, networking, USB,
+M2 is frozen at `v0.3.0-m2`. Out of scope: SMP, filesystems, storage, networking, USB,
 audio, GPU, a GUI, and any POSIX or Linux personality.
 
 
@@ -97,3 +97,30 @@ replace the QEMU boot.
 
 Out of scope for this bar: SMP, filesystems, networking, USB, audio, GPU
 acceleration, ACPI interpretation, and any POSIX personality.
+
+
+## M3 acceptance
+
+Run `make test` and boot repeatedly with `make qemu`. The runner requires
+all M0–M2 markers, preserving the exact historical M1/M2 versioned strings,
+then these M3 markers, with no `m3: FAIL`, panic, or page-accounting leak:
+
+| Marker | Evidence |
+|---|---|
+| `m3: copy and protect` | Bad/null/noncanonical/kernel/cross-page pointers fail; RO copy destination is rejected; RW→RX code executes; close invalidates mappings |
+| `m3: vm reuse and exhaustion` | 600 zero-filled map/unmap cycles, two 1 MiB maps exhaust the window, close makes space reusable |
+| `m3: handles and queues` | Rights narrowing, stale/duplicate close, table exhaustion, bounded queue full/length checks, three rounds of port-pool reuse with queued messages |
+| `m3: lifecycle and faults` | Four blocking deliveries, ten detached-child cycles, zombie close, RO/NX/divide/#NM faulted children reaped |
+| `M3_OK TweakKernel 0.4.0-m3` | M3 parent exited 0, no process records remain, all accounted pages balanced |
+
+The marker is emitted by the kernel after cleanup, not by a user program.
+The runner checks ordering after M2, each M3 stage and the clean parent exit.
+Timeout status 124 is expected for the final halted kernel, not a failure.
+Unexpected QEMU statuses fail validation.
+
+Additional host binaries exercise production handle/heap/queue/range code and
+production page-table/copy code. The latter replaces only architecture access
+and physical allocation with a bounded simulated RAM, so table OOM, overlap,
+all-or-nothing protection and copy validation are deterministic. It does not
+simulate hardware permission enforcement or TLB invalidation; QEMU tests both
+using actual user stores and instruction fetches.

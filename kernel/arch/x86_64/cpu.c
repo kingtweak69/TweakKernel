@@ -28,6 +28,9 @@ void arch_syscall_init(void) {
     efer |= 1ULL | (1ULL << 11);
     wrmsr(MSR_EFER, efer);
     arch_paging_apply_nx();
+    /* Until FP context ownership exists, user x87/SIMD raises contained #NM. */
+    u64 cr0 = arch_read_cr0() | (1ULL << 3);
+    __asm__ volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
     wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
     /* TF IF DF NT AC. IF stays set in the saved user RFLAGS, not in the kernel window. */
@@ -46,6 +49,22 @@ void arch_cli(void) {
 
 void arch_sti(void) {
     __asm__ volatile("sti" ::: "memory");
+}
+
+void arch_idle_wait(void) {
+    __asm__ volatile("sti; hlt; cli" ::: "memory");
+}
+
+void *arch_page_pointer(u64 phys, int hhdm) {
+    return (void *)(uptr)(phys + (hhdm ? TWEAK_HHDM_BASE : 0));
+}
+
+void arch_invalidate_page(u64 virt) {
+    __asm__ volatile("invlpg (%0)" :: "r"(virt) : "memory");
+}
+
+void arch_load_cr3(u64 phys) {
+    __asm__ volatile("mov %0, %%cr3" :: "r"(phys & ~0xFFFULL) : "memory");
 }
 
 void arch_pause(void) {

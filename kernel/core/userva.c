@@ -97,14 +97,20 @@ int user_fault_contained(u64 vector, u64 cs) {
     if ((cs & 3ULL) != 3ULL) {
         return 0;
     }
-    return vector == 6 || vector == 13 || vector == 14;
+    /* Synchronous user-caused faults, never NMI/#DF/#MC. */
+    return vector == 0 || vector == 1 || vector == 3 || vector == 4 ||
+           vector == 5 || vector == 6 || vector == 7 || vector == 10 ||
+           vector == 11 || vector == 12 || vector == 13 || vector == 14 ||
+           vector == 16 || vector == 17 || vector == 19;
 }
 
 int user_map_txn_begin(UserMapTxn *txn, u64 cursor, u64 window_base, u64 window_limit, u64 len) {
     if (txn == 0 || len == 0 || len > (1024ULL * 1024ULL)) {
         return -1;
     }
-    if (window_base >= window_limit || cursor < window_base || cursor > window_limit) {
+    if (((cursor | window_base | window_limit) & 4095) ||
+        window_limit > TWEAK_USER_LIMIT || window_base >= window_limit ||
+        cursor < window_base || cursor > window_limit) {
         return -1;
     }
     u64 bytes = (len + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);

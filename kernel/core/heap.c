@@ -111,6 +111,7 @@ void *kmalloc(u64 nbytes) {
     if (nbytes == 0) {
         nbytes = 1;
     }
+    if (nbytes > (u64)-1 - sizeof(Block) - 15) return 0;
     u64 need = align16(nbytes + sizeof(Block));
     for (int attempt = 0; attempt < 8; attempt++) {
         for (Block *b = g_free; b; b = b->next) {
@@ -141,7 +142,7 @@ void *kmalloc(u64 nbytes) {
             b->prev = 0;
             return (u8 *)b + sizeof(Block);
         }
-        if (grow_to(g_committed + need) != 0) {
+        if (need > (u64)-1 - g_committed || grow_to(g_committed + need) != 0) {
             return 0;
         }
     }

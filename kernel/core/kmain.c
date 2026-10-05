@@ -25,6 +25,7 @@ static int heap_grow(u64 new_total) {
             return -1;
         }
         if (arch_map4k(TWEAK_HEAP_BASE + g_heap_mapped, phys, TWEAK_VMM_WRITE) != 0) {
+            pmm_free(phys);
             return -1;
         }
         g_heap_mapped += TWEAK_PAGE_SIZE;

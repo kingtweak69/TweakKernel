@@ -38,6 +38,7 @@ KERNEL_SRCS := \
 	kernel/core/port.c \
 	kernel/core/sched.c \
 	kernel/core/userva.c \
+	kernel/core/usercopy.c \
 	kernel/core/userelf.c \
 	kernel/core/process.c \
 	kernel/platform/uefi/memmap.c \
@@ -97,12 +98,14 @@ $(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h 
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
+M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3ro.elf m3nx.elf m3div.elf m3fp.elf)
+
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
-		$(BUILD)/user/m2hold.elf scripts/embed_user.py
+		$(BUILD)/user/m2hold.elf $(M3_IMAGES) scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
 		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
-		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES)
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)
@@ -124,7 +127,7 @@ $(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
 $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
 	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
 
-$(BUILD)/host-tests: tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c \
+$(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
 		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
 	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
@@ -142,3 +145,17 @@ check: test qemu
 
 clean:
 	rm -rf $(BUILD)
+
+M3_CORE_SRCS := tests/test_m3.c tests/stubs.c kernel/core/handle.c kernel/core/heap.c \
+	kernel/core/port.c kernel/core/userva.c kernel/core/string.c
+M3_PAGING_SRCS := tests/test_paging.c tests/stubs.c kernel/arch/x86_64/paging.c \
+	kernel/core/usercopy.c kernel/core/userva.c kernel/core/string.c
+$(BUILD)/m3-core-tests: $(M3_CORE_SRCS) $(wildcard include/tweak/*.h) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ $(M3_CORE_SRCS)
+$(BUILD)/m3-paging-tests: $(M3_PAGING_SRCS) $(wildcard include/tweak/*.h) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ $(M3_PAGING_SRCS)
+.PHONY: test-m3
+test-m3: $(BUILD)/m3-core-tests $(BUILD)/m3-paging-tests
+	$(BUILD)/m3-core-tests
+	$(BUILD)/m3-paging-tests
+test: test-m3

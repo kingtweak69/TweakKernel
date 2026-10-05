@@ -1,6 +1,7 @@
 #include "tweak/handle.h"
 #include "tweak/string.h"
 #include "tweak/userva.h"
+#include "tweak/layout.h"
 
 void handle_init(HandleTable *table) {
     if (table == 0) {
@@ -97,4 +98,41 @@ int handle_close(HandleTable *table, i64 id) {
         ent->generation++;
     }
     return 0;
+}
+
+int handle_get(const HandleTable *table, i64 id, HandleEnt *out) {
+    int index;
+    if (!out || slot_of(table, id, &index)) return -1;
+    *out = table->ent[index];
+    return 0;
+}
+
+i64 handle_dup_port(HandleTable *table, i64 id, u32 rights) {
+    HandleEnt ent;
+    if (handle_lookup(table, id, HANDLE_PORT, &ent)) return -1;
+    if (!rights || (rights & ~ent.flags)) return -2;
+    return handle_open(table, HANDLE_PORT, ent.base, 0, rights);
+}
+
+int handle_map_gap(const HandleTable *table, u64 len, u64 *base) {
+    if (!table || !base || !len || len > (1ULL << 20)) return -1;
+    u64 bytes = (len + 4095) & ~4095ULL;
+    u64 pos = TWEAK_USER_MAP_BASE;
+    for (int pass = 0; pass <= HANDLE_SLOTS; pass++) {
+        if (bytes > TWEAK_USER_MAP_LIMIT - pos) return -1;
+        int overlap = 0;
+        for (int i = 0; i < HANDLE_SLOTS; i++) {
+            const HandleEnt *e = &table->ent[i];
+            if (e->type != HANDLE_MAP) continue;
+            if (((e->base | e->length) & 4095) || e->base < TWEAK_USER_MAP_BASE || e->base >= TWEAK_USER_MAP_LIMIT ||
+                !e->length || e->length > TWEAK_USER_MAP_LIMIT - e->base) return -1;
+            if (pos < e->base + e->length && e->base < pos + bytes) {
+                pos = e->base + e->length;
+                overlap = 1;
+                break;
+            }
+        }
+        if (!overlap) { *base = pos; return 0; }
+    }
+    return -1;
 }
