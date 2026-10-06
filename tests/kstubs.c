@@ -1,0 +1,139 @@
+/* Hardware seams for the M4 host harness. The production lifecycle, wait,
+ * object, VM, paging, copy and syscall code is linked unchanged; only the
+ * functions below (CPU registers, MSRs, FPU, timer, console, physical
+ * memory) are replaced at link time. */
+#include "kstubs.h"
+
+#include "tweak/arch.h"
+#include "tweak/frame.h"
+#include "tweak/string.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------------------------------------------- physical memory */
+
+static u8 (*g_ram)[4096];
+static u8 g_used[SIM_PAGES];
+long sim_budget = -1;
+long sim_live;
+u64 sim_cr2;
+u64 sim_ticks;
+u8 sim_fpu[ARCH_FPU_BYTES];
+u64 sim_fs, sim_kgs;
+int sim_quiet = 1;
+jmp_buf *sim_halt_jmp;
+long sim_idle_spins;
+
+static u64 g_cr3;
+
+u64 pmm_alloc(void) {
+    if (sim_budget == 0) {
+        return 0;
+    }
+    if (!g_ram) {
+        g_ram = aligned_alloc(4096, (size_t)SIM_PAGES * 4096);
+        if (!g_ram) abort();
+    }
+    for (int i = 1; i < SIM_PAGES; i++) {
+        if (!g_used[i]) {
+            g_used[i] = 1;
+            sim_live++;
+            if (sim_budget > 0) sim_budget--;
+            memset(g_ram[i], 0xCD, 4096); /* stale contents must never be observed */
+            return (u64)i * 4096;
+        }
+    }
+    return 0;
+}
+
+void pmm_free(u64 phys) {
+    if (!phys || phys % 4096 || phys / 4096 >= SIM_PAGES || !g_used[phys / 4096]) {
+        fprintf(stderr, "sim: bad or double pmm_free %llx\n", (unsigned long long)phys);
+        abort();
+    }
+    g_used[phys / 4096] = 0;
+    sim_live--;
+}
+
+u64 pmm_free_pages(void) {
+    return (u64)(SIM_PAGES - 1 - sim_live);
+}
+
+void *arch_page_pointer(u64 phys, int hhdm) {
+    (void)hhdm;
+    if (phys / 4096 >= SIM_PAGES || !g_used[phys / 4096]) {
+        fprintf(stderr, "sim: access to unowned frame %llx\n", (unsigned long long)phys);
+        abort();
+    }
+    return g_ram[phys / 4096] + phys % 4096;
+}
+
+void arch_invalidate_page(u64 virt) { (void)virt; }
+u64 arch_read_cr3(void) { return g_cr3; }
+void arch_load_cr3(u64 phys) { g_cr3 = phys & ~0xFFFULL; }
+u64 arch_read_cr2(void) { return sim_cr2; }
+u64 arch_read_cr0(void) { return 0; }
+u64 arch_read_cr4(void) { return 0; }
+
+/* ------------------------------------------------------- CPU state */
+
+void arch_set_user_kernel_stack(u64 top) { (void)top; }
+void arch_syscall_init(void) {}
+void arch_enter_user(struct InterruptFrame *frame) {
+    (void)frame;
+    abort();
+}
+void arch_cli(void) {}
+void arch_sti(void) {}
+
+void arch_halt(void) {
+    if (sim_halt_jmp) {
+        longjmp(*sim_halt_jmp, 1);
+    }
+    fprintf(stderr, "sim: kernel halted outside an expected halt\n");
+    abort();
+}
+
+/* Idle with interrupts enabled: one timer tick arrives. */
+void arch_idle_wait(void) {
+    sim_ticks++;
+    if (++sim_idle_spins > 100000) {
+        fprintf(stderr, "sim: idle loop never woke a thread (deadlock)\n");
+        abort();
+    }
+}
+
+int arch_fpu_init(void) { return 0; }
+void arch_fpu_save(void *area) { memcpy(area, sim_fpu, ARCH_FPU_BYTES); }
+void arch_fpu_restore(const void *area) { memcpy(sim_fpu, area, ARCH_FPU_BYTES); }
+void arch_tls_load(u64 fs, u64 gs) {
+    sim_fs = fs;
+    sim_kgs = gs;
+}
+void arch_tls_save(u64 *fs, u64 *gs) {
+    *fs = sim_fs;
+    *gs = sim_kgs;
+}
+
+u64 timer_ticks(void) { return sim_ticks; }
+
+void fbcon_use_hhdm(u64 hhdm) { (void)hhdm; }
+
+void console_write(const char *s, u64 n) {
+    if (!sim_quiet) fwrite(s, 1, n, stdout);
+}
+
+void klog(const char *fmt, ...) {
+    if (sim_quiet) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+}
+
+int sim_frame_used(u64 phys) {
+    return phys / 4096 < SIM_PAGES && g_used[phys / 4096];
+}

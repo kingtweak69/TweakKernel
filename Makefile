@@ -41,6 +41,10 @@ KERNEL_SRCS := \
 	kernel/core/usercopy.c \
 	kernel/core/userelf.c \
 	kernel/core/process.c \
+	kernel/core/kobject.c \
+	kernel/core/vm.c \
+	kernel/core/syscall.c \
+	kernel/core/accept.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
@@ -50,7 +54,8 @@ KERNEL_SRCS := \
 	kernel/arch/x86_64/paging.c \
 	kernel/arch/x86_64/gdt.c \
 	kernel/arch/x86_64/idt.c \
-	kernel/arch/x86_64/stack.c
+	kernel/arch/x86_64/stack.c \
+	kernel/arch/x86_64/fpu.c
 
 KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S kernel/arch/x86_64/syscall.S
 BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c \
@@ -94,18 +99,19 @@ USER_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone \
 USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
 	-T $(ROOT)/user/user.ld
 
-$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h | $(BUILD)
+$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
 M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3ro.elf m3nx.elf m3div.elf m3fp.elf)
+M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf)
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
-		$(BUILD)/user/m2hold.elf $(M3_IMAGES) scripts/embed_user.py
+		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
 		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
-		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES)
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES)
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)
@@ -159,3 +165,30 @@ test-m3: $(BUILD)/m3-core-tests $(BUILD)/m3-paging-tests
 	$(BUILD)/m3-core-tests
 	$(BUILD)/m3-paging-tests
 test: test-m3
+
+M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
+	kernel/core/kobject.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
+	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c $(BUILD)/user_blobs.c
+$(BUILD)/m4-host-tests: $(M4_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M4_HOST_SRCS)
+.PHONY: test-m4
+test-m4: $(BUILD)/m4-host-tests
+	$(BUILD)/m4-host-tests
+test: test-m4
+
+# ASan/UBSan builds of every host binary (same sources, sanitizer flags added).
+SAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+HOST_MAIN_SRCS := tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c kernel/core/heap.c \
+	kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c \
+	kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
+.PHONY: test-sanitize
+test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-host-tests $(HOST_MAIN_SRCS)
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-m3-core $(M3_CORE_SRCS)
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-m3-paging $(M3_PAGING_SRCS)
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m4-host $(M4_HOST_SRCS)
+	$(BUILD)/san-host-tests $(BUILD)/kernel.elf | tail -1
+	$(BUILD)/san-m3-core
+	$(BUILD)/san-m3-paging
+	$(BUILD)/san-m4-host

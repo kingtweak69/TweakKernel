@@ -1,0 +1,151 @@
+#pragma once
+
+#include "tweak/arch.h"
+#include "tweak/frame.h"
+#include "tweak/handle.h"
+#include "tweak/kobject.h"
+#include "tweak/port.h"
+#include "tweak/sched.h"
+#include "tweak/syscall.h"
+#include "tweak/vm.h"
+
+/* Kernel-internal process and thread model (M4). Not a user ABI.
+ *
+ * PROCESS != THREAD. A Process owns the address space, VM regions, handle
+ * table, identity, parent link and exit state. A Thread owns its scheduling
+ * state, saved user frame, kernel stack, FP/SIMD image, FS/GS bases, wait
+ * blocks, exit state and exception-delivery state. Every thread record holds
+ * one reference to its process, so a process record outlives its threads.
+ *
+ * Thread states reuse the scheduler's PROC_* values: UNUSED (free record),
+ * READY, RUNNING, BLOCKED, DEAD (terminated; record retained while handles
+ * or waiters reference it).
+ */
+
+#define PROC_CAP 8
+#define THREAD_CAP 32
+#define PROC_THREAD_MAX 16
+#define KSTACK_BYTES 16384u
+
+/* Disjoint identifier ranges that fit Windows' 32-bit DWORD ids:
+ * PIDs 1..0x3FFFFFFF, TIDs 0x40000000..0x7FFFFFFF. Never reused in a boot. */
+#define TWEAK_PID_MAX 0x3FFFFFFFULL
+#define TWEAK_TID_BASE 0x40000000ULL
+#define TWEAK_TID_MAX 0x7FFFFFFFULL
+
+enum { PSTATE_FREE = 0, PSTATE_LIVE = 1, PSTATE_DYING = 2, PSTATE_DEAD = 3 };
+enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4 };
+
+typedef struct {
+    u8 kind;
+    u8 count;
+    u8 has_timeout;
+    u8 pad;
+    int port;   /* WK_RECV: port slot */
+    u32 len;    /* WK_RECV: receive capacity */
+    u64 user;   /* WK_RECV: destination user address */
+    i64 handle; /* WK_CHILD: legacy WAIT handle consumed on completion */
+    u64 start;
+    u64 ticks;
+    WaitBlock blocks[TWEAK_WAIT_MAX];
+} ThreadWait;
+
+typedef struct Process {
+    KObject obj; /* signaled when DEAD */
+    u64 pid;
+    u8 state;
+    u8 spawned;
+    u8 orphaned;
+    u8 verbose; /* M0-M3 acceptance logging */
+    char name[16];
+    u64 cr3;
+    u64 entry;
+    u32 pages; /* leaf + table pages charged to this address space */
+    u32 nthreads; /* non-terminated threads */
+    int parent_slot;
+    u64 parent_pid;
+    i64 inherit_id;
+    i64 exit_status;
+    u32 exit_reason;
+    u64 exit_detail;
+    u64 exc_handler; /* process-wide user exception entry, or 0 */
+    HandleTable handles;
+    VmSpace vm;
+} Process;
+
+typedef struct Thread {
+    u8 fpu[ARCH_FPU_BYTES] TWEAK_ALIGN(16); /* FXSAVE image, first for alignment */
+    KObject obj; /* signaled when DEAD */
+    u64 tid;
+    u8 state;
+    u8 in_exception;
+    u8 pending_copy;
+    u8 pad;
+    Process *proc;
+    u8 *kstack;
+    u64 kstack_top;
+    InterruptFrame *frame;
+    u64 fs_base;
+    u64 gs_base;
+    u64 user_stack; /* initial stack pointer supplied at creation (metadata) */
+    i64 exit_status;
+    u32 exit_reason;
+    u64 exit_detail;
+    ThreadWait wait;
+    u64 pending_user;
+    u32 pending_len;
+    u8 kbuf[PORT_MSG];
+} Thread;
+
+/* Accessors. */
+Process *proc_current(void);
+Thread *thread_current(void);
+Process *proc_slot(int slot);
+Thread *thread_slot(int slot);
+int proc_index(const Process *p);
+u32 proc_records_live(void);
+u32 thread_records_live(void);
+
+/* Creation. 0 or -TWEAK_ERR_*. Complete unwind on failure. */
+Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want_slot);
+int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread **out);
+
+/* Termination. process_kill stops every thread of p, tears down VM, the
+ * address space and handles, then signals p. thread_exit_current ends the
+ * caller (and its process when it is the last thread). Callers then switch. */
+void process_kill(Process *p, i64 status, u32 reason, u64 detail);
+void thread_exit_current(i64 status);
+/* Terminates one thread that belongs to a live process. Used to undo a
+ * creation that could not be published; the process is left running. */
+void thread_kill(Thread *t, i64 status, u32 reason, u64 detail);
+
+/* Legacy anonymous-window helpers (zero-filled private pages). */
+u64 proc_map_page(Process *p, u64 virt, u64 flags);
+void proc_unmap_pages(Process *p, u64 base, u32 pages);
+
+/* Blocking. Each records the wait on the current thread and marks it
+ * BLOCKED; the syscall layer must then return sched_block_switch(frame). */
+void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks);
+int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int *blocked);
+int wait_recv(Thread *t, InterruptFrame *frame, int port, u64 user, u32 len);
+int wait_child(Thread *t, InterruptFrame *frame, Process *child, i64 handle);
+
+InterruptFrame *sched_switch(InterruptFrame *frame, int keep_ready);
+/* Kernel entry bookkeeping: live-stack note, deferred stack reclaim. */
+void sched_kernel_entry(void);
+/* Creates the boot workload and returns the first thread's frame. */
+InterruptFrame *process_boot(void);
+/* Activates scheduling and adopts the first READY thread. */
+InterruptFrame *sched_start(void);
+/* FS/GS base access that honours the live hardware copy. */
+void thread_sync_tls(Thread *t);
+void thread_set_tls(Thread *t, u32 which, u64 base);
+/* Forces the next same-frame syscall return through IRETQ (full restore). */
+void sched_force_iret(void);
+/* Releases one handle-table entry's reference (MAP entries own no object). */
+void handle_release(Process *owner, const HandleEnt *ent);
+/* Close by id with object release; 0 or -1. */
+int proc_handle_close(Process *p, i64 id);
+
+/* Syscall layer entry (kernel/core/syscall.c). */
+InterruptFrame *syscall_dispatch(InterruptFrame *frame);

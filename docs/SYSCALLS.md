@@ -179,3 +179,172 @@ context-save/restore support is implemented. Divide faults are likewise
 contained. WAIT preserves the M2 signed status contract, including -1 for a
 faulted child; negative child statuses remain ambiguous with syscall errors.
 A future versioned wait-result structure should separate these domains.
+
+## M4 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` keeps returning `2` (the M2 and M3 programs assert it).
+M4 appends calls 19–47; 0–18 keep their numbers and contracts, except where
+noted under "Changed behaviour" below. Feature presence is probed with
+`ABI_INFO` or by NOSYS for unknown numbers.
+
+### Registers
+
+Arguments 0–2 stay in `rdi`, `rsi`, `rdx`. Arguments 3–5 are `r10`, `r8`,
+`r9` (SYSCALL clobbers `rcx`). Calls with three or fewer arguments ignore the
+extra registers, so old programs are unaffected. A blocked or resumed thread
+returns through IRETQ with every other register preserved.
+
+### New error
+
+| Value | Name | Meaning |
+|---|---|---|
+| -8 | `TWEAK_ERR_STATE` | The object or range exists but its state forbids the call: still running (EXIT_INFO), already dead (TERMINATE), range already in use (fixed VM/section placement), W^X alias conflict, semaphore limit, not in an exception |
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 19 | `THREAD_CREATE` | entry, stack, arg, flags (0), fs_base, gs_base | thread handle (WAIT, QUERY, MANAGE) |
+| 20 | `THREAD_EXIT` | status | does not return |
+| 21 | `THREAD_SELF` | – | caller's TID |
+| 22 | `TLS_SET` | which (0 FS, 1 GS), base | 0 |
+| 23 | `TLS_GET` | which | current base |
+| 24 | `WAIT_ONE` | handle, timeout ticks | 0, or `TWEAK_WAIT_TIMEOUT` (0x102) |
+| 25 | `WAIT_ANY` | pointer to i64 handles, count 1..8, timeout | index of the satisfying handle, or 0x102 |
+| 26 | `EVENT_CREATE` | flags (1 manual-reset, 2 initially set) | event handle (WAIT, SIGNAL, QUERY) |
+| 27 | `EVENT_SET` | event | previous state (0/1) |
+| 28 | `EVENT_RESET` | event | previous state |
+| 29 | `SEM_CREATE` | initial, max (1..0x7FFFFFFF) | semaphore handle (WAIT, SIGNAL, QUERY) |
+| 30 | `SEM_RELEASE` | semaphore, count | previous count; STATE if it would exceed max |
+| 31 | `HANDLE_DUP` | handle, rights, target process handle or 0 | new handle in the target (or caller) |
+| 32 | `HANDLE_INFO` | handle | `(type << 32) | rights` |
+| 33 | `EXIT_INFO` | process/thread handle, buffer, buffer size (≥ 32) | 0; writes `TweakExitInfo` |
+| 34 | `PROCESS_SELF` | – | caller's PID |
+| 35 | `PROCESS_TERMINATE` | process handle (MANAGE), status | 0, or does not return for self |
+| 36 | `VM_RESERVE` | base or 0, size, prot, flags (1 = also commit) | base address |
+| 37 | `VM_COMMIT` | address, size (≤ 16 MiB), prot | 0 |
+| 38 | `VM_DECOMMIT` | address, size | 0 |
+| 39 | `VM_RELEASE` | reservation base | 0 |
+| 40 | `VM_PROTECT` | address, size, prot | previous protection of the first page |
+| 41 | `VM_QUERY` | address, buffer, buffer size (≥ 48) | 0; writes `TweakVmInfo` |
+| 42 | `SECTION_CREATE` | size (≤ 4 MiB), flags (0) | section handle (READ, WRITE, EXEC, QUERY) |
+| 43 | `SECTION_MAP` | section, base or 0, prot, offset, size or 0 | view base address |
+| 44 | `SECTION_UNMAP` | view base | 0 |
+| 45 | `EXC_HANDLER` | entry or 0 | previous entry |
+| 46 | `EXC_RETURN` | record pointer, action (0 continue, 1 terminate) | resumes the record context; errors return to the handler |
+| 47 | `ABI_INFO` | which: 0 version (2), 1 syscall count (48), 2 feature bits | value |
+
+Waits take `TWEAK_WAIT_INFINITE` (all ones) for no timeout and 0 to poll.
+Timeouts count PIT ticks (100 Hz). Waitable handle types and the right they
+need: PROC, THREAD, EVENT, SEMAPHORE with WAIT; PORT with RECV (a port is
+signaled while a message is queued; waiting does not dequeue).
+
+### Fixed-width structures
+
+All structures are little-endian, naturally aligned, and versioned by size.
+The kernel writes exactly the v1 size and rejects smaller buffers.
+
+```c
+typedef struct {            /* EXIT_INFO, 32 bytes */
+    u32 size;               /* 32 */
+    u32 reason;             /* 1 normal, 2 fault, 3 killed */
+    i64 status;             /* 32-bit exit code, sign-extended; -1 for faults */
+    u64 detail;             /* fault vector for reason 2 */
+    u64 id;                 /* PID or TID */
+} TweakExitInfo;
+
+typedef struct {            /* VM_QUERY, 48 bytes */
+    u64 base, size;         /* page and run of identical state/protection */
+    u64 region_base, region_size;
+    u32 state;              /* 1 free, 2 reserved, 3 committed */
+    u32 prot;               /* 0 none, 1 R, 3 RW, 5 RX */
+    u32 type;               /* 0 none, 1 fixed legacy, 2 private, 3 section view */
+    u32 reserved;
+} TweakVmInfo;
+
+typedef struct {            /* user exception record, 192 bytes, version 1 */
+    u32 size, version;
+    u64 vector, error_code, fault_address;
+    u64 rip, rsp, rflags;
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 reserved[2];
+} TweakExceptionRecord;
+```
+
+### Contracts
+
+**Threads.** Entry must be a nonzero canonical user address; the stack is
+the initial RSP (canonical user, 8-byte aligned; the runtime decides how much
+memory backs it and what return address sits there); `arg` arrives in
+`rdi`; all other GPRs are zero; RFLAGS is 0x202; FS/GS bases are the given
+values or 0; FP state is the fixed initial image. Flags other than 0 are
+INVAL. A process has at most 16 live threads (NOMEM). THREAD_EXIT of the
+last thread is a process exit with that status. Exit statuses are 32-bit and
+sign-extended. A handle to a terminated thread stays valid and signaled;
+the record is freed when the last handle closes.
+
+**TLS.** FS and GS bases are per-thread, must be canonical user addresses
+(INVAL otherwise) and are preserved across every switch. TLS_GET reads the
+live value, which user code can change itself only by loading a segment
+selector. The kernel never interprets either base.
+
+**Waits.** Satisfaction happens at signal time in FIFO order; auto-reset
+events and semaphores are consumed by exactly one satisfied wait. A waiter
+keeps a reference to each waited object, so closing a handle in another
+thread never frees an object being waited on. A thread killed while waiting
+releases those references. Wait-all is not provided.
+
+**Duplication.** Rights must be a nonzero subset of the source rights
+(PERM otherwise, including bits above 31). Source must be a live object
+handle in the caller's table (BADH otherwise; MAP handles are BADH). With a
+target, the target handle must be a PROC handle with MANAGE (PERM) naming a
+live process (STATE). A full target table returns NOMEM and installs nothing.
+Duplicated process handles do not change WAIT/CLOSE semantics: each closes
+or reaps only its own reference.
+
+**Process termination.** PROCESS_TERMINATE stops every thread of the target,
+including blocked ones, then follows the documented teardown order. The
+target's exit reason is KILLED with the given 32-bit status. Terminating a
+process that is already dead is STATE.
+
+**VM.** Base addresses must be page-aligned (INVAL); sizes round up to
+pages. Allowed range is `[0x10000, 0x7FFFFFFF0000)`; the legacy windows
+`0x400000`–`0x800000` and `0xA00000`–`0xC00000` are fixed regions (STATE on
+overlap for placement, INVAL for COMMIT/DECOMMIT/PROTECT/RELEASE). A range
+that is not inside one reservation is FAULT. Protections: 0 none, 1 R, 3 RW,
+5 RX (4 X is accepted and reported as RX); 6/7 INVAL. PROTECT requires every
+page committed (FAULT, nothing changed). The table holds 64 regions per
+process including the two fixed ones (NOMEM). Kernel copies refuse
+inaccessible and uncommitted pages with FAULT.
+
+**Sections.** Frames are allocated and zeroed at creation. Mapping needs
+READ, plus WRITE for a writable view and EXEC for an executable one.
+`size` 0 maps from `offset` to the end. A section cannot have a writable
+and an executable view at the same time anywhere (STATE). VM_PROTECT and
+VM_RELEASE on a view are INVAL; use SECTION_UNMAP. Views keep the section
+alive after its handles close.
+
+**Exceptions.** Delivery happens for the contained vectors (`#DE #DB #BP #OF
+#BR #UD #NM #TS #NP #SS #GP #PF #MF #AC #XM`) when the process has a handler
+and the thread is not already in it. The record is placed at
+`(rsp - 128 - 192) & ~15` with a zero return slot below it; the handler
+starts with `rsp = record - 8`, `rdi = record`, RFLAGS 0x202. EXC_RETURN with
+CONTINUE validates the record (size 192, version 1, RIP nonzero canonical
+user, RSP canonical user) and restores all GPRs, forcing CS/SS to user and
+RFLAGS to `(rflags & 0x240DD5) | 0x202`; invalid records return INVAL to the
+handler. TERMINATE ends the process with status -1, reason FAULT. A fault in
+the handler or an unwritable stack terminates the process.
+
+### Changed behaviour (intentional, documented)
+
+* **FP/SIMD.** M3 trapped all FP with a contained `#NM`. M4 gives each thread
+  real x87+SSE state; FP instructions now execute. AVX remains unavailable
+  (`#UD`). FP exceptions (`#MF`, `#XM`) are contained faults.
+* **Interrupt GS handling.** Interrupt entry from ring 3 now swaps GS like
+  SYSCALL does. User-visible effect: a user GS base set through TLS_SET is
+  honoured; previously user GS was always 0.
+* **SPAWN rights.** The returned process handle carries WAIT plus QUERY and
+  MANAGE. WAIT/CLOSE behaviour is unchanged.
+* **Blocked-wait ownership.** RECV and WAIT now hold their own reference to
+  the port/process while blocked (previously implied by single threading).

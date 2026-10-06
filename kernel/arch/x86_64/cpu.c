@@ -28,15 +28,16 @@ void arch_syscall_init(void) {
     efer |= 1ULL | (1ULL << 11);
     wrmsr(MSR_EFER, efer);
     arch_paging_apply_nx();
-    /* Until FP context ownership exists, user x87/SIMD raises contained #NM. */
-    u64 cr0 = arch_read_cr0() | (1ULL << 3);
-    __asm__ volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
+    /* M4: user x87/SSE is owned per thread (see fpu.c), not trapped with CR0.TS. */
     wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
     /* TF IF DF NT AC. IF stays set in the saved user RFLAGS, not in the kernel window. */
     wrmsr(MSR_SFMASK, 0x44700ULL);
-    wrmsr(MSR_GS_BASE, 0);
-    wrmsr(MSR_KERNEL_GS_BASE, (u64)(uptr)&g_arch_gs);
+    /* M4: kernel code always runs with the kernel GS base active. Every entry
+     * from ring 3 (SYSCALL and interrupts) executes SWAPGS, and every return to
+     * ring 3 swaps back, so the inactive KERNEL_GS_BASE holds the user's base. */
+    wrmsr(MSR_GS_BASE, (u64)(uptr)&g_arch_gs);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
 }
 
 void arch_halt(void) {

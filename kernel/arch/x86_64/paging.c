@@ -253,20 +253,39 @@ __attribute__((noinline, used)) void arch_text_probe(void) {
 
 u64 g_bss_probe;
 
+/* User-half intermediate tables are always created user/writable: the leaf
+ * alone decides access. M4 needs that for inaccessible (NX-only) leaves that
+ * share a table with later user leaves. A pre-existing supervisor parent in
+ * the user half is still never upgraded. */
 static int user_next(u64 *entry, u64 **out, u64 flags) {
-    u64 user = flags & TWEAK_VMM_USER;
+    (void)flags;
     if (*entry & TWEAK_VMM_PS) {
         return -1;
     }
     if ((*entry & TWEAK_VMM_PRESENT) == 0) {
         u64 phys = alloc_table();
         if (!phys) return -1;
-        *entry = (phys & 0x000FFFFFFFFFF000ULL) | TWEAK_VMM_PRESENT | TWEAK_VMM_WRITE | user;
-    } else if (user && (*entry & TWEAK_VMM_USER) == 0) {
+        *entry = (phys & 0x000FFFFFFFFFF000ULL) | TWEAK_VMM_PRESENT | TWEAK_VMM_WRITE | TWEAK_VMM_USER;
+    } else if ((*entry & TWEAK_VMM_USER) == 0) {
         return -1;
     }
     *out = phys_ptr(*entry & 0x000FFFFFFFFFF000ULL);
     return 0;
+}
+
+/* Accepted user-half leaf permissions: USER with optional WRITE (then NX
+ * is required), or exactly NX for a committed but inaccessible page. */
+static int user_leaf_flags_ok(u64 flags) {
+    if (flags == TWEAK_VMM_NX) {
+        return 1;
+    }
+    if (flags & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) {
+        return 0;
+    }
+    if ((flags & TWEAK_VMM_USER) == 0) {
+        return 0;
+    }
+    return !((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) == 0);
 }
 
 u64 arch_user_pml4_new(void) {
@@ -286,12 +305,7 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     if (((virt | phys | pml4_phys) & 0xFFF) != 0 || !g_use_hhdm || !pml4_phys || !phys) {
         return -1;
     }
-    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= TWEAK_PMM_MAX_PHYS ||
-        (flags & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) ||
-        (flags & TWEAK_VMM_USER) == 0) {
-        return -1;
-    }
-    if ((flags & TWEAK_VMM_WRITE) && (flags & TWEAK_VMM_NX) == 0) {
+    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= TWEAK_PMM_MAX_PHYS || !user_leaf_flags_ok(flags)) {
         return -1;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -483,5 +497,56 @@ int arch_user_protect(u64 root_phys, u64 base, u64 len, u64 flags) {
         *leaf = (*leaf & ~(TWEAK_VMM_WRITE | TWEAK_VMM_NX)) | flags;
         invlpg(va);
     }
+    return 0;
+}
+
+/* Walks one user-half address. Returns 0 and the leaf for a present 4 KiB
+ * leaf whose parents are user tables. Otherwise returns -1 and, when the
+ * walk stopped above the leaf level, the number of bytes from virt to the
+ * end of that absent table range so sparse scans can skip it. */
+int arch_user_probe(u64 root_phys, u64 virt, u64 *leaf_out, u64 *skip_out) {
+    if (skip_out) {
+        *skip_out = TWEAK_PAGE_SIZE - (virt & 0xFFF);
+    }
+    if (!g_use_hhdm || !root_phys || (root_phys & 0xFFF) || virt >= TWEAK_USER_LIMIT) {
+        return -1;
+    }
+    static const u64 span[4] = {1ULL << 39, 1ULL << 30, 1ULL << 21, 1ULL << 12};
+    u64 *table = phys_ptr(root_phys);
+    for (int level = 0; level < 4; level++) {
+        u64 e = table[(virt >> (39 - 9 * level)) & 0x1FF];
+        if (level == 3) {
+            if ((e & TWEAK_VMM_PRESENT) == 0) {
+                return -1;
+            }
+            if (leaf_out) {
+                *leaf_out = e;
+            }
+            return 0;
+        }
+        if ((e & TWEAK_VMM_PRESENT) == 0 || (e & TWEAK_VMM_PS) || (e & TWEAK_VMM_USER) == 0) {
+            if (skip_out && (e & TWEAK_VMM_PRESENT) == 0) {
+                *skip_out = span[level] - (virt & (span[level] - 1));
+            }
+            return -1;
+        }
+        table = phys_ptr(e & 0x000FFFFFFFFFF000ULL);
+    }
+    return -1;
+}
+
+/* Replaces the permission bits of one present user-half leaf. The caller
+ * validates the whole range first; this never creates or frees anything. */
+int arch_user_leaf_set(u64 root_phys, u64 virt, u64 flags) {
+    if ((virt & 0xFFF) || !user_leaf_flags_ok(flags) || arch_user_probe(root_phys, virt, 0, 0) != 0) {
+        return -1;
+    }
+    u64 *p = phys_ptr(root_phys);
+    p = phys_ptr(p[(virt >> 39) & 511] & 0x000FFFFFFFFFF000ULL);
+    p = phys_ptr(p[(virt >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
+    p = phys_ptr(p[(virt >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
+    u64 *leaf = &p[(virt >> 12) & 511];
+    *leaf = (*leaf & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) | flags;
+    invlpg(virt);
     return 0;
 }

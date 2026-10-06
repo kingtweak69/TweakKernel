@@ -122,3 +122,68 @@ tweak_dup_port:
     movq $18, %rax
     syscall
     ret
+
+/* M4 stubs: SysV passes argument 3 in rcx, which SYSCALL clobbers; the
+ * Tweak ABI takes it in r10. */
+.macro TWEAKSYS name, num
+.global \name
+\name:
+    movq %rcx, %r10
+    movq $\num, %rax
+    syscall
+    ret
+.endm
+
+TWEAKSYS tweak_thread_create, 19
+TWEAKSYS tweak_thread_self, 21
+TWEAKSYS tweak_tls_set, 22
+TWEAKSYS tweak_tls_get, 23
+TWEAKSYS tweak_wait_one, 24
+TWEAKSYS tweak_wait_any, 25
+TWEAKSYS tweak_event_create, 26
+TWEAKSYS tweak_event_set, 27
+TWEAKSYS tweak_event_reset, 28
+TWEAKSYS tweak_sem_create, 29
+TWEAKSYS tweak_sem_release, 30
+TWEAKSYS tweak_handle_dup, 31
+TWEAKSYS tweak_handle_info, 32
+TWEAKSYS tweak_exit_info, 33
+TWEAKSYS tweak_process_self, 34
+TWEAKSYS tweak_process_terminate, 35
+TWEAKSYS tweak_vm_reserve, 36
+TWEAKSYS tweak_vm_commit, 37
+TWEAKSYS tweak_vm_decommit, 38
+TWEAKSYS tweak_vm_release, 39
+TWEAKSYS tweak_vm_protect, 40
+TWEAKSYS tweak_vm_query, 41
+TWEAKSYS tweak_section_create, 42
+TWEAKSYS tweak_section_map, 43
+TWEAKSYS tweak_section_unmap, 44
+TWEAKSYS tweak_exc_handler, 45
+TWEAKSYS tweak_exc_return, 46
+TWEAKSYS tweak_abi_info, 47
+
+.global tweak_thread_exit
+tweak_thread_exit:
+    movq $20, %rax
+    syscall
+    jmp tweak_thread_exit
+
+.global tweak_thread_return
+tweak_thread_return:
+    movq %rax, %rdi
+    jmp tweak_thread_exit
+
+/* rdi = number, rsi.. = arguments 0..4 */
+.global tweak_raw6
+tweak_raw6:
+    movq %rdi, %rax
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8, %r10
+    movq %r9, %r8
+    syscall
+    ret
+
+.section .note.GNU-stack, "", @progbits

@@ -222,7 +222,7 @@ M1 is frozen at tag `v0.2.0-m1` (`9dac452`). M2 does not move that tag.
 ## What M2 adds
 
 M2 is a small native process runtime on the M1 isolation rules. The version
-string is `0.3.0-m2`. It is not tagged.
+string is `0.3.0-m2`. It is tagged `v0.3.0-m2` (`b233788`).
 
 - `kernel/core/process.c` creates up to eight processes. Boot still starts
   `tweak-init`, `m1-worker`, `m1-fault`, and `m1-ud`. It also starts
@@ -371,3 +371,278 @@ balanced. A workload that ends without satisfying acceptance logs
 `acceptance: incomplete` and halts without a success marker; ordinary process
 failure is not an internal kernel panic. No new filesystem, desktop, Linux,
 POSIX, Win32, NT, or PE-loader policy is part of this increment.
+
+
+## M4: processes, threads and the native object substrate
+
+This section supersedes the M1–M3 descriptions where they conflict. The
+version string is `0.5.0-m4`; M3 is frozen at `v0.4.0-m3` (`60596d2`). The
+kernel is still one CPU with a non-preemptible kernel. The design goal is
+general-purpose primitives that are deliberately friendly to NT semantics so
+the TweakWin personality needs little translation; nothing here is Win32.
+
+### Process != thread
+
+`include/tweak/kproc.h` defines the two records. A **Process** owns the
+address space (CR3 and the VM region table), identity (PID), the handle
+table, the parent link, the page charge, the exit state and the process-wide
+user exception entry. A **Thread** owns its TID, scheduling state, saved user
+frame, 16 KiB kernel stack, 512-byte FXSAVE image, FS and GS bases, wait
+blocks, pending receive delivery, exit state and its in-exception flag. All
+threads of a process share its address space and its handle table.
+
+Bounds: 8 process records, 32 thread records, 16 live threads per process,
+16 handles per process (unchanged, pinned by the M3 acceptance program).
+PIDs are 1..0x3FFFFFFF and TIDs 0x40000000..0x7FFFFFFF: disjoint, monotonic,
+never reissued within a boot, and both fit a Windows 32-bit DWORD id.
+Exhaustion fails creation with NOMEM; it never wraps.
+
+Each new process gets one initial thread at the image entry with the M1
+stack (`0x7F0000`–`0x800000`). Further threads come from THREAD_CREATE with
+a user-supplied entry, stack, argument (in `rdi`) and optional FS/GS bases.
+Creation validates every address as canonical lower-half (entry nonzero,
+stack 8-byte aligned), reserves a handle slot first, and unwinds completely
+on any failure (kernel stack, process reference, thread record).
+
+### References and lifetime
+
+Every waitable/shareable object starts with a `KObject` header
+(`include/tweak/kobject.h`): type, bounded reference count, FIFO wait queue,
+and an ops table (destroy, signaled, consume). References are held by:
+
+| Holder | Object |
+|---|---|
+| a handle | the object it names (ports keep their M2 slot index and own a port reference) |
+| a blocked wait | every object it waits on, one reference per wait block |
+| a thread record | its process |
+| "alive" state | a running thread and a live process hold one reference on themselves |
+
+The last unref calls `destroy`. A process or thread record that has
+terminated stays readable (exit status, signaled state) until its last
+handle, waiter or thread reference is gone; then the slot is freed. This
+replaces M2's zombie bookkeeping with identical observable behaviour: a
+parent's handle keeps a dead child as a "zombie" until WAIT or CLOSE, a
+detached child is reclaimed on exit, and the M2 slot-reuse markers still hold.
+
+### Termination and teardown order
+
+`THREAD_EXIT` ends only the caller unless it is the last live thread, in which
+case the process exits with that status. `EXIT` (syscall 2) and
+`PROCESS_TERMINATE` end the whole process. An unhandled contained user fault
+also ends the whole process (status -1, reason FAULT, detail = vector).
+
+`process_kill` runs one atomic step on the UP kernel:
+
+1. LIVE → DYING; record status, reason, detail.
+2. Every thread of the process: cancel its wait (unlink blocks, drop their
+   references), mark DEAD, free its kernel stack (the caller's own stack is
+   deferred until the CPU has left it), scrub its FP image and TLS bases,
+   drop hardware FP/TLS ownership, signal joiners, drop the alive reference.
+   The causing thread records the real reason; the others record KILLED.
+3. Unmap every section view without freeing section frames.
+4. Destroy the user address space (private frames and page tables) and check
+   the page charge exactly (the M2 balance rule).
+5. Detach children; close every handle, dropping their references.
+6. DEAD; signal waiters on the process; drop the alive reference.
+
+No thread of the process is runnable after step 2, so nothing executes in an
+address space whose teardown has begun. Memory and handles are released
+exactly once (step 3–5). Blocked threads cannot survive: their waits are
+cancelled in step 2. `include/tweak/kproc.h` and `kernel/core/process.c`
+carry the same order in comments.
+
+### Scheduler and kernel stacks
+
+Scheduling unit is the thread. `sched_pick` (unchanged, host tested) does
+round-robin over the 32 thread records. Switching is still "return a
+different saved frame": syscall and interrupt entry save the user frame at
+the top of the current thread's kernel stack, so a blocked thread's kernel
+state is exactly that frame plus its `ThreadWait`. A thread killed while it
+is the current one has its stack deferred and reclaimed on the next kernel
+entry from another stack. The idle path is unchanged (`sti; hlt; cli`).
+
+### FP/SIMD
+
+`kernel/arch/x86_64/fpu.c`. CPUID must report FPU, FXSR, SSE and SSE2 (the
+x86_64 baseline) or boot panics with an explicit message before any user
+code runs. CR0: EM and TS clear, MP and NE set (`#MF` rather than IRQ13).
+CR4: OSFXSR and OSXMMEXCPT set; OSXSAVE, FSGSBASE and PKE explicitly cleared,
+whatever the firmware left. Only x87+SSE state therefore exists in ring 3;
+AVX/XSAVE instructions raise a contained `#UD`. Enabling AVX later requires
+XSAVE areas sized from CPUID leaf 0xD; FXSAVE was chosen because it covers
+all enabled state with a fixed 512-byte image and no XCR0 policy.
+
+The switch is eager and simple: the kernel is built general-registers-only,
+so user FP state stays live in the CPU while in the kernel. When the
+scheduler adopts a thread other than the current hardware owner, it
+`FXSAVE64`s the owner (if still alive) and `FXRSTOR64`s the next thread.
+Before every restore it executes `fnclex; emms; fildl <const>` so AMD's
+FXRSTOR, which skips FIP/FDP/FOP, cannot expose the previous thread's x87
+pointers. New threads start from a fixed image (FCW 0x37F, MXCSR 0x1F80, all
+registers zero). A terminated thread's image is zeroed and it stops being the
+hardware owner, so its live registers are never saved or reused.
+
+The M3 `m3-fp` workload, which asserted that FP faulted with `#NM`, now
+asserts that an unmasked x87 divide-by-zero raises a contained `#MF`. (QEMU
+TCG does not raise `#XM` for unmasked SSE exceptions, so `#MF` is the
+reproducible FP exception.)
+
+### TLS and the GS base
+
+Both FS and GS bases are per-thread. FS is the conventional native/libc TLS
+register; GS is what Windows x64 code uses for the TEB (`gs:[0x30]`). The
+kernel stores both, never interprets them and never places a TEB: TweakWin
+reserves and fills a TEB wherever it wants and passes its address as the GS
+base at THREAD_CREATE (so the thread never runs without it) or later with
+TLS_SET. Values must be canonical lower-half addresses; a kernel address is
+rejected before any `wrmsr`, so no TLS base can point into kernel space.
+
+M3 executed SWAPGS only on SYSCALL; interrupts from ring 3 ran with the user
+GS base active, which only worked because user GS was always 0. M4 makes the
+rule uniform: every kernel entry from ring 3 (SYSCALL and all IDT vectors,
+tested on the saved CS) executes SWAPGS and every return to ring 3 swaps
+back, keyed on the CS of the frame actually being resumed. Kernel C code
+therefore always runs with `GS_BASE = &g_arch_gs`, and the current thread's
+user GS base is always in `IA32_KERNEL_GS_BASE`. The switch writes
+`FS_BASE`/`KERNEL_GS_BASE` for the incoming thread and reads both back for
+the outgoing one, because user code can still zero its base with a selector
+load (CR4.FSGSBASE is clear, so WRFSBASE/WRGSBASE do not exist).
+
+### Waits
+
+Blocking is object-based. A thread waits on up to 8 objects
+(`TWEAK_WAIT_MAX`), each through a `WaitBlock` that is linked FIFO on the
+object and owns a reference to it. Signalling follows the NT dispatcher
+model: `kobj_signal` satisfies waiters in FIFO order while the object is
+still signaled, calling `consume` once per satisfied wait (auto-reset events
+reset, semaphores decrement), so a wake is never lost and never spurious on
+UP, and an object with waiters is never left signaled. Completion unlinks
+every block of the woken thread, drops their references and writes the
+result into its saved frame.
+
+| Object | Signaled when | Consumed by a wait |
+|---|---|---|
+| process | DEAD | no |
+| thread | DEAD | no |
+| event (manual) | set | no |
+| event (auto) | set | yes, reset |
+| semaphore | count > 0 | yes, count-- |
+| port | a message is queued | no (RECV dequeues itself) |
+
+Timeouts are elapsed ticks from the start of the wait (wrap-safe unsigned
+difference). Sleep is a wait with no objects. Legacy RECV and WAIT are now
+waits with kind-specific completion: RECV dequeues into the thread's kernel
+buffer at signal time and copies to user memory when the thread is next
+adopted (revalidating the destination); WAIT returns the child's status and
+consumes the parent's handle. Thread or process termination cancels a wait;
+an object being waited on can never be destroyed. Wait-all, mutexes
+(ownership/abandonment) and alertable waits are deferred.
+
+**M3 assumption fixed:** a blocked RECV previously relied on "only one thread
+per address space" to keep its port alive. A sibling thread can now close the
+handle, so every blocked wait owns its own reference (host-tested).
+
+### Handles and rights
+
+Handles remain process-local `(generation << 8) | slot` ids over 16 slots.
+Entries now carry an object pointer. New types: THREAD 4, EVENT 5,
+SEMAPHORE 6, SECTION 7. New rights: SIGNAL 64, EXEC 128, QUERY 256
+(READ 1, WRITE 2, SEND 4, RECV 8, WAIT 16, MANAGE 32 unchanged). Rights are
+immutable per handle. HANDLE_DUP copies any object handle with a nonzero
+subset of its rights into the caller or into a target process named by a
+handle with MANAGE; amplification is PERM, a stale source is BADH, and a full
+target table is NOMEM with the temporary reference released (no partial
+install). MAP entries are unique owners of address ranges and are not
+duplicable. SPAWN's process handle now also carries QUERY and MANAGE.
+
+### Virtual memory
+
+`kernel/core/vm.c`. Each process has a base-sorted table of up to 64
+regions. FIXED regions cover the legacy image+stack window
+(`0x400000`–`0x800000`) and the legacy MAP/ANON window
+(`0xA00000`–`0xC00000`), whose M1–M3 semantics are unchanged.
+
+* **Reserve** a page-aligned range anywhere in `[0x10000, 0x7FFFFFFF0000)`
+  (exact base, or bottom-up first fit from `0x10000000`), up to 64 GiB.
+  Nothing is allocated.
+* **Commit** (≤ 16 MiB per call) allocates zero-filled frames for
+  uncommitted pages of one private reservation; already committed pages keep
+  their contents and protection. Failure rolls back exactly the pages added.
+* **Decommit** frees frames and keeps the reservation; **release** frees the
+  whole reservation. Both walk sparse ranges by skipping absent page-table
+  levels, so a huge reservation costs nothing to release.
+* **Protect** is page-granular inside one private region, validates every
+  page before changing any (all-or-nothing) and returns the old protection
+  of the first page. **Query** reports state, protection, type and the run
+  of identical pages.
+
+Protections are READ, READ|WRITE, READ|EXEC (EXEC implies READ on x86) or
+NONE. W+X is always rejected. A committed NONE page is a present leaf with
+U=0, W=0, NX=1: user access faults, kernel copies reject it, teardown frees
+it. To make that possible, user-half intermediate tables are now always
+created user/writable (the leaf decides access); an existing supervisor
+parent is still never upgraded.
+
+Intermediate page tables remain charged to the process until exit, as in M3.
+
+### Sections
+
+A Section is a kernel-owned, refcounted set of zero-filled frames (up to
+4 MiB) allocated at creation. SECTION_MAP maps all or part of it with a
+per-view protection, which requires the matching handle rights (READ, WRITE,
+EXEC). Views hold section references, so frames outlive handles while mapped
+and are freed exactly once when the last handle and view are gone. W^X is
+enforced on the object, not just the PTE: a section can never be mapped
+writable in one view while executable in another, in any process. View
+leaves are not charged to the mapping process and teardown unmaps them
+without freeing. Partial protection changes of views and image (PE) section
+semantics are deferred.
+
+### User exception delivery
+
+A process may register one exception entry (EXC_HANDLER). On a contained
+ring-3 fault the kernel writes a fixed-width `TweakExceptionRecord`
+(vector, error code, CR2 for `#PF`, full GPR context) below the faulting
+stack's red zone, plus a zero return slot, and resumes the thread at the
+entry with `rdi` = record and RFLAGS 0x202. EXC_RETURN either terminates the
+process or resumes from the (possibly edited) record: RIP must be a nonzero
+canonical user address, RSP canonical user, CS/SS are forced to user
+selectors, RFLAGS is reduced to user-owned bits with IF set, and the return
+is forced through IRETQ so RCX/R11 are restored. A fault while the thread is
+already in its handler, or a record that cannot be written, terminates the
+process: there is no recursion. Kernel faults remain fatal. Full SEH
+(unwinding, vectored handler chains, first/second chance) belongs to TweakWin.
+
+### Named objects (deferred design)
+
+M4 does not add a kernel namespace. The intended design: an optional,
+bounded name (≤ 64 bytes, fixed charset) attached to an object at creation in
+a per-session directory object; lookup by name returns a new handle with
+rights checked against a per-object access mask; names hold no reference
+(the name disappears with the last object reference, matching NT's
+non-permanent objects); collisions fail creation unless an explicit
+open-if-exists flag is given. Until then TweakWin can implement
+`\BaseNamedObjects` in user space over handle duplication.
+
+### Concurrency (UP now, SMP later)
+
+Everything above relies on interrupts being masked in the kernel on one CPU.
+No locks are present and none are faked. SMP will need: a scheduler lock over
+the thread table and run state; a per-object dispatcher lock held across
+`signaled`/`consume`/queue changes (destroy outside it); a per-process
+handle-table lock; a per-address-space lock across region-table and
+page-table mutation, with TLB shootdown before frames are freed and before
+protection is reduced; an IPI to stop a target thread running elsewhere
+during `process_kill`/thread termination; per-CPU GS blocks (`g_arch_gs`),
+per-CPU FP owner and deferred-stack lists. User copies would also need
+fault-recoverable copy routines or an address-space lock held across them.
+
+### Acceptance harness
+
+The boot workload logic moved out of `process.c` into
+`kernel/core/accept.c` (hooks only; no semantics). It preserves every M0–M3
+marker string and starts `m4-parent` after `M3_OK`. `M4_OK` is printed by the
+kernel only after `m4-parent` exits 0 and no process, thread, event,
+semaphore, section or port remains, section frames are zero, every process
+freed exactly the pages it held, and free pages plus heap pages equal their
+value before M4 (the heap may grow; it never shrinks).

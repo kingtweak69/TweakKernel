@@ -52,12 +52,41 @@ u32 arch_user_as_destroy(u64 pml4_phys);
 void arch_user_charge(u32 *counter);
 u64 arch_kernel_cr3(void);
 int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write);
+/* M4: present-leaf probe with a sparse-skip hint, and per-leaf permission change.
+ * Leaf permissions are USER[|WRITE|NX] (W requires NX) or exactly NX (no access). */
+int arch_user_probe(u64 root_phys, u64 virt, u64 *leaf_out, u64 *skip_out);
+int arch_user_leaf_set(u64 root_phys, u64 virt, u64 flags);
 void arch_load_cr3(u64 pml4_phys);
 void arch_set_user_kernel_stack(u64 top);
 void arch_syscall_init(void);
 
 struct InterruptFrame;
 void arch_enter_user(struct InterruptFrame *frame) TWEAK_NORETURN;
+
+/* M4 per-thread user state. The kernel is built general-registers-only and
+ * never touches x87/SSE, so user FP state stays live in the CPU while in the
+ * kernel and is switched eagerly between threads with FXSAVE/FXRSTOR.
+ * arch_fpu_init returns -1 when the CPU lacks FPU/FXSR/SSE/SSE2. */
+#define ARCH_FPU_BYTES 512u
+int arch_fpu_init(void);
+void arch_fpu_save(void *area);
+void arch_fpu_restore(const void *area);
+/* User FS base and user GS base. While in the kernel the user GS base lives
+ * in IA32_KERNEL_GS_BASE (every kernel entry from ring 3 executes SWAPGS). */
+void arch_tls_load(u64 fs_base, u64 gs_base);
+void arch_tls_save(u64 *fs_base, u64 *gs_base);
+
+/* Deterministic initial FXSAVE image: FCW 0x37F, MXCSR 0x1F80, all else 0. */
+static inline void arch_fpu_reset_image(void *area) {
+    u8 *a = (u8 *)area;
+    for (u32 i = 0; i < ARCH_FPU_BYTES; i++) {
+        a[i] = 0;
+    }
+    a[0] = 0x7F;
+    a[1] = 0x03;
+    a[24] = 0x80;
+    a[25] = 0x1F;
+}
 
 /* GS base swapped in on SYSCALL. Offsets are part of the entry ABI. */
 typedef struct TWEAK_ALIGN(16) {

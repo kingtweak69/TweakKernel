@@ -1,11 +1,11 @@
 #!/bin/sh
-# Boot the TweakKernel disk image under QEMU and require the M0 idle proof.
+# Boot the TweakKernel disk image under QEMU and require the M0-M4 serial proof.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
 LOG="$BUILD/serial.log"
-TIMEOUT="${QEMU_TIMEOUT:-30}"
+TIMEOUT="${QEMU_TIMEOUT:-45}"
 
 if [ ! -f "$IMG" ]; then
     echo "missing $IMG; run make first" >&2
@@ -85,7 +85,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.4.0-m3" \
+    "TweakKernel 0.5.0-m4" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -124,14 +124,28 @@ for needle in \
     "m3: vm reuse and exhaustion" \
     "m3: handles and queues" \
     "m3: lifecycle and faults" \
-    "M3_OK TweakKernel 0.4.0-m3"
+    "M3_OK TweakKernel 0.4.0-m3" \
+    "fpu: per-thread x87+sse" \
+    "m4: threads" \
+    "m4: tls" \
+    "m4: fp" \
+    "m4: thread exit and join" \
+    "m4: event and semaphore" \
+    "m4: dup and rights" \
+    "m4: vm" \
+    "m4: exception" \
+    "m4: section" \
+    "m4: process exit" \
+    "m4: malformed and limits" \
+    "m4: accounting procs=0 threads=0 objects=0 section-pages=0" \
+    "M4_OK TweakKernel 0.5.0-m4"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -196,6 +210,25 @@ if [ -n "$m3_line" ]; then
         fi
     done
 fi
+m4_line=$(first_line "M4_OK TweakKernel 0.5.0-m4")
+if [ -n "$m4_line" ]; then
+    if [ "$(grep -c "M4_OK" "$LOG")" -ne 1 ]; then
+        echo "M4_OK printed more than once" >&2
+        fail=1
+    fi
+    prev=0
+    for earlier in "M3_OK TweakKernel 0.4.0-m3" "m4: threads" "m4: tls" "m4: fp" "m4: thread exit and join" \
+        "m4: event and semaphore" "m4: dup and rights" "m4: vm" "m4: exception" "m4: section" \
+        "m4: process exit" "m4: malformed and limits" "status=0 name=m4-parent" "m4: accounting"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m4_line" ] || [ "$n" -lt "$prev" ]; then
+            echo "M4_OK is not after (in order): $earlier" >&2
+            fail=1
+        fi
+        [ -n "$n" ] && prev=$n
+    done
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -205,5 +238,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M3 acceptance passed (QEMU status $QEMU_RC)"
+echo "M4 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

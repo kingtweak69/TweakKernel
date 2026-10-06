@@ -2,7 +2,7 @@
 .global syscall_entry
 .global arch_enter_user
 .extern syscall_dispatch
-.extern user_resume_sysret_ok
+.extern syscall_sysret_ok
 
 /* SYSCALL entry. CPU has set RCX=user RIP, R11=user RFLAGS, CS/SS from STAR.
  * GS is swapped to the kernel base. The frame matches InterruptFrame.
@@ -49,7 +49,7 @@ syscall_entry:
     movq 144(%rsp), %rdx
     movq %rsp, %rbx
     andq $-16, %rsp
-    call user_resume_sysret_ok
+    call syscall_sysret_ok
     movq %rbx, %rsp
     testl %eax, %eax
     jz syscall_iret_other
@@ -98,9 +98,11 @@ syscall_iret_other:
     addq $16, %rsp
     iretq
 
-/* rdi = InterruptFrame* built for the first entry. GS stays the user base. */
+/* rdi = InterruptFrame* built for the first entry. Kernel GS is active;
+ * swap so the first thread runs with its own user GS base. */
 arch_enter_user:
     movq %rdi, %rsp
+    swapgs
     popq %r15
     popq %r14
     popq %r13
