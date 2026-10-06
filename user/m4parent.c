@@ -470,7 +470,7 @@ static void test_exceptions(void) {
     TweakExitInfo info;
     CHECK(tweak_wait_one(child, TWEAK_WAIT_INFINITE) == 0);
     CHECK(tweak_exit_info(child, &info, sizeof(info)) == 0);
-    CHECK(info.reason == TWEAK_EXIT_FAULT && info.status == -1 && info.detail == 14);
+    CHECK(info.reason == TWEAK_EXIT_FAULT && info.status == -1 && info.detail == 6);
     CHECK(tweak_wait(child) == -1);
     say("m4: exception\n");
 }

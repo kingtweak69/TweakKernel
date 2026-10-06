@@ -841,6 +841,264 @@ static void test_terminate(void) {
 
 /* ------------------------------------------------------------- misc ABI */
 
+
+/* -------------------------------------------- adversarial review (M4 RC) */
+
+static KObject *obj_of(Process *p, i64 h) {
+    HandleEnt e;
+    if (handle_get(&p->handles, h, &e)) return 0;
+    return e.type == HANDLE_PORT ? port_object((int)e.base - 1) : (KObject *)e.obj;
+}
+
+static void test_review_waits(void) {
+    Process *p = start("r-wait");
+    Thread *t0 = me();
+    u8 *buf = ubuf(p, 4096);
+    /* Signal and timeout due on the same tick: exactly one completion, the
+     * signal wins because it is processed first, the event is consumed once. */
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    i64 h1 = spawn_thread();
+    Thread *t1 = thread_of_handle(p, h1);
+    CHECK(run_as(t1));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, 2);
+    CHECK(t1->state == PROC_BLOCKED && me() == t0);
+    sim_ticks += 10; /* timeout is overdue but no tick has been processed */
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev) == 0);
+    CHECK(t1->state == PROC_READY && t1->frame->rax == 0 && SYS2(TWEAK_SYS_WAIT_ONE, ev, 0) == TWEAK_WAIT_TIMEOUT);
+    KObject *evo = obj_of(p, ev);
+    CHECK(evo->refs == 1 && evo->wait_head == 0);
+    tick();
+    CHECK(t1->frame->rax == 0); /* a late timeout scan never rewrites a finished wait */
+    /* Partial semaphore release: FIFO, exactly `count` waiters, no residue. */
+    i64 sem = SYS2(TWEAK_SYS_SEM_CREATE, 0, 10);
+    i64 hw[3];
+    Thread *w[3];
+    for (int i = 0; i < 3; i++) {
+        hw[i] = spawn_thread();
+        w[i] = thread_of_handle(p, hw[i]);
+        CHECK(run_as(w[i]));
+        SYS2(TWEAK_SYS_WAIT_ONE, sem, INF);
+    }
+    CHECK(run_as(t0) && SYS2(TWEAK_SYS_SEM_RELEASE, sem, 2) == 0);
+    CHECK(w[0]->state == PROC_READY && w[1]->state == PROC_READY && w[2]->state == PROC_BLOCKED);
+    CHECK(((KSemaphore *)obj_of(p, sem))->count == 0);
+    CHECK(SYS2(TWEAK_SYS_SEM_RELEASE, sem, 3) == 0 && w[2]->state == PROC_READY &&
+          ((KSemaphore *)obj_of(p, sem))->count == 2);
+    /* WAIT_ANY on the same object eight times, then killed: all refs return. */
+    i64 *ids = (i64 *)buf;
+    i64 ev2 = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    for (int i = 0; i < 8; i++) ids[i] = ev2;
+    CHECK(run_as(t1));
+    SYS3(TWEAK_SYS_WAIT_ANY, ids, 8, INF);
+    KObject *e2 = obj_of(p, ev2);
+    CHECK(t1->state == PROC_BLOCKED && e2->refs == 9);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev2) == 0 && t1->state == PROC_READY && t1->frame->rax == 0 && e2->refs == 1 &&
+          e2->wait_head == 0 && ((KEvent *)e2)->state == 0);
+    /* Mixed WAIT_ANY across types; the waited thread exits. */
+    CHECK(run_as(t1));
+    ids[0] = ev2;
+    ids[1] = sem;
+    ids[2] = hw[0];
+    for (int i = 0; i < 2; i++) SYS2(TWEAK_SYS_WAIT_ONE, sem, 0); /* drain */
+    SYS3(TWEAK_SYS_WAIT_ANY, ids, 3, INF);
+    CHECK(t1->state == PROC_BLOCKED);
+    CHECK(run_as(w[0]));
+    sys_gone(TWEAK_SYS_THREAD_EXIT, 3);
+    CHECK(t1->state == PROC_READY && t1->frame->rax == 2 && e2->refs == 1 && obj_of(p, sem)->refs == 1);
+    /* Port: a generic waiter ahead of a receiver is woken without consuming;
+     * the receiver then gets the message. */
+    i64 port = SYS0(TWEAK_SYS_PORT);
+    CHECK(run_as(w[1]));
+    SYS2(TWEAK_SYS_WAIT_ONE, port, INF);
+    CHECK(run_as(w[2]));
+    SYS3(TWEAK_SYS_RECV, port, buf + 512, 64);
+    CHECK(w[1]->state == PROC_BLOCKED && w[2]->state == PROC_BLOCKED && run_as(t0));
+    memcpy(buf + 1024, "xy", 2);
+    CHECK(SYS3(TWEAK_SYS_SEND, port, buf + 1024, 2) == 2);
+    CHECK(w[1]->state == PROC_READY && w[1]->frame->rax == 0);
+    CHECK(w[2]->state == PROC_READY && w[2]->pending_copy && w[2]->pending_len == 2);
+    CHECK(run_as(w[2]) && w[2]->frame->rax == 2 && buf[512] == 'x' && SYS2(TWEAK_SYS_WAIT_ONE, port, 0) == TWEAK_WAIT_TIMEOUT);
+    reset_world("review-waits");
+}
+
+static void test_review_types(void) {
+    Process *p = start("r-type");
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    i64 sem = SYS2(TWEAK_SYS_SEM_CREATE, 1, 1);
+    i64 sec = SYS2(TWEAK_SYS_SECTION_CREATE, 4096, 0);
+    i64 th = spawn_thread();
+    i64 port = SYS0(TWEAK_SYS_PORT);
+    i64 map = SYS1(TWEAK_SYS_MAP, 4096);
+    /* Every new call rejects every wrong handle type with BADH, never PERM. */
+    i64 wrong[] = {ev, sem, th, port, map};
+    for (unsigned i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++)
+        CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)wrong[i], 0, TWEAK_PROT_READ, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, sec, 0) == -TWEAK_ERR_BADH && SYS2(TWEAK_SYS_WAIT_ONE, map, 0) == -TWEAK_ERR_BADH);
+    CHECK(SYS3(TWEAK_SYS_EXIT_INFO, ev, 0, 32) == -TWEAK_ERR_BADH && SYS3(TWEAK_SYS_EXIT_INFO, sec, 0, 32) == -TWEAK_ERR_BADH);
+    CHECK(SYS2(TWEAK_SYS_PROCESS_TERMINATE, th, 0) == -TWEAK_ERR_BADH);
+    CHECK(SYS2(TWEAK_SYS_PROCESS_TERMINATE, ev, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP, (u64)ev, HANDLE_RIGHT_WAIT, (u64)th, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP, (u64)ev, HANDLE_RIGHT_WAIT, (u64)sec, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, th) == -TWEAK_ERR_BADH && SYS2(TWEAK_SYS_SEM_RELEASE, sec, 1) == -TWEAK_ERR_BADH);
+    CHECK(SYS1(TWEAK_SYS_HANDLE, ev) == -TWEAK_ERR_BADH && SYS2(TWEAK_SYS_PROTECT, sec, 1) == -TWEAK_ERR_BADH);
+    CHECK(SYS1(TWEAK_SYS_UNMAP, sec) == -TWEAK_ERR_BADH && SYS1(TWEAK_SYS_WAIT, th) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_SEND, (u64)ev, 0, 1, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_DUP_PORT, (u64)sec, 4, 0, 0, 0, 0) == -TWEAK_ERR_BADH);
+    /* Rights-before-state: a QUERY-less thread handle cannot read exit info. */
+    i64 wonly = sys6(TWEAK_SYS_HANDLE_DUP, (u64)th, HANDLE_RIGHT_WAIT, 0, 0, 0, 0);
+    CHECK(SYS3(TWEAK_SYS_EXIT_INFO, wonly, 0, 32) == -TWEAK_ERR_PERM);
+    /* Stale ids after close, including through every new call. */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ev) == 0);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev) == -TWEAK_ERR_BADH && SYS2(TWEAK_SYS_WAIT_ONE, ev, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP, (u64)ev, HANDLE_RIGHT_WAIT, 0, 0, 0, 0) == -TWEAK_ERR_BADH &&
+          SYS1(TWEAK_SYS_HANDLE_INFO, ev) == -TWEAK_ERR_BADH);
+    (void)p;
+    reset_world("review-types");
+}
+
+static void test_review_sections(void) {
+    /* Object-level W^X across processes, through teardown of the RX holder. */
+    Process *a = start("r-sec-a");
+    Thread *ta = me();
+    Process *b = proc_create("r-sec-b", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    Thread *tb = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == b) tb = thread_slot(i);
+    i64 s = SYS2(TWEAK_SYS_SECTION_CREATE, 8192, 0);
+    Section *sec = (Section *)obj_of(a, s);
+    CHECK(kobj_ref(&b->obj) == 0);
+    i64 bh = handle_install(&a->handles, HANDLE_PROC, (u64)proc_index(b), b->pid, &b->obj, HANDLE_RIGHT_MANAGE);
+    i64 in_b = sys6(TWEAK_SYS_HANDLE_DUP, (u64)s, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, (u64)bh, 0, 0, 0);
+    CHECK(in_b > 0);
+    i64 rw = sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, RW, 4096, 0, 0); /* partial view, second page only */
+    CHECK(rw > 0 && run_as(tb));
+    /* W^X is per object, not per page range: B cannot map even the first page RX. */
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)in_b, 0, RX, 0, 4096, 0) == -TWEAK_ERR_STATE);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)in_b, 0, RW, 0, 0, 0) == -TWEAK_ERR_PERM); /* no WRITE right */
+    CHECK(run_as(ta) && SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)rw) == 0 && sec->writable_views == 0);
+    CHECK(run_as(tb));
+    i64 rx1 = sys6(TWEAK_SYS_SECTION_MAP, (u64)in_b, 0, RX, 0, 0, 0);
+    i64 rx2 = sys6(TWEAK_SYS_SECTION_MAP, (u64)in_b, 0, 4, 4096, 0, 0); /* X-only is RX */
+    CHECK(rx1 > 0 && rx2 > 0 && sec->exec_views == 2);
+    CHECK(run_as(ta) && sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, RW, 0, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, TWEAK_PROT_READ, 0, 0, 0) > 0); /* RO alongside RX is fine */
+    /* B dies with both RX views mapped: counters return to zero, A may write. */
+    process_kill(b, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(sec->exec_views == 0 && sec->writable_views == 0 && sec->obj.refs == 2);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, RW, 0, 0, 0) > 0 && sec->writable_views == 1);
+    /* Remap at the exact address that was just unmapped. */
+    i64 v = sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, TWEAK_PROT_READ, 0, 4096, 0);
+    CHECK(v > 0 && SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)v) == 0);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, (u64)v, TWEAK_PROT_READ, 0, 4096, 0) == v);
+    (void)a;
+    reset_world("review-sections");
+}
+
+static void test_review_vm(void) {
+    Process *p = start("r-vm");
+    u8 *buf = ubuf(p, 4096);
+    TweakVmInfo *q = (TweakVmInfo *)buf;
+    const u64 B = 0x40000000ULL;
+    long frames0 = sim_live;
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B, 16 * 4096, RW) == (i64)B);
+    /* Mixed state: committed RW, committed NONE, decommitted, never committed. */
+    CHECK(SYS3(TWEAK_SYS_VM_COMMIT, B, 8 * 4096, RW) == 0);
+    CHECK(SYS3(TWEAK_SYS_VM_PROTECT, B + 2 * 4096, 2 * 4096, TWEAK_PROT_NONE) == RW);
+    CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, B + 5 * 4096, 2 * 4096) == 0);
+    CHECK(SYS3(TWEAK_SYS_VM_COMMIT, B + 12 * 4096, 4096, RX) == 0);
+    /* Last page of a protect range missing: nothing changes. */
+    CHECK(SYS3(TWEAK_SYS_VM_PROTECT, B, 6 * 4096, TWEAK_PROT_READ) == -TWEAK_ERR_FAULT);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B, q, 48) == 0 && q->prot == RW && q->size == 2 * 4096);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 2 * 4096, q, 48) == 0 && q->prot == TWEAK_PROT_NONE && q->size == 2 * 4096);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 4 * 4096, q, 48) == 0 && q->prot == RW && q->size == 4096);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 5 * 4096, q, 48) == 0 && q->state == TWEAK_VM_STATE_RESERVED && q->size == 2 * 4096);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 8 * 4096, q, 48) == 0 && q->state == TWEAK_VM_STATE_RESERVED && q->size == 4 * 4096);
+    /* Size overflow and wrap probes. */
+    CHECK(SYS3(TWEAK_SYS_VM_COMMIT, B, 0xFFFFFFFFFFFFF001ULL, RW) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, B, 0xFFFFFFFFFFFFF000ULL) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_VM_PROTECT, B, 0xFFFFFFFFFFFFF000ULL, RW) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0, 0xFFFFFFFFFFFFF001ULL, RW) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, 0, 0, 1, 0, 0xFFFFFFFFFFFFF001ULL, 0) == -TWEAK_ERR_BADH);
+    i64 s = SYS2(TWEAK_SYS_SECTION_CREATE, 4096, 0);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, 1, 0, 0xFFFFFFFFFFFFF001ULL, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0, 1, 0, 0xFFFFFFFFFFFFF000ULL, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)s, 0x7FFFFFFFF000ULL, 1, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    /* Fixed placement abutting, not overlapping, existing regions succeeds. */
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B + 16 * 4096, 4096, RW) == (i64)(B + 16 * 4096));
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B - 4096, 4096, RW) == (i64)(B - 4096));
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B - 4096, 8192, RW) == -TWEAK_ERR_STATE);
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x800000, 0x200000, RW) == 0x800000); /* gap between fixed windows */
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x7FF000, 0x2000, RW) == -TWEAK_ERR_STATE);
+    /* Release of the mixed region frees exactly its committed frames. */
+    long before = sim_live;
+    CHECK(SYS1(TWEAK_SYS_VM_RELEASE, B) == 0 && sim_live == before - 7);
+    CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 12 * 4096, q, 48) == 0 && q->state == TWEAK_VM_STATE_FREE);
+    /* Re-reserve and recommit the same addresses: fresh zero pages. */
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B, 4096, RW) == (i64)B && SYS3(TWEAK_SYS_VM_COMMIT, B, 4096, RW) == 0);
+    CHECK(upage(p, B)[0] == 0 && upage(p, B)[4095] == 0);
+    (void)frames0;
+    reset_world("review-vm");
+}
+
+static void test_review_exceptions(void) {
+    /* Process killed from outside while one thread is inside its handler and
+     * another is blocked: exception state is torn down with the thread. */
+    Process *p = start("r-exc");
+    Thread *t = me();
+    Process *q = proc_create("r-exc-k", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    u8 *stack = ubuf(p, 4096);
+    CHECK(SYS1(TWEAK_SYS_EXC_HANDLER, 0x401000) == 0);
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    InterruptFrame *f = t->frame;
+    f->vector = 14;
+    f->rsp = (u64)(uptr)stack + 4096;
+    CHECK(process_resume_frame(f) == f && t->in_exception);
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF); /* handler blocks */
+    CHECK(t->state == PROC_BLOCKED && t->in_exception);
+    Thread *qt = me();
+    CHECK(qt->proc == q && kobj_ref(&p->obj) == 0 && kobj_ref(&t->obj) == 0);
+    i64 ph = handle_install(&q->handles, HANDLE_PROC, (u64)proc_index(p), p->pid, &p->obj, HANDLE_RIGHT_MANAGE);
+    CHECK(kobj_ref(&p->obj) == 0);
+    CHECK(SYS2(TWEAK_SYS_PROCESS_TERMINATE, ph, 4) == 0);
+    CHECK(p->state == PSTATE_DEAD && t->state == PROC_DEAD && !t->in_exception && t->exit_reason == TWEAK_EXIT_KILLED);
+    CHECK(sync_live_events() == 0);
+    kobj_unref(&t->obj);
+    kobj_unref(&p->obj);
+    reset_world("review-exc");
+    /* EXC_RETURN may not resume into the kernel half through any register path. */
+    p = start("r-exc2");
+    t = me();
+    stack = ubuf(p, 4096);
+    SYS1(TWEAK_SYS_EXC_HANDLER, 0x401000);
+    f = t->frame;
+    f->vector = 13;
+    f->rsp = (u64)(uptr)stack + 4096;
+    CHECK(process_resume_frame(f) == f);
+    TweakExceptionRecord *r = (TweakExceptionRecord *)(uptr)f->rdi;
+    u64 recp = f->rdi;
+    u64 bad[] = {0, TWEAK_USER_LIMIT, TWEAK_HHDM_BASE, TWEAK_KERNEL_VMA, 0xFFFFFFFFFFFFFFFFULL};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        r->rip = bad[i];
+        CHECK(SYS2(TWEAK_SYS_EXC_RETURN, recp, TWEAK_EXC_CONTINUE) == -TWEAK_ERR_INVAL && t->in_exception);
+    }
+    r->rip = 0x400000;
+    r->rsp = TWEAK_KERNEL_VMA;
+    CHECK(SYS2(TWEAK_SYS_EXC_RETURN, recp, TWEAK_EXC_CONTINUE) == -TWEAK_ERR_INVAL);
+    r->rsp = 0x7FF000;
+    r->size = 184;
+    CHECK(SYS2(TWEAK_SYS_EXC_RETURN, recp, TWEAK_EXC_CONTINUE) == -TWEAK_ERR_INVAL);
+    r->size = 192;
+    r->rflags = (3ULL << 12) | (1ULL << 14) | (1ULL << 16) | (1ULL << 17) | (1ULL << 19) | (1ULL << 20);
+    f = t->frame;
+    f->rax = TWEAK_SYS_EXC_RETURN;
+    f->rdi = recp;
+    f->rsi = TWEAK_EXC_CONTINUE;
+    syscall_dispatch(f);
+    CHECK(f->rflags == 0x202 && f->cs == TWEAK_USER_CS && f->ss == TWEAK_USER_SS && f->rip == 0x400000);
+    CHECK(SYS2(TWEAK_SYS_EXC_RETURN, recp, TWEAK_EXC_CONTINUE) == -TWEAK_ERR_STATE);
+    reset_world("review-exc2");
+}
+
 static void test_abi(void) {
     start("t-abi");
     CHECK(SYS0(TWEAK_SYS_ABI) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 0) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 1) == 48);
@@ -945,6 +1203,11 @@ int main(void) {
     test_terminate();
     test_abi();
     test_unwind();
+    test_review_waits();
+    test_review_types();
+    test_review_sections();
+    test_review_vm();
+    test_review_exceptions();
     printf("M4 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;
 }
