@@ -496,6 +496,7 @@ static int waitable(Process *p, i64 id, KObject **out) {
     case HANDLE_THREAD:
     case HANDLE_EVENT:
     case HANDLE_SEMAPHORE:
+    case HANDLE_MUTEX:
         break;
     case HANDLE_PORT:
         need = HANDLE_RIGHT_RECV;
@@ -514,7 +515,8 @@ static int waitable(Process *p, i64 id, KObject **out) {
     return 0;
 }
 
-static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 count, u64 timeout, int *blocked) {
+static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 count, u64 timeout, int all,
+                        int *blocked) {
     KObject *objs[TWEAK_WAIT_MAX];
     for (u64 i = 0; i < count; i++) {
         int rc = waitable(t->proc, ids[i], &objs[i]);
@@ -522,7 +524,7 @@ static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 co
             return rc;
         }
     }
-    return wait_objects(t, frame, objs, (u32)count, timeout, blocked);
+    return wait_objects(t, frame, objs, (u32)count, timeout, all, blocked);
 }
 
 /* ----------------------------------------------------------- sync objects */
@@ -575,6 +577,35 @@ static i64 sys_sem_release(Process *p, i64 id, u64 count) {
     }
     u32 prev = 0;
     return semaphore_release(e.obj, (u32)count, &prev) ? -TWEAK_ERR_STATE : (i64)prev;
+}
+
+/* --------------------------------------------------------------- mutexes */
+
+static i64 sys_mutex_create(Thread *t, u64 flags) {
+    Process *p = t->proc;
+    if (flags & ~(u64)TWEAK_MUTEX_OWNED) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KMutex *m = mutex_create((flags & TWEAK_MUTEX_OWNED) ? t : 0);
+    if (!m) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, HANDLE_MUTEX, &m->obj, 0, HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+}
+
+/* Only the owning thread releases; no handle right beyond a live mutex
+ * handle is needed (ownership is the authority, as in NT). */
+static i64 sys_mutex_release(Thread *t, i64 id) {
+    HandleEnt e;
+    int rc = lookup(t->proc, id, HANDLE_MUTEX, 0, &e);
+    if (rc) {
+        return rc;
+    }
+    u32 prev = 0;
+    return mutex_release(e.obj, t, &prev) ? -TWEAK_ERR_PERM : (i64)prev;
 }
 
 /* ------------------------------------------------------------- sections */
@@ -691,7 +722,8 @@ static i64 sys_abi_info(u64 which) {
     if (which == TWEAK_ABI_INFO_FEATURES) {
         return TWEAK_FEATURE_THREADS | TWEAK_FEATURE_FPU | TWEAK_FEATURE_TLS | TWEAK_FEATURE_WAIT |
                TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
-               TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH;
+               TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
+               TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -809,7 +841,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_WAIT_ONE: {
         i64 id = (i64)a0;
-        ret = sys_wait_any(t, frame, &id, 1, a1, &blocked);
+        ret = sys_wait_any(t, frame, &id, 1, a1, 0, &blocked);
         break;
     }
     case TWEAK_SYS_WAIT_ANY: {
@@ -819,7 +851,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         } else if (copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
             ret = -TWEAK_ERR_FAULT;
         } else {
-            ret = sys_wait_any(t, frame, ids, a1, a2, &blocked);
+            ret = sys_wait_any(t, frame, ids, a1, a2, 0, &blocked);
         }
         break;
     }
@@ -934,6 +966,23 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_HANDLE_LIMIT:
         ret = sys_handle_limit(p, a0);
+        break;
+    case TWEAK_SYS_WAIT_MULTIPLE: {
+        i64 ids[TWEAK_WAIT_MAX];
+        if (a1 == 0 || a1 > TWEAK_WAIT_MAX || (a3 & ~(u64)TWEAK_WAIT_ALL)) {
+            ret = -TWEAK_ERR_INVAL;
+        } else if (copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
+            ret = -TWEAK_ERR_FAULT;
+        } else {
+            ret = sys_wait_any(t, frame, ids, a1, a2, (a3 & TWEAK_WAIT_ALL) != 0, &blocked);
+        }
+        break;
+    }
+    case TWEAK_SYS_MUTEX_CREATE:
+        ret = sys_mutex_create(t, a0);
+        break;
+    case TWEAK_SYS_MUTEX_RELEASE:
+        ret = sys_mutex_release(t, (i64)a0);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

@@ -40,7 +40,7 @@ typedef struct {
     u8 kind;
     u8 count;
     u8 has_timeout;
-    u8 pad;
+    u8 all; /* WK_OBJECTS: wait-all */
     int port;   /* WK_RECV: port slot */
     u32 len;    /* WK_RECV: receive capacity */
     u64 user;   /* WK_RECV: destination user address */
@@ -95,6 +95,7 @@ typedef struct Thread {
     u64 pending_user;
     u32 pending_len;
     u8 kbuf[PORT_MSG];
+    KMutex *owned; /* mutexes this thread owns (abandoned at termination) */
 } Thread;
 
 /* Accessors. */
@@ -126,7 +127,11 @@ void proc_unmap_pages(Process *p, u64 base, u32 pages);
 /* Blocking. Each records the wait on the current thread and marks it
  * BLOCKED; the syscall layer must then return sched_block_switch(frame). */
 void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks);
-int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int *blocked);
+/* all = 0: wait-any (result is the index, + TWEAK_WAIT_ABANDONED when that
+ * acquisition was an abandoned mutex). all = 1: wait-all (result 0, or
+ * TWEAK_WAIT_ABANDONED + the lowest abandoned index); the same object may
+ * not appear twice (INVAL). Nothing is consumed unless the wait completes. */
+int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int *blocked);
 int wait_recv(Thread *t, InterruptFrame *frame, int port, u64 user, u32 len);
 int wait_child(Thread *t, InterruptFrame *frame, Process *child, i64 handle);
 

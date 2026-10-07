@@ -2,7 +2,7 @@
 
 #include "tweak/types.h"
 
-/* Native kernel objects (M4).
+/* Native kernel objects (M4, extended in M5).
  *
  * Every waitable or shareable kernel object starts with a KObject header:
  * a type tag, a bounded reference count, and a FIFO queue of wait blocks.
@@ -11,13 +11,22 @@
  * (for example a running thread). The last unref calls ops->destroy.
  *
  * Signal semantics follow the NT dispatcher model: a wait is satisfied at
- * signal time, in FIFO order, by the signaller. ops->consume runs once per
- * satisfied wait (auto-reset events reset, semaphores decrement). An object
- * with a non-empty wait queue is never left signaled for a consuming type.
+ * signal time by the signaller. kobj_signal scans the queue in FIFO order
+ * and offers the object to each waiter; the thread layer decides whether
+ * that waiter can complete (a wait-any can, a wait-all only when every one
+ * of its objects is signaled for it) and then consumes atomically. A
+ * waiter that cannot complete is skipped, not a barrier, so a pending
+ * wait-all never starves wait-any waiters queued behind it.
+ *
+ * "Signaled" may depend on the waiting thread: a mutex owned by T is
+ * signaled for T (recursive acquire) and not for anyone else. ops->signaled
+ * and ops->consume therefore take the waiting thread (0 = no particular
+ * thread). consume returns 1 when the acquisition reports abandonment.
  *
  * Concurrency: UP, kernel non-preemptible, called with interrupts masked.
- * SMP needs a per-object (dispatcher) lock held across signaled/consume and
- * queue mutation; destroy must stay outside that lock.
+ * SMP: the dispatcher lock (LOCK_DISPATCH, see ARCHITECTURE.md) must be held
+ * across signaled/consume and every queue mutation, and for the whole
+ * evaluation of a wait-all; destroy runs outside it.
  */
 
 enum {
@@ -28,7 +37,11 @@ enum {
     KOBJ_EVENT = 4,
     KOBJ_SEMAPHORE = 5,
     KOBJ_SECTION = 6,
-    KOBJ_TYPES = 7
+    KOBJ_MUTEX = 7,
+    KOBJ_FILE = 8,
+    KOBJ_COMPLETION = 9,
+    KOBJ_DIRECTORY = 10,
+    KOBJ_TYPES = 11
 };
 
 #define KOBJ_REF_MAX 1024u
@@ -46,8 +59,8 @@ typedef struct WaitBlock {
 
 typedef struct KObjectOps {
     void (*destroy)(struct KObject *obj);
-    int (*signaled)(const struct KObject *obj);
-    void (*consume)(struct KObject *obj);
+    int (*signaled)(const struct KObject *obj, const struct Thread *t);
+    int (*consume)(struct KObject *obj, struct Thread *t);
 } KObjectOps;
 
 typedef struct KObject {
@@ -89,23 +102,31 @@ static inline void kobj_unref(KObject *o) {
     }
 }
 
-static inline int kobj_signaled(const KObject *o) {
-    return o && o->refs && o->ops && o->ops->signaled && o->ops->signaled(o);
+static inline int kobj_signaled_for(const KObject *o, const struct Thread *t) {
+    return o && o->refs && o->ops && o->ops->signaled && o->ops->signaled(o, t);
 }
 
-static inline void kobj_consume(KObject *o) {
+static inline int kobj_signaled(const KObject *o) {
+    return kobj_signaled_for(o, 0);
+}
+
+/* Returns 1 when the satisfied acquisition reports abandonment. */
+static inline int kobj_consume(KObject *o, struct Thread *t) {
     if (o && o->ops && o->ops->consume) {
-        o->ops->consume(o);
+        return o->ops->consume(o, t);
     }
+    return 0;
 }
 
 void kobj_wait_link(KObject *o, WaitBlock *b);
 void kobj_wait_unlink(KObject *o, WaitBlock *b);
-/* Satisfies waiters FIFO while the object stays signaled. */
+/* Offers the object to its waiters in FIFO order until no waiter can complete. */
 void kobj_signal(KObject *o);
-/* Thread layer: complete b->thread's wait, satisfied through block b.
- * Must unlink every block of that thread, including b. */
-void kwait_satisfied(struct Thread *t, WaitBlock *b);
+/* Thread layer: try to complete b->thread's wait through block b. Returns 1
+ * (and has unlinked every block of that thread) when the wait completed,
+ * 0 when it must keep waiting (a wait-all whose other objects are not all
+ * signaled for it). Consumption is all-or-nothing. */
+int kwait_offer(struct Thread *t, WaitBlock *b);
 
 typedef struct {
     KObject obj;
@@ -131,3 +152,26 @@ KSemaphore *semaphore_create(u32 initial, u32 max);
 int semaphore_release(KSemaphore *s, u32 count, u32 *prev);
 u32 sync_live_events(void);
 u32 sync_live_semaphores(void);
+
+/* Mutex (M5): NT mutant semantics. Owned by one thread with a recursion
+ * count; signaled when unowned (or, for its owner, always). Only the owner
+ * can release. A thread that terminates while owning a mutex abandons it:
+ * ownership is cleared and the next acquirer is told (WAIT_ABANDONED). */
+#define MUTEX_CAP 32
+#define MUTEX_RECURSION_MAX 0xFFFFu
+typedef struct KMutex {
+    KObject obj;
+    struct Thread *owner;
+    struct KMutex *next_owned; /* owner's list */
+    u32 recursion;
+    u8 abandoned;
+} KMutex;
+
+KMutex *mutex_create(struct Thread *initial_owner);
+/* 0 and the previous recursion count, -1 if t is not the owner. */
+int mutex_release(KMutex *m, struct Thread *t, u32 *prev);
+/* Abandons every mutex owned by t (thread termination). */
+void mutex_abandon_all(struct Thread *t);
+/* 1 when t owns m at the recursion ceiling (a further acquire must fail). */
+int mutex_at_limit(const KObject *o, const struct Thread *t);
+u32 sync_live_mutexes(void);

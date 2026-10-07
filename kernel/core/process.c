@@ -76,7 +76,8 @@ static void proc_destroy(KObject *o) {
     accept_proc_freed(slot, pid, name, orphaned);
 }
 
-static int proc_signaled(const KObject *o) {
+static int proc_signaled(const KObject *o, const Thread *t) {
+    (void)t;
     return ((const Process *)o)->state == PSTATE_DEAD;
 }
 
@@ -88,7 +89,7 @@ static Thread *thread_of(KObject *o) {
 
 static void thread_destroy(KObject *o) {
     Thread *t = thread_of(o);
-    if (t->state != PROC_DEAD || o->wait_head) {
+    if (t->state != PROC_DEAD || o->wait_head || t->owned) {
         panic("thread record released while live");
     }
     Process *p = t->proc;
@@ -98,7 +99,8 @@ static void thread_destroy(KObject *o) {
     }
 }
 
-static int thread_signaled(const KObject *o) {
+static int thread_signaled(const KObject *o, const Thread *waiter) {
+    (void)waiter;
     return thread_of((KObject *)(uptr)o)->state == PROC_DEAD;
 }
 
@@ -231,13 +233,50 @@ static void block(Thread *t, InterruptFrame *frame, const char *reason) {
     }
 }
 
-void kwait_satisfied(Thread *t, WaitBlock *b) {
+static int all_signaled_for(const ThreadWait *w, const Thread *t) {
+    for (u32 i = 0; i < w->count; i++) {
+        if (!kobj_signaled_for(w->blocks[i].obj, t)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Consumes every object of a ready wait-all in index order. */
+static u64 consume_all(KObject *const *objs, u32 count, Thread *t) {
+    u64 result = 0;
+    int abandoned = -1;
+    for (u32 i = 0; i < count; i++) {
+        if (kobj_consume(objs[i], t) && abandoned < 0) {
+            abandoned = (int)i;
+        }
+    }
+    if (abandoned >= 0) {
+        result = TWEAK_WAIT_ABANDONED + (u64)abandoned;
+    }
+    return result;
+}
+
+int kwait_offer(Thread *t, WaitBlock *b) {
     ThreadWait *w = &t->wait;
     if (t->state != PROC_BLOCKED || b < w->blocks || b >= w->blocks + w->count) {
-        panic("wait satisfied for a thread that is not waiting");
+        panic("wait offered to a thread that is not waiting");
     }
     u64 result = b->index;
-    if (w->kind == WK_RECV) {
+    if (w->kind == WK_OBJECTS && w->all) {
+        if (!all_signaled_for(w, t)) {
+            return 0;
+        }
+        KObject *objs[TWEAK_WAIT_MAX];
+        for (u32 i = 0; i < w->count; i++) {
+            objs[i] = w->blocks[i].obj;
+        }
+        result = consume_all(objs, w->count, t);
+    } else if (w->kind == WK_OBJECTS) {
+        if (kobj_consume(b->obj, t)) {
+            result += TWEAK_WAIT_ABANDONED;
+        }
+    } else if (w->kind == WK_RECV) {
         u32 n = 0;
         if (port_recv(w->port, t->kbuf, w->len, &n) != 0) {
             panic("signaled port had no message");
@@ -256,6 +295,7 @@ void kwait_satisfied(Thread *t, WaitBlock *b) {
         }
     }
     wait_finish(t, result);
+    return 1;
 }
 
 static void wake_timeouts(void) {
@@ -290,14 +330,37 @@ void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks) {
 /* Objects must be kept alive by the caller (its handles) for the call. A
  * blocked wait takes its own reference per block, so a sibling thread closing
  * the handle cannot free an object that is being waited on. */
-int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int *blocked) {
+int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int *blocked) {
     if (count == 0 || count > TWEAK_WAIT_MAX) {
         return -TWEAK_ERR_INVAL;
     }
     for (u32 i = 0; i < count; i++) {
-        if (kobj_signaled(objs[i])) {
-            kobj_consume(objs[i]);
-            return (int)i;
+        /* A recursion-saturated mutex can never be acquired again by its
+         * owner; refuse instead of blocking forever. */
+        if (mutex_at_limit(objs[i], t)) {
+            return -TWEAK_ERR_STATE;
+        }
+        /* NT rejects duplicate objects in a wait-all; so does this layer
+         * (two blocks of one thread would need the object twice). */
+        for (u32 j = 0; all && j < i; j++) {
+            if (objs[j] == objs[i]) {
+                return -TWEAK_ERR_INVAL;
+            }
+        }
+    }
+    if (all) {
+        int ready = 1;
+        for (u32 i = 0; i < count && ready; i++) {
+            ready = kobj_signaled_for(objs[i], t);
+        }
+        if (ready) {
+            return (int)consume_all(objs, count, t);
+        }
+    } else {
+        for (u32 i = 0; i < count; i++) {
+            if (kobj_signaled_for(objs[i], t)) {
+                return (int)i + (kobj_consume(objs[i], t) ? TWEAK_WAIT_ABANDONED : 0);
+            }
         }
     }
     if (timeout == 0) {
@@ -314,6 +377,7 @@ int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u6
     wait_reset(t);
     t->wait.kind = WK_OBJECTS;
     t->wait.count = (u8)count;
+    t->wait.all = (u8)(all != 0);
     t->wait.has_timeout = timeout != TWEAK_WAIT_INFINITE;
     t->wait.start = timer_ticks();
     t->wait.ticks = timeout;
@@ -456,6 +520,9 @@ void thread_kill(Thread *t, i64 status, u32 reason, u64 detail) {
     if (p->nthreads) {
         p->nthreads--;
     }
+    /* A dead thread can no longer acquire (its wait is gone); hand every
+     * mutex it owns to the next waiter as abandoned. */
+    mutex_abandon_all(t);
     kobj_signal(&t->obj);
     kobj_unref(&t->obj);
 }

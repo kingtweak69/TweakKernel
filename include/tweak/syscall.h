@@ -68,7 +68,10 @@
 #define TWEAK_SYS_ABI_INFO 47u
 /* M5 (append-only). */
 #define TWEAK_SYS_HANDLE_LIMIT 48u
-#define TWEAK_SYS_COUNT 49u
+#define TWEAK_SYS_WAIT_MULTIPLE 49u
+#define TWEAK_SYS_MUTEX_CREATE 50u
+#define TWEAK_SYS_MUTEX_RELEASE 51u
+#define TWEAK_SYS_COUNT 52u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -102,11 +105,19 @@
 #define TWEAK_FEATURE_SECTION (1u << 8)
 #define TWEAK_FEATURE_EXCEPTION (1u << 9)
 #define TWEAK_FEATURE_HANDLE_GROWTH (1u << 10)
+#define TWEAK_FEATURE_WAIT_ALL (1u << 11)
+#define TWEAK_FEATURE_MUTEX (1u << 12)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
+/* M5: added to the result when the acquisition was an abandoned mutex. */
+#define TWEAK_WAIT_ABANDONED 0x80
 #define TWEAK_WAIT_INFINITE (~0ULL)
 #define TWEAK_WAIT_MAX 8u
+
+/* WAIT_MULTIPLE flags. */
+#define TWEAK_WAIT_ALL 1u
+#define TWEAK_MUTEX_OWNED 1u
 
 #define TWEAK_EVENT_MANUAL 1u
 #define TWEAK_EVENT_SIGNALED 2u

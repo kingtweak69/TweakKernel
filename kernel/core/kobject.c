@@ -1,4 +1,5 @@
 #include "tweak/kobject.h"
+#include "tweak/kproc.h"
 #include "tweak/panic.h"
 #include "tweak/string.h"
 
@@ -47,12 +48,18 @@ void kobj_signal(KObject *o) {
     }
     /* Completion actions may drop other references; pin across the loop. */
     o->refs++;
-    while (o->wait_head && kobj_signaled(o)) {
+    /* A completed waiter unlinks all of its blocks (possibly several on this
+     * object, possibly the scan cursor's successor), so rescan from the head
+     * after every completion. Each completion removes at least one block, so
+     * this terminates; skipped wait-all waiters stay skipped because neither
+     * completion nor consumption makes an object more signaled. */
+    for (;;) {
         WaitBlock *b = o->wait_head;
-        kobj_consume(o);
-        kwait_satisfied(b->thread, b);
-        if (o->wait_head == b) {
-            panic("satisfied wait left its block queued");
+        while (b && !(kobj_signaled_for(o, b->thread) && kwait_offer(b->thread, b))) {
+            b = b->next;
+        }
+        if (!b) {
+            break;
         }
     }
     kobj_unref(o);
@@ -69,15 +76,18 @@ static void event_destroy(KObject *o) {
     tweak_memset(o, 0, sizeof(KEvent));
 }
 
-static int event_signaled(const KObject *o) {
+static int event_signaled(const KObject *o, const Thread *t) {
+    (void)t;
     return ((const KEvent *)o)->state != 0;
 }
 
-static void event_consume(KObject *o) {
+static int event_consume(KObject *o, Thread *t) {
+    (void)t;
     KEvent *e = (KEvent *)o;
     if (!e->manual) {
         e->state = 0;
     }
+    return 0;
 }
 
 static const KObjectOps g_event_ops = {event_destroy, event_signaled, event_consume};
@@ -117,16 +127,19 @@ static void sem_destroy(KObject *o) {
     tweak_memset(o, 0, sizeof(KSemaphore));
 }
 
-static int sem_signaled(const KObject *o) {
+static int sem_signaled(const KObject *o, const Thread *t) {
+    (void)t;
     return ((const KSemaphore *)o)->count != 0;
 }
 
-static void sem_consume(KObject *o) {
+static int sem_consume(KObject *o, Thread *t) {
+    (void)t;
     KSemaphore *s = (KSemaphore *)o;
     if (s->count == 0) {
         panic("semaphore consumed at zero");
     }
     s->count--;
+    return 0;
 }
 
 static const KObjectOps g_sem_ops = {sem_destroy, sem_signaled, sem_consume};
@@ -173,6 +186,126 @@ u32 sync_live_semaphores(void) {
     u32 n = 0;
     for (int i = 0; i < SEMAPHORE_CAP; i++) {
         n += g_sem[i].obj.refs != 0;
+    }
+    return n;
+}
+
+/* ----------------------------------------------------------------- mutex */
+
+static KMutex g_mutex[MUTEX_CAP];
+
+static void owned_unlink(KMutex *m) {
+    Thread *t = m->owner;
+    if (!t) {
+        return;
+    }
+    KMutex **pp = &t->owned;
+    while (*pp && *pp != m) {
+        pp = &(*pp)->next_owned;
+    }
+    if (*pp != m) {
+        panic("owned mutex missing from its owner's list");
+    }
+    *pp = m->next_owned;
+    m->next_owned = 0;
+    m->owner = 0;
+    m->recursion = 0;
+}
+
+static void owned_link(KMutex *m, Thread *t) {
+    m->owner = t;
+    m->recursion = 1;
+    m->next_owned = t->owned;
+    t->owned = m;
+}
+
+/* Ownership holds no reference: destroying an owned mutex (its last handle
+ * closed by the owner) just removes it from the owner's list. */
+static void mutex_destroy(KObject *o) {
+    if (o->wait_head) {
+        panic("mutex destroyed with waiters");
+    }
+    KMutex *m = (KMutex *)o;
+    owned_unlink(m);
+    tweak_memset(m, 0, sizeof(*m));
+}
+
+static int mutex_signaled(const KObject *o, const Thread *t) {
+    const KMutex *m = (const KMutex *)o;
+    if (m->owner == 0) {
+        return 1;
+    }
+    return t != 0 && m->owner == t && m->recursion < MUTEX_RECURSION_MAX;
+}
+
+static int mutex_consume(KObject *o, Thread *t) {
+    KMutex *m = (KMutex *)o;
+    if (!t || !mutex_signaled(o, t)) {
+        panic("mutex consumed while not signaled for the acquirer");
+    }
+    if (m->owner == t) {
+        m->recursion++;
+        return 0;
+    }
+    owned_link(m, t);
+    int abandoned = m->abandoned;
+    m->abandoned = 0;
+    return abandoned;
+}
+
+static const KObjectOps g_mutex_ops = {mutex_destroy, mutex_signaled, mutex_consume};
+
+KMutex *mutex_create(Thread *initial_owner) {
+    for (int i = 0; i < MUTEX_CAP; i++) {
+        KMutex *m = &g_mutex[i];
+        if (m->obj.refs != 0) {
+            continue;
+        }
+        tweak_memset(m, 0, sizeof(*m));
+        kobj_init(&m->obj, KOBJ_MUTEX, &g_mutex_ops, KOBJ_REF_MAX);
+        if (initial_owner) {
+            owned_link(m, initial_owner);
+        }
+        return m;
+    }
+    return 0;
+}
+
+int mutex_release(KMutex *m, Thread *t, u32 *prev) {
+    if (!m || !t || m->owner != t) {
+        return -1;
+    }
+    if (prev) {
+        *prev = m->recursion;
+    }
+    if (--m->recursion == 0) {
+        owned_unlink(m);
+        kobj_signal(&m->obj);
+    }
+    return 0;
+}
+
+void mutex_abandon_all(Thread *t) {
+    while (t->owned) {
+        KMutex *m = t->owned;
+        owned_unlink(m);
+        m->abandoned = 1;
+        kobj_signal(&m->obj);
+    }
+}
+
+int mutex_at_limit(const KObject *o, const Thread *t) {
+    if (!o || o->type != KOBJ_MUTEX) {
+        return 0;
+    }
+    const KMutex *m = (const KMutex *)o;
+    return m->owner == t && m->recursion >= MUTEX_RECURSION_MAX;
+}
+
+u32 sync_live_mutexes(void) {
+    u32 n = 0;
+    for (int i = 0; i < MUTEX_CAP; i++) {
+        n += g_mutex[i].obj.refs != 0;
     }
     return n;
 }

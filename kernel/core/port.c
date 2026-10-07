@@ -19,7 +19,8 @@ static void port_destroy(KObject *o) {
     tweak_memset(o, 0, sizeof(Port));
 }
 
-static int port_signaled(const KObject *o) {
+static int port_signaled(const KObject *o, const struct Thread *t) {
+    (void)t;
     return ((const Port *)o)->count != 0;
 }
 
