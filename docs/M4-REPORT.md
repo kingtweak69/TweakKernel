@@ -25,6 +25,71 @@ compatibility by itself; it provides kernel primitives TweakWin can map onto.
   16 handle slots per process.
 * `docs/ARCHITECTURE.md` said M2 "is not tagged"; corrected.
 
+## 1a. Security finding from the release review (inherited, now fixed)
+
+**Ring-3 compatibility-mode SYSCALL reached the kernel through an
+unprogrammed CSTAR. Inherited from pre-M4 (M1) GDT/MSR setup; fixed on this
+branch.**
+
+The GDT built by `arch_gdt_init` (unchanged since M1) placed a *present,
+DPL3, 32-bit* code descriptor at index 5, selector `0x2B` (access `0xFA`,
+flags `0xC0`: P=1, DPL=3, type=code, L=0, D/B=1). It exists because
+`STAR[63:48]` is `0x28`, which fixes the SYSRET selector arithmetic so that
+SS is index 6 (`0x30`) and 64-bit CS is index 7 (`0x38`); index 5 is the
+SYSRET *compatibility-mode* CS base. SYSRET forges its own CS/SS hidden
+state and never reads that descriptor, so its contents were never actually
+needed — only the slot position was.
+
+Because the descriptor was present and DPL3, a ring-3 process could far-return
+(or far-jump) into `0x2B` and enter **compatibility mode at CPL 3**. On AMD64,
+`SYSCALL` executed in compatibility mode dispatches through `IA32_CSTAR`
+(`0xC0000083`), not the 64-bit `LSTAR` entry stub. `arch_syscall_init` never
+programmed CSTAR, so it held its reset/firmware value (0 here).
+
+Why M4 surfaced it: the M4 entry-path review had to prove that *every* path
+from ring 3 into the kernel performs SWAPGS and establishes a trusted kernel
+stack. The LSTAR stub does; the CSTAR path does neither, which is what drew
+attention to the descriptor that makes CSTAR reachable.
+
+Observed on AuthenticAMD under QEMU 8.2.2 TCG (architectural AMD behavior;
+QEMU models the CSTAR dispatch): the compat-mode `SYSCALL` set CPL 0,
+CS=`0x08`, SS=`0x10`, loaded RIP from CSTAR=0, left RSP pointing at the
+**user** stack, and did **not** swap GS. Control reached RIP 0 in ring 0; the
+instruction fetch faulted as a supervisor access (`err=10`) with CS=`0x08`,
+which `user_fault_contained` rejects (ring 0), so the kernel took
+`panic("unhandled cpu exception")`. Net effect in this configuration: an
+unprivileged process could force a kernel panic (denial of service), through
+a path that bypassed the syscall entry stub. It did not yield ring-3-controlled
+ring-0 execution here only because CSTAR happened to be 0 and page 0 is
+unmapped in a user address space — i.e. the safety was accidental, exactly the
+"relying on reset state" condition the review was asked to rule out.
+
+On **Intel**, `SYSCALL` in compatibility mode is `#UD`, which would be taken
+at CPL 3 and contained as an ordinary user fault; the escalation-to-panic
+behavior is AMD-specific. KVM was not available in this environment and is
+unverified; the fix does not depend on the hypervisor.
+
+**Fix (smallest hardening, removes reachability):**
+1. `kernel/arch/x86_64/gdt.c`: index 5 is left NULL. A far transfer to `0x2B`
+   now faults (`#GP`, vector 13) at CPL 3 and is contained like any other user
+   fault; the process is terminated with reason FAULT. SYSRET/SYSCALL selector
+   arithmetic is unchanged (indices 6 and 7 are written explicitly and do not
+   move). This is the only DPL3 descriptor that dropped to compat mode; index 7
+   is 64-bit (L=1) and indices 1–3 are DPL0, so compatibility mode is no longer
+   reachable from ring 3 at all.
+2. `kernel/arch/x86_64/cpu.c` + `syscall.S`: CSTAR is programmed to a
+   `syscall_compat_reject` stub as defense in depth, so it can never hold a
+   reset/garbage value even if a future change re-exposed compat mode. The stub
+   runs only in that hypothetical: it `swapgs`es to the kernel GS, abandons the
+   user RSP for the current kernel stack top (`g_arch_gs.kernel_rsp`), and jumps
+   into `kernel_compat_reject` which panics deterministically. It trusts no
+   user-controlled state and has no path back to ring 3.
+
+**32-bit compatibility mode is not supported in M4; it is deliberately
+rejected, not deferred.** No partial 32-bit userspace support was added.
+
+Regression and mutation evidence are in sections 3–4 and 4a.
+
 ## 2. Implemented
 
 **Process/thread model.** `Process` owns address space, VM regions, handle
@@ -84,9 +149,10 @@ frozen marker strings; four new ring-3 programs (`m4-parent`, `m4-child`,
 
 ## 3. Tested (host)
 
-`make test`: **631 passed, 0 failed** = original 147 (`test_main.c`) +
-70 (`test_m3.c`) + 55 (`test_paging.c`), sources unchanged, + **359** new
-checks in `tests/test_m4.c`. The M4 harness links the production process,
+`make test`: **744 passed, 0 failed** = original 147 (`test_main.c`) +
+70 (`test_m3.c`) + 55 (`test_paging.c`), sources unchanged, + **472** new
+checks in `tests/test_m4.c` (359 from the initial implementation plus 113
+added during the adversarial release review). The M4 harness links the production process,
 scheduler, wait, object, VM, section, paging, copy, handle and syscall code
 and drives it through `syscall_dispatch` and `process_resume_frame`; only
 CPU registers/MSRs, the FXSAVE register file, HLT/idle, timer, console and
@@ -114,18 +180,21 @@ kernel-heap exhaustion; ABI constants and struct sizes.
 cancel on kill, no commit rollback, dup ref leak, no view teardown,
 auto-reset not consumed, thread without process ref, no FP save, no FP
 scrub, rights amplification, section W^X alias) were each detected; sources
-were restored and re-verified.
+were restored and re-verified. A later review round added six more host
+mutations (forced-IRETQ ignored, RFLAGS mask allowing IOPL/NT, view teardown
+keeping the exec-view count, semaphore not consumed, kill keeping the
+in-exception flag, object waits never timing out), each detected.
 
 **Sanitizers:** `make test-sanitize` builds all four host binaries with
 `-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
--fno-sanitize-recover=undefined`: **631 passed, 0 failed**, no ASan, UBSan
+-fno-sanitize-recover=undefined`: **744 passed, 0 failed**, no ASan, UBSan
 or LeakSanitizer reports. One LSan finding during development was in the
 harness itself (host buffers not freed) and was fixed in the harness.
 
 ## 4. Verified in QEMU
 
 q35, `qemu64`, one CPU, 512 MiB, OVMF, QEMU 8.2.2 TCG. **Five consecutive
-boots of `03eca90`** (banner `build: 03eca90`): each runner exited 0 with
+boots of `03eca90`, and three fresh boots of the hardened review tree,** (banner `build: 03eca90`): each runner exited 0 with
 `M4 acceptance passed (QEMU status 124)`, exactly one
 `M4_OK TweakKernel 0.5.0-m4`, all M0–M3 markers with historical strings, and
 no FAIL/PANIC/leak/incomplete text. All five report identical accounting:
@@ -151,6 +220,38 @@ sleeping and spinning threads; join via waits; event/semaphore wakeups;
 duplication and narrowing, including into another process; reserve/commit
 VM; cross-process section sharing; exception delivery and resume; all M0–M3
 behaviour.
+
+## 4a. Compatibility-mode SYSCALL: regression and mutation evidence
+
+Regression workload `user/m4compat.c` (spawned by `m4-parent`) runs in ring 3
+and far-returns into selector `0x2B`, then — only if that transfer succeeded
+and stayed in user mode — executes a compat-mode `SYSCALL`. On the shipping
+(fixed) tree, across three fresh boots, the `lretq` faults with `#GP`
+(`proc: fault pid=34 vec=13 rip=0x400302 name=m4-compat`), the kernel
+contains it, the process is reaped with reason FAULT, the parent confirms
+`exit_info.reason == FAULT`, and `m4: compat rejected` is emitted. `M4_OK`
+still prints; the kernel is healthy. The QEMU runner now requires the
+`m4: compat rejected` marker in order.
+
+A host-level regression is not applicable: the defect is a CPU mode/privilege
+transition (segmentation, CPL, AMD compat-mode SYSCALL dispatch) that the host
+harness, which simulates the CPU, does not model. The QEMU probe plus the
+mutations below are the proof.
+
+Mutations (each rebuilt and booted; sources restored and re-verified after):
+- **A — restore the index-5 DPL3 descriptor, keep the CSTAR stub:** the probe
+  now enters compat mode and its `SYSCALL` dispatches through CSTAR to the
+  stub, producing the controlled `PANIC: compat-mode syscall rejected` on the
+  kernel stack with kernel GS — not an uncontrolled jump. Proves (i) the
+  descriptor removal is what makes the shipping path safe, and (ii) the stub
+  is a correct, privilege-safe backstop.
+- **B — restore the descriptor AND set CSTAR to 0 (reset/garbage state):**
+  reproduces the original vulnerability exactly:
+  `exception: vec=14 ... err=10 rip=0x0000000000000000 cs=8 rflags=2
+  rsp=0x00000000007ffff0` → `PANIC: unhandled cpu exception`. The ring-0 CS,
+  the RIP of 0, and the RSP still pointing at the user stack confirm the entry
+  stub (stack switch, SWAPGS) was bypassed. Proves programming CSTAR matters
+  and that relying on its reset value is unsafe.
 
 ## 5. Unverified
 
@@ -227,7 +328,7 @@ entry with a full context record for SEH.
 
 ```sh
 make clean && make -j4
-make test             # 631 checks
-make test-sanitize    # 631 checks under ASan/UBSan/LSan
+make test             # 744 checks
+make test-sanitize    # 744 checks under ASan/UBSan/LSan
 make qemu             # repeat; expect "M4 acceptance passed (QEMU status 124)"
 ```

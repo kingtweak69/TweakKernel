@@ -1,8 +1,10 @@
 .section .text
 .global syscall_entry
 .global arch_enter_user
+.global syscall_compat_reject
 .extern syscall_dispatch
 .extern syscall_sysret_ok
+.extern kernel_compat_reject
 
 /* SYSCALL entry. CPU has set RCX=user RIP, R11=user RFLAGS, CS/SS from STAR.
  * GS is swapped to the kernel base. The frame matches InterruptFrame.
@@ -97,6 +99,29 @@ syscall_iret_other:
     popq %rax
     addq $16, %rsp
     iretq
+
+/* IA32_CSTAR target: the entry AMD uses for a SYSCALL executed in
+ * compatibility mode (CPL 3, CS.L=0). M4 does not support 32-bit user mode
+ * and the GDT no longer exposes a DPL3 compat code segment, so this is
+ * unreachable in the shipping kernel. It exists only so CSTAR never holds a
+ * reset-state/garbage value: if a future change re-exposed compat mode, an
+ * attacker-run SYSCALL would land here instead of at an uncontrolled RIP.
+ *
+ * On entry the CPU has set CPL 0, CS=kernel, SS=kernel, RIP=this, RCX=return
+ * RIP, R11=RFLAGS; it did NOT switch RSP (still the user stack) and did NOT
+ * swap GS. So: swap to the kernel GS, abandon the user RSP for the current
+ * kernel stack top (g_arch_gs.kernel_rsp, at %gs:0), and jump into C that
+ * does not return. No user-controlled state is trusted and there is no path
+ * back to ring 3. */
+syscall_compat_reject:
+    swapgs
+    movq %gs:0, %rsp
+    xorq %rbp, %rbp
+    andq $-16, %rsp
+    call kernel_compat_reject
+1:
+    hlt
+    jmp 1b
 
 /* rdi = InterruptFrame* built for the first entry. Kernel GS is active;
  * swap so the first thread runs with its own user GS base. */

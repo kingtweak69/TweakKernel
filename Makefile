@@ -104,7 +104,7 @@ $(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h 
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
 M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3ro.elf m3nx.elf m3div.elf m3fp.elf)
-M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf)
+M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf m4compat.elf)
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \

@@ -624,6 +624,21 @@ non-permanent objects); collisions fail creation unless an explicit
 open-if-exists flag is given. Until then TweakWin can implement
 `\BaseNamedObjects` in user space over handle duplication.
 
+### GDT hardening: no ring-3 compatibility mode
+
+The M1 GDT left a present DPL3 32-bit code descriptor at index 5 (selector
+`0x2B`), the SYSRET compatibility-mode CS base implied by `STAR[63:48]=0x28`.
+Because SYSRET forges its own CS/SS hidden state, that descriptor's contents
+were never used by SYSRET, but being present and DPL3 it let ring 3 far-return
+into `0x2B` and enter compatibility mode, where an AMD `SYSCALL` dispatches
+through `IA32_CSTAR` (unprogrammed) rather than the 64-bit `LSTAR` stub —
+reaching the kernel with no SWAPGS and the user stack still live. M4 leaves
+index 5 NULL (a far transfer to `0x2B` now faults at CPL 3 and is contained)
+and programs CSTAR to a reject stub as defense in depth. The only remaining
+DPL3 code descriptor is the 64-bit index 7, so compatibility mode is
+unreachable from ring 3. 32-bit user mode is out of scope and is rejected,
+not deferred. Details and evidence are in docs/M4-REPORT.md §1a/§4a.
+
 ### Concurrency (UP now, SMP later)
 
 Everything above relies on interrupts being masked in the kernel on one CPU.

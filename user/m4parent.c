@@ -473,6 +473,16 @@ static void test_exceptions(void) {
     CHECK(info.reason == TWEAK_EXIT_FAULT && info.status == -1 && info.detail == 6);
     CHECK(tweak_wait(child) == -1);
     say("m4: exception\n");
+
+    /* A ring-3 attempt to drop to 32-bit compatibility mode (far return into
+     * selector 0x2B) must be contained, not reach a CSTAR-dispatched SYSCALL. */
+    child = tweak_spawn("m4-compat", 9, 0);
+    CHECK(child > 0);
+    CHECK(tweak_wait_one(child, TWEAK_WAIT_INFINITE) == 0);
+    CHECK(tweak_exit_info(child, &info, sizeof(info)) == 0);
+    CHECK(info.reason == TWEAK_EXIT_FAULT && info.status == -1);
+    CHECK(tweak_wait(child) == -1);
+    say("m4: compat rejected\n");
 }
 
 /* -------------------------------------------------------------- sections */

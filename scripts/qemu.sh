@@ -134,6 +134,7 @@ for needle in \
     "m4: dup and rights" \
     "m4: vm" \
     "m4: exception" \
+    "m4: compat rejected" \
     "m4: section" \
     "m4: process exit" \
     "m4: malformed and limits" \
@@ -218,8 +219,8 @@ if [ -n "$m4_line" ]; then
     fi
     prev=0
     for earlier in "M3_OK TweakKernel 0.4.0-m3" "m4: threads" "m4: tls" "m4: fp" "m4: thread exit and join" \
-        "m4: event and semaphore" "m4: dup and rights" "m4: vm" "m4: exception" "m4: section" \
-        "m4: process exit" "m4: malformed and limits" "status=0 name=m4-parent" "m4: accounting"
+        "m4: event and semaphore" "m4: dup and rights" "m4: vm" "m4: exception" "m4: compat rejected" \
+        "m4: section" "m4: process exit" "m4: malformed and limits" "status=0 name=m4-parent" "m4: accounting"
     do
         n=$(first_line "$earlier")
         if [ -z "$n" ] || [ "$n" -ge "$m4_line" ] || [ "$n" -lt "$prev" ]; then

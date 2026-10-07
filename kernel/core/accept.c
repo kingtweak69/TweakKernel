@@ -20,7 +20,9 @@ extern const unsigned char user_m3_ro_elf[], user_m3_nx_elf[], user_m3_div_elf[]
 extern const unsigned int user_m3_parent_elf_len, user_m3_sender_elf_len, user_m3_hold_elf_len;
 extern const unsigned int user_m3_ro_elf_len, user_m3_nx_elf_len, user_m3_div_elf_len, user_m3_fp_elf_len;
 extern const unsigned char user_m4_parent_elf[], user_m4_child_elf[], user_m4_mt_elf[], user_m4_exc_elf[];
+extern const unsigned char user_m4_compat_elf[];
 extern const unsigned int user_m4_parent_elf_len, user_m4_child_elf_len, user_m4_mt_elf_len, user_m4_exc_elf_len;
+extern const unsigned int user_m4_compat_elf_len;
 
 static int g_preempts;
 static int g_pf;
@@ -80,6 +82,7 @@ int accept_image(const char *name, const u8 **elf, u32 *len) {
         {"m4-child", user_m4_child_elf, user_m4_child_elf_len},
         {"m4-mt", user_m4_mt_elf, user_m4_mt_elf_len},
         {"m4-exc", user_m4_exc_elf, user_m4_exc_elf_len},
+        {"m4-compat", user_m4_compat_elf, user_m4_compat_elf_len},
     };
     for (u32 i = 0; i < sizeof(images) / sizeof(images[0]); i++) {
         if (!tweak_strcmp(name, images[i].name)) {
