@@ -24,7 +24,7 @@ static void test_threads(void) {
     long me = tweak_thread_self();
     CHECK(pid > 0 && pid < 0x40000000L);
     CHECK(me >= 0x40000000L && me <= 0x7FFFFFFFL);
-    CHECK(tweak_abi() == 2 && tweak_abi_info(0) == 2 && tweak_abi_info(1) == 48);
+    CHECK(tweak_abi() == 2 && tweak_abi_info(0) == 2 && tweak_abi_info(1) >= 48);
     CHECK((tweak_abi_info(2) & 0x3FF) == 0x3FF && tweak_abi_info(3) == -TWEAK_ERR_INVAL);
     g_shared = 0;
     unsigned long s0, s1;
@@ -613,7 +613,7 @@ static void test_malformed(void) {
     CHECK(tweak_thread_create((void *)block_worker, stack, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_thread_create((void *)block_worker, stack, 0, 0, 0, 0xFFFF800000000000UL) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_release(base) == 0);
-    CHECK(tweak_raw6(48, 0, 0, 0, 0, 0) == -TWEAK_ERR_NOSYS);
+    CHECK(tweak_raw6((unsigned long)tweak_abi_info(1), 0, 0, 0, 0, 0) == -TWEAK_ERR_NOSYS);
     CHECK(tweak_raw6(0xFFFFFFFFFFFFFFFFUL, 0, 0, 0, 0, 0) == -TWEAK_ERR_NOSYS);
     CHECK(tweak_wait_one(0, 0) == -TWEAK_ERR_BADH);
     long map = tweak_map(4096);

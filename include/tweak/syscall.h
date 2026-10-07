@@ -66,7 +66,9 @@
 #define TWEAK_SYS_EXC_HANDLER 45u
 #define TWEAK_SYS_EXC_RETURN 46u
 #define TWEAK_SYS_ABI_INFO 47u
-#define TWEAK_SYS_COUNT 48u
+/* M5 (append-only). */
+#define TWEAK_SYS_HANDLE_LIMIT 48u
+#define TWEAK_SYS_COUNT 49u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -99,6 +101,7 @@
 #define TWEAK_FEATURE_VM (1u << 7)
 #define TWEAK_FEATURE_SECTION (1u << 8)
 #define TWEAK_FEATURE_EXCEPTION (1u << 9)
+#define TWEAK_FEATURE_HANDLE_GROWTH (1u << 10)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102

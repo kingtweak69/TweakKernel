@@ -192,3 +192,19 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(BUILD)/san-m3-core
 	$(BUILD)/san-m3-paging
 	$(BUILD)/san-m4-host
+
+M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
+	kernel/core/kobject.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
+	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c $(BUILD)/user_blobs.c
+$(BUILD)/m5-host-tests: $(M5_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M5_HOST_SRCS)
+.PHONY: test-m5
+test-m5: $(BUILD)/m5-host-tests
+	$(BUILD)/m5-host-tests
+test: test-m5
+test-sanitize: test-sanitize-m5
+.PHONY: test-sanitize-m5
+test-sanitize-m5: $(BUILD)/user_blobs.c
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m5-host $(M5_HOST_SRCS)
+	$(BUILD)/san-m5-host

@@ -403,7 +403,7 @@ int proc_handle_close(Process *p, i64 id) {
 }
 
 static void close_all_handles(Process *p) {
-    for (int i = 0; i < HANDLE_SLOTS; i++) {
+    for (u32 i = 0; i < p->handles.cap; i++) {
         HandleEnt ent = p->handles.ent[i];
         if (ent.type == HANDLE_NONE) {
             continue;
@@ -417,6 +417,7 @@ static void close_all_handles(Process *p) {
         handle_release(p, &ent);
     }
     p->inherit_id = 0;
+    handle_table_free(&p->handles);
 }
 
 /* ---------------------------------------------------------- termination */

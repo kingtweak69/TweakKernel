@@ -162,7 +162,7 @@ static i64 sys_spawn(Process *parent, u64 ptr, u64 len, u64 grant) {
             return rc;
         }
     }
-    if (handle_free_slots(&parent->handles) == 0) {
+    if (handle_reserve(&parent->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     Process *child = proc_create(name, elf, elf_len, 1, -1);
@@ -410,7 +410,7 @@ static i64 sys_thread_create(Process *p, u64 entry, u64 stack, u64 arg, u64 flag
     if (flags != 0) {
         return -TWEAK_ERR_INVAL;
     }
-    if (handle_free_slots(&p->handles) == 0) {
+    if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     Thread *nt = 0;
@@ -531,7 +531,7 @@ static i64 sys_event_create(Process *p, u64 flags) {
     if (flags & ~(u64)(TWEAK_EVENT_MANUAL | TWEAK_EVENT_SIGNALED)) {
         return -TWEAK_ERR_INVAL;
     }
-    if (handle_free_slots(&p->handles) == 0) {
+    if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     KEvent *e = event_create(flags & TWEAK_EVENT_MANUAL, flags & TWEAK_EVENT_SIGNALED);
@@ -554,7 +554,7 @@ static i64 sys_sem_create(Process *p, u64 initial, u64 max) {
     if (max == 0 || max > TWEAK_SEM_MAX || initial > max) {
         return -TWEAK_ERR_INVAL;
     }
-    if (handle_free_slots(&p->handles) == 0) {
+    if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     KSemaphore *s = semaphore_create((u32)initial, (u32)max);
@@ -583,7 +583,7 @@ static i64 sys_section_create(Process *p, u64 size, u64 flags) {
     if (flags != 0) {
         return -TWEAK_ERR_INVAL;
     }
-    if (handle_free_slots(&p->handles) == 0) {
+    if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     int err = 0;
@@ -667,6 +667,20 @@ static i64 exc_continue(Thread *t, InterruptFrame *f, u64 recp) {
     return 0;
 }
 
+/* HANDLE_LIMIT: 0 queries; otherwise sets the caller's growth ceiling
+ * (16..HANDLE_TABLE_MAX, never below the allocated capacity). Returns the
+ * previous limit. Raising it allocates nothing; the table grows on demand. */
+static i64 sys_handle_limit(Process *p, u64 limit) {
+    if (limit == 0) {
+        return p->handles.limit;
+    }
+    u32 prev = 0;
+    if (limit > HANDLE_TABLE_MAX || handle_set_limit(&p->handles, (u32)limit, &prev) != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    return prev;
+}
+
 static i64 sys_abi_info(u64 which) {
     if (which == TWEAK_ABI_INFO_VERSION) {
         return TWEAK_ABI_VERSION;
@@ -677,7 +691,7 @@ static i64 sys_abi_info(u64 which) {
     if (which == TWEAK_ABI_INFO_FEATURES) {
         return TWEAK_FEATURE_THREADS | TWEAK_FEATURE_FPU | TWEAK_FEATURE_TLS | TWEAK_FEATURE_WAIT |
                TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
-               TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION;
+               TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -917,6 +931,9 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_ABI_INFO:
         ret = sys_abi_info(a0);
+        break;
+    case TWEAK_SYS_HANDLE_LIMIT:
+        ret = sys_handle_limit(p, a0);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;
