@@ -610,7 +610,7 @@ static void test_malformed(void) {
     CHECK(tweak_thread_create((void *)0xFFFFFFFF80001000UL, stack, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_thread_create((void *)block_worker, 0x800000000000UL, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_thread_create((void *)block_worker, stack + 3, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_thread_create((void *)block_worker, stack, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_thread_create((void *)block_worker, stack, 0, 2, 0, 0) == -TWEAK_ERR_INVAL); /* bit 0: M5 CREATE_SUSPENDED */
     CHECK(tweak_thread_create((void *)block_worker, stack, 0, 0, 0, 0xFFFF800000000000UL) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_release(base) == 0);
     CHECK(tweak_raw6((unsigned long)tweak_abi_info(1), 0, 0, 0, 0, 0) == -TWEAK_ERR_NOSYS);

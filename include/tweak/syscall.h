@@ -71,7 +71,15 @@
 #define TWEAK_SYS_WAIT_MULTIPLE 49u
 #define TWEAK_SYS_MUTEX_CREATE 50u
 #define TWEAK_SYS_MUTEX_RELEASE 51u
-#define TWEAK_SYS_COUNT 52u
+#define TWEAK_SYS_THREAD_SUSPEND 52u
+#define TWEAK_SYS_THREAD_RESUME 53u
+#define TWEAK_SYS_THREAD_TERMINATE 54u
+#define TWEAK_SYS_THREAD_GET_CONTEXT 55u
+#define TWEAK_SYS_THREAD_SET_CONTEXT 56u
+#define TWEAK_SYS_APC_DISPATCHER 57u
+#define TWEAK_SYS_APC_QUEUE 58u
+#define TWEAK_SYS_APC_RETURN 59u
+#define TWEAK_SYS_COUNT 60u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -107,6 +115,9 @@
 #define TWEAK_FEATURE_HANDLE_GROWTH (1u << 10)
 #define TWEAK_FEATURE_WAIT_ALL (1u << 11)
 #define TWEAK_FEATURE_MUTEX (1u << 12)
+#define TWEAK_FEATURE_SUSPEND (1u << 13)
+#define TWEAK_FEATURE_CONTEXT (1u << 14)
+#define TWEAK_FEATURE_APC (1u << 15)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -115,8 +126,11 @@
 #define TWEAK_WAIT_INFINITE (~0ULL)
 #define TWEAK_WAIT_MAX 8u
 
-/* WAIT_MULTIPLE flags. */
+/* WAIT_MULTIPLE flags. ALERTABLE also allows count 0 (an alertable sleep). */
 #define TWEAK_WAIT_ALL 1u
+#define TWEAK_WAIT_ALERTABLE 2u
+/* An alertable wait ended because a user APC is being delivered. */
+#define TWEAK_WAIT_IO_COMPLETION 0xC0
 #define TWEAK_MUTEX_OWNED 1u
 
 #define TWEAK_EVENT_MANUAL 1u
@@ -177,5 +191,56 @@ typedef struct {
     u64 reserved[2];
 } TweakExceptionRecord;
 _Static_assert(sizeof(TweakExceptionRecord) == 192, "TweakExceptionRecord v1 is 192 bytes");
+
+/* THREAD_CREATE flags (M5). */
+#define TWEAK_THREAD_SUSPENDED 1u
+#define TWEAK_SUSPEND_MAX 127u
+
+/* Thread context, version 1 (GET/SET_CONTEXT). flags selects the groups a
+ * SET applies; GET fills every group and reports them in flags. */
+#define TWEAK_CONTEXT_VERSION 1u
+#define TWEAK_CONTEXT_CONTROL 1u  /* rip, rsp, rflags */
+#define TWEAK_CONTEXT_INTEGER 2u  /* rax..r15 */
+#define TWEAK_CONTEXT_SEGMENTS 4u /* fs_base, gs_base */
+#define TWEAK_CONTEXT_FLOATING 8u /* fxsave (x87, MXCSR, XMM0-15) */
+#define TWEAK_CONTEXT_XSTATE 16u  /* ymm_hi (AVX upper halves), when enabled */
+#define TWEAK_CONTEXT_ALL 31u
+#define TWEAK_XSTATE_X87 1u
+#define TWEAK_XSTATE_SSE 2u
+#define TWEAK_XSTATE_AVX 4u
+typedef struct {
+    u32 size;
+    u32 version;
+    u32 flags;
+    u32 reserved0;
+    u64 rip, rsp, rflags;
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 fs_base, gs_base;
+    u64 xstate_mask; /* GET: TWEAK_XSTATE_* components present */
+    u64 reserved1[3];
+    u8 fxsave[512];  /* FXSAVE64 layout */
+    u8 ymm_hi[256];  /* YMM0..15 bits 255:128 */
+    u8 reserved2[48];
+} TweakThreadContext;
+_Static_assert(sizeof(TweakThreadContext) == 1024, "TweakThreadContext v1 is 1024 bytes");
+_Static_assert(__builtin_offsetof(TweakThreadContext, fxsave) == 208, "fxsave offset");
+
+/* User APC delivery record, version 1, written to the target's stack. */
+#define TWEAK_APC_VERSION 1u
+/* EXIT_INFO detail when a process dies because an APC frame could not be
+ * written to its thread's stack (reason FAULT). */
+#define TWEAK_APC_FAULT_DETAIL 0x100u
+typedef struct {
+    u32 size;
+    u32 version;
+    u64 routine;
+    u64 args[3];
+    u64 rip, rsp, rflags; /* context the APC interrupted */
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 reserved[3];
+} TweakApcRecord;
+_Static_assert(sizeof(TweakApcRecord) == 208, "TweakApcRecord v1 is 208 bytes");
 
 int tweak_syscall_supported(u64 id);

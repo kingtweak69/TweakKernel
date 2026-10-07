@@ -41,7 +41,29 @@ int arch_fpu_init(void) {
     cr4 &= ~((1ULL << 16) | (1ULL << 18) | (1ULL << 22)); /* FSGSBASE, OSXSAVE, PKE */
     __asm__ volatile("mov %0, %%cr4" ::"r"(cr4) : "memory");
     __asm__ volatile("fninit" ::: "memory");
+    /* MXCSR_MASK: the bits FXRSTOR accepts (0 means the legacy 0xFFBF). */
+    static u8 probe[512] TWEAK_ALIGN(16);
+    __asm__ volatile("fxsave64 (%0)" ::"r"(probe) : "memory");
+    u32 mask = (u32)probe[28] | ((u32)probe[29] << 8) | ((u32)probe[30] << 16) | ((u32)probe[31] << 24);
+    g_fpu_mxcsr_mask = mask ? mask : 0xFFBFu;
     return 0;
+}
+
+/* FXSAVE only until XSAVE support (M5 phase 6): no AVX state exists. */
+u64 arch_fpu_xfeatures(void) {
+    return 3;
+}
+
+void arch_fpu_get_ymm_hi(const void *area, u8 *out256) {
+    (void)area;
+    for (int i = 0; i < 256; i++) {
+        out256[i] = 0;
+    }
+}
+
+void arch_fpu_set_ymm_hi(void *area, const u8 *in256) {
+    (void)area;
+    (void)in256;
 }
 
 void arch_fpu_save(void *area) {

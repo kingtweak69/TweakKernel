@@ -76,6 +76,18 @@ void arch_fpu_restore(const void *area);
 void arch_tls_load(u64 fs_base, u64 gs_base);
 void arch_tls_save(u64 *fs_base, u64 *gs_base);
 
+/* M5 context import/export (kernel/arch/x86_64/fpustate.c). import
+ * validates before writing and returns -1 for anything the restore
+ * instruction could fault on; either pointer may be 0 (group not applied). */
+extern u32 g_fpu_mxcsr_mask;
+int arch_fpu_import(void *area, const u8 *fxsave, const u8 *ymm_hi);
+void arch_fpu_export(const void *area, u8 *fxsave, u8 *ymm_hi, u64 *mask);
+/* Enabled user state components (TWEAK_XSTATE_*), and AVX upper-half access
+ * inside a thread's save area (only meaningful when AVX is enabled). */
+u64 arch_fpu_xfeatures(void);
+void arch_fpu_get_ymm_hi(const void *area, u8 *out256);
+void arch_fpu_set_ymm_hi(void *area, const u8 *in256);
+
 /* Deterministic initial FXSAVE image: FCW 0x37F, MXCSR 0x1F80, all else 0. */
 static inline void arch_fpu_reset_image(void *area) {
     u8 *a = (u8 *)area;

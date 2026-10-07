@@ -262,6 +262,10 @@ int kwait_offer(Thread *t, WaitBlock *b) {
     if (t->state != PROC_BLOCKED || b < w->blocks || b >= w->blocks + w->count) {
         panic("wait offered to a thread that is not waiting");
     }
+    /* A suspended thread never consumes; resume re-offers its wait. */
+    if (t->suspend) {
+        return 0;
+    }
     u64 result = b->index;
     if (w->kind == WK_OBJECTS && w->all) {
         if (!all_signaled_for(w, t)) {
@@ -302,7 +306,7 @@ static void wake_timeouts(void) {
     u64 now = timer_ticks();
     for (int i = 0; i < THREAD_CAP; i++) {
         Thread *t = &g_thread[i];
-        if (t->state != PROC_BLOCKED || !t->wait.has_timeout) {
+        if (t->state != PROC_BLOCKED || !t->wait.has_timeout || t->suspend) {
             continue;
         }
         if (now - t->wait.start < t->wait.ticks) {
@@ -330,8 +334,9 @@ void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks) {
 /* Objects must be kept alive by the caller (its handles) for the call. A
  * blocked wait takes its own reference per block, so a sibling thread closing
  * the handle cannot free an object that is being waited on. */
-int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int *blocked) {
-    if (count == 0 || count > TWEAK_WAIT_MAX) {
+int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int alertable,
+                 int *blocked) {
+    if ((count == 0 && !alertable) || count > TWEAK_WAIT_MAX) {
         return -TWEAK_ERR_INVAL;
     }
     for (u32 i = 0; i < count; i++) {
@@ -348,7 +353,15 @@ int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u6
             }
         }
     }
-    if (all) {
+    /* As in NT, a pending user APC wins over signaled objects and nothing
+     * is consumed; the APC is delivered on the way back to user mode. */
+    if (alertable && t->apc_count) {
+        t->apc_deliver = 1;
+        return TWEAK_WAIT_IO_COMPLETION;
+    }
+    if (count == 0) {
+        /* Alertable sleep. */
+    } else if (all) {
         int ready = 1;
         for (u32 i = 0; i < count && ready; i++) {
             ready = kobj_signaled_for(objs[i], t);
@@ -378,6 +391,7 @@ int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u6
     t->wait.kind = WK_OBJECTS;
     t->wait.count = (u8)count;
     t->wait.all = (u8)(all != 0);
+    t->wait.alertable = (u8)(alertable != 0);
     t->wait.has_timeout = timeout != TWEAK_WAIT_INFINITE;
     t->wait.start = timer_ticks();
     t->wait.ticks = timeout;
@@ -511,6 +525,10 @@ void thread_kill(Thread *t, i64 status, u32 reason, u64 detail) {
     t->frame = 0;
     t->pending_copy = 0;
     t->in_exception = 0;
+    t->suspend = 0;
+    t->apc_head = 0;
+    t->apc_count = 0;
+    t->apc_deliver = 0;
     t->fs_base = 0;
     t->gs_base = 0;
     tweak_memset(t->fpu, 0, sizeof(t->fpu));
@@ -769,6 +787,158 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     return p;
 }
 
+/* --------------------------------------------------------- thread control */
+
+static int controllable(const Thread *t) {
+    return t && (t->state == PROC_READY || t->state == PROC_RUNNING || t->state == PROC_BLOCKED) && t->proc &&
+           t->proc->state == PSTATE_LIVE;
+}
+
+/* After the last resume a blocked thread re-evaluates its wait exactly as a
+ * re-issued wait would: a queued APC (alertable), then each object. */
+static void wait_reoffer(Thread *t) {
+    if (t->state != PROC_BLOCKED || t->suspend) {
+        return;
+    }
+    ThreadWait *w = &t->wait;
+    if (w->kind == WK_OBJECTS && w->alertable && t->apc_count) {
+        wait_finish(t, TWEAK_WAIT_IO_COMPLETION);
+        t->apc_deliver = 1;
+        return;
+    }
+    for (u32 i = 0; i < w->count; i++) {
+        WaitBlock *b = &w->blocks[i];
+        if (b->obj && kobj_signaled_for(b->obj, t) && kwait_offer(t, b)) {
+            return;
+        }
+    }
+}
+
+int thread_suspend(Thread *t, u32 *prev) {
+    if (!controllable(t) || t->suspend >= TWEAK_SUSPEND_MAX) {
+        return -TWEAK_ERR_STATE;
+    }
+    *prev = t->suspend++;
+    return 0;
+}
+
+int thread_resume(Thread *t, u32 *prev) {
+    if (!controllable(t)) {
+        return -TWEAK_ERR_STATE;
+    }
+    *prev = t->suspend;
+    if (t->suspend && --t->suspend == 0) {
+        wait_reoffer(t);
+    }
+    return 0;
+}
+
+int thread_queue_apc(Thread *t, u64 routine, const u64 args[3]) {
+    if (!controllable(t) || !t->proc->apc_dispatcher) {
+        return -TWEAK_ERR_STATE;
+    }
+    if (routine == 0 || routine >= TWEAK_USER_LIMIT) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (t->apc_count >= THREAD_APC_MAX) {
+        return -TWEAK_ERR_AGAIN;
+    }
+    ApcEntry *e = &t->apc[(t->apc_head + t->apc_count) % THREAD_APC_MAX];
+    e->routine = routine;
+    e->args[0] = args[0];
+    e->args[1] = args[1];
+    e->args[2] = args[2];
+    t->apc_count++;
+    if (t->state == PROC_BLOCKED && t->wait.kind == WK_OBJECTS && t->wait.alertable && !t->suspend) {
+        wait_finish(t, TWEAK_WAIT_IO_COMPLETION);
+        t->apc_deliver = 1;
+    }
+    return 0;
+}
+
+void process_flush_apcs(Process *p) {
+    for (int i = 0; i < THREAD_CAP; i++) {
+        Thread *t = &g_thread[i];
+        if (t->proc == p) {
+            t->apc_head = 0;
+            t->apc_count = 0;
+            t->apc_deliver = 0;
+        }
+    }
+}
+
+/* Writes one TweakApcRecord (the interrupted context plus the routine and
+ * arguments) below the red zone of the thread's user stack, with a zero
+ * return slot, and redirects the saved frame to the process's dispatcher.
+ * The kernel never calls the routine: the dispatcher runs it in ring 3 and
+ * resumes with APC_RETURN, which validates the record like EXC_RETURN. */
+int thread_deliver_apc(Thread *t, InterruptFrame *f) {
+    t->apc_deliver = 0;
+    Process *p = t->proc;
+    if (!t->apc_count || !p->apc_dispatcher || !f) {
+        return 0;
+    }
+    ApcEntry e = t->apc[t->apc_head];
+    t->apc_head = (u8)((t->apc_head + 1) % THREAD_APC_MAX);
+    t->apc_count--;
+    TweakApcRecord r;
+    tweak_memset(&r, 0, sizeof(r));
+    r.size = sizeof(r);
+    r.version = TWEAK_APC_VERSION;
+    r.routine = e.routine;
+    r.args[0] = e.args[0];
+    r.args[1] = e.args[1];
+    r.args[2] = e.args[2];
+    r.rip = f->rip;
+    r.rsp = f->rsp;
+    r.rflags = f->rflags;
+    r.rax = f->rax;
+    r.rbx = f->rbx;
+    r.rcx = f->rcx;
+    r.rdx = f->rdx;
+    r.rsi = f->rsi;
+    r.rdi = f->rdi;
+    r.rbp = f->rbp;
+    r.r8 = f->r8;
+    r.r9 = f->r9;
+    r.r10 = f->r10;
+    r.r11 = f->r11;
+    r.r12 = f->r12;
+    r.r13 = f->r13;
+    r.r14 = f->r14;
+    r.r15 = f->r15;
+    u8 out[8 + sizeof(TweakApcRecord)];
+    if (f->rsp >= TWEAK_USER_LIMIT || f->rsp < 128 + sizeof(out) + 16) {
+        return -1;
+    }
+    u64 recp = (f->rsp - 128 - sizeof(r)) & ~15ULL;
+    tweak_memset(out, 0, 8);
+    tweak_memcpy(out + 8, &r, sizeof(r));
+    if (copy_to_user(p->cr3, recp - 8, out, sizeof(out)) != 0) {
+        return -1;
+    }
+    f->rip = p->apc_dispatcher;
+    f->rsp = recp - 8;
+    f->rdi = recp;
+    f->rflags = 0x202;
+    f->cs = TWEAK_USER_CS;
+    f->ss = TWEAK_USER_SS;
+    sched_force_iret();
+    return 0;
+}
+
+void thread_sync_fpu(Thread *t) {
+    if (g_hw_owner == t) {
+        arch_fpu_save(t->fpu);
+    }
+}
+
+void thread_load_fpu(Thread *t) {
+    if (g_hw_owner == t) {
+        arch_fpu_restore(t->fpu);
+    }
+}
+
 /* -------------------------------------------------------------- scheduler */
 
 static void hw_switch(Thread *t) {
@@ -832,6 +1002,9 @@ static int pick_from(int cur) {
     int count = 0;
     for (int i = 0; i < THREAD_CAP; i++) {
         state[i] = g_thread[i].state;
+        if (g_thread[i].suspend && (state[i] == PROC_READY || state[i] == PROC_RUNNING)) {
+            state[i] = PROC_BLOCKED; /* suspended: not runnable */
+        }
         if (state[i] != PROC_UNUSED) {
             count = i + 1;
         }
@@ -841,7 +1014,7 @@ static int pick_from(int cur) {
 
 static int any_blocked(void) {
     for (int i = 0; i < THREAD_CAP; i++) {
-        if (g_thread[i].state == PROC_BLOCKED) {
+        if (g_thread[i].state == PROC_BLOCKED || (g_thread[i].suspend && g_thread[i].state == PROC_READY)) {
             return 1;
         }
     }
@@ -866,6 +1039,13 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
         reap_kstacks();
         int next = pick_from(cur);
         if (next >= 0) {
+            Thread *n = &g_thread[next];
+            if (n->apc_deliver && thread_deliver_apc(n, n->frame) != 0) {
+                /* Unwritable user stack: the APC cannot be delivered. */
+                process_kill(n->proc, -1, TWEAK_EXIT_FAULT, TWEAK_APC_FAULT_DETAIL);
+                accept_check();
+                continue;
+            }
             return adopt(next);
         }
         if (!any_blocked()) {

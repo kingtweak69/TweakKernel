@@ -63,6 +63,20 @@ static i64 sys6(u64 num, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
 
 static Thread *me(void) { return thread_current(); }
 
+/* The kernel halts when the last thread is gone; the simulated HLT unwinds here. */
+#define EXPECT_HALT(stmt)                                                                                              \
+    do {                                                                                                               \
+        jmp_buf j_;                                                                                                    \
+        jmp_buf *old_ = sim_halt_jmp;                                                                                  \
+        sim_halt_jmp = &j_;                                                                                            \
+        int h_ = setjmp(j_);                                                                                           \
+        if (!h_) {                                                                                                     \
+            stmt;                                                                                                      \
+        }                                                                                                              \
+        sim_halt_jmp = old_;                                                                                           \
+        CHECK(h_ == 1);                                                                                                \
+    } while (0)
+
 static int run_as(Thread *t) {
     for (int i = 0; i < 4 * THREAD_CAP; i++) {
         if (thread_current() == t) return 1;
@@ -537,6 +551,440 @@ static void watchdog(int sig) {
     _exit(2);
 }
 
+/* ------------------------------------------------------ thread control */
+
+int syscall_sysret_ok(u64 rip, u64 rflags, u64 cs);
+
+static u8 *upage(Process *p, u64 va) {
+    u64 leaf = 0;
+    if (arch_user_probe(p->cr3, va & ~0xFFFULL, &leaf, 0) != 0) return 0;
+    return (u8 *)arch_page_pointer(leaf & 0x000FFFFFFFFFF000ULL, 1) + (va & 0xFFF);
+}
+
+static i64 dup_rights(i64 h, u64 rights) { return sys6(TWEAK_SYS_HANDLE_DUP, (u64)h, rights, 0, 0, 0, 0); }
+
+static int ran_ever(Thread *t) {
+    for (int i = 0; i < 4 * THREAD_CAP; i++) {
+        if (me() == t) return 1;
+        SYS0(TWEAK_SYS_YIELD);
+    }
+    return 0;
+}
+
+static void test_suspend(void) {
+    Process *p = start("suspend");
+    Thread *t0 = me();
+    g_ids = (i64 *)ubuf(p, 4096);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    /* Counting, and a suspended thread is never scheduled. */
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0 && SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 1 && w->suspend == 2);
+    CHECK(!ran_ever(w) && me() == t0);
+    tick();
+    CHECK(me() == t0 && w->state == PROC_READY);
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 2 && !ran_ever(w));
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1 && w->suspend == 0);
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 0 && w->suspend == 0);
+    CHECK(run_as(w) && run_as(t0));
+    /* Suspend ceiling. */
+    int ok = 1;
+    for (u32 i = 0; i < TWEAK_SUSPEND_MAX; i++) ok &= SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == (i64)i;
+    CHECK(ok && SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == -TWEAK_ERR_STATE && w->suspend == TWEAK_SUSPEND_MAX);
+    for (u32 i = TWEAK_SUSPEND_MAX; i > 0; i--) ok &= SYS1(TWEAK_SYS_THREAD_RESUME, wh) == (i64)i;
+    CHECK(ok && w->suspend == 0);
+    /* Rights: SUSPEND or MANAGE. */
+    i64 wait_only = dup_rights(wh, HANDLE_RIGHT_WAIT);
+    i64 susp_only = dup_rights(wh, HANDLE_RIGHT_SUSPEND | HANDLE_RIGHT_WAIT);
+    CHECK(wait_only > 0 && SYS1(TWEAK_SYS_THREAD_SUSPEND, wait_only) == -TWEAK_ERR_PERM);
+    /* MANAGE implies SUSPEND/CONTEXT/ALERT, so it narrows to any of them. */
+    CHECK(susp_only > 0 && SYS1(TWEAK_SYS_HANDLE_INFO, susp_only) ==
+                               (((i64)HANDLE_THREAD << 32) | HANDLE_RIGHT_SUSPEND | HANDLE_RIGHT_WAIT));
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, susp_only) == 0 && SYS1(TWEAK_SYS_THREAD_RESUME, susp_only) == 1);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, susp_only, 0) == -TWEAK_ERR_PERM);
+    CHECK(SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, susp_only, g_ids, 1024) == -TWEAK_ERR_PERM);
+    CHECK(sys6(TWEAK_SYS_APC_QUEUE, (u64)susp_only, ENTRY, 0, 0, 0, 0) == -TWEAK_ERR_PERM);
+    /* A narrowed handle cannot be widened back, even to rights MANAGE implies. */
+    CHECK(dup_rights(susp_only, HANDLE_RIGHT_SUSPEND | HANDLE_RIGHT_CONTEXT) == -TWEAK_ERR_PERM);
+    CHECK(dup_rights(wait_only, HANDLE_RIGHT_SUSPEND) == -TWEAK_ERR_PERM);
+    /* Non-thread handles gain nothing from MANAGE: a process handle with
+     * MANAGE cannot be narrowed to a thread-control right. */
+    {
+        Process *cp = proc_create("susp-child", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+        CHECK(cp && kobj_ref(&cp->obj) == 0);
+        i64 ph = handle_install(&p->handles, HANDLE_PROC, (u64)proc_index(cp), cp->pid, &cp->obj,
+                                HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        CHECK(ph > 0 && dup_rights(ph, HANDLE_RIGHT_SUSPEND) == -TWEAK_ERR_PERM);
+        CHECK(dup_rights(wh, HANDLE_RIGHT_CONTEXT) > 0);
+        process_kill(cp, 0, TWEAK_EXIT_KILLED, 0);
+    }
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, 0x7777) == -TWEAK_ERR_BADH);
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, ev) == -TWEAK_ERR_BADH);
+
+    /* Blocked + suspended: the signal is not consumed by the suspended
+     * waiter; resume re-offers the wait. */
+    CHECK(run_as(w));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
+    CHECK(w->state == PROC_BLOCKED && me() == t0);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && w->state == PROC_BLOCKED && ev_state(p, ev) == 1);
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1);
+    CHECK(w->state == PROC_READY && w->frame->rax == 0 && ev_state(p, ev) == 0);
+    /* A suspended waiter's timeout does not fire until it is resumed. */
+    CHECK(run_as(w));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, 2);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    for (int i = 0; i < 10; i++) tick();
+    CHECK(w->state == PROC_BLOCKED);
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1 && w->state == PROC_BLOCKED);
+    tick();
+    CHECK(w->state != PROC_BLOCKED && w->frame->rax == TWEAK_WAIT_TIMEOUT);
+    /* Self-suspend takes effect immediately; resume returns the old count. */
+    CHECK(run_as(w));
+    w->frame->rax = 0xDEAD;
+    SYS1(TWEAK_SYS_THREAD_SUSPEND, wh);
+    CHECK(me() == t0 && w->state == PROC_READY && w->suspend == 1 && w->frame->rax == 0);
+    CHECK(!ran_ever(w));
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1 && run_as(w) && w->frame->rax == 0);
+    /* CREATE_SUSPENDED. */
+    CHECK(run_as(t0));
+    i64 sh = sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK, 0, TWEAK_THREAD_SUSPENDED, 0, 0);
+    Thread *st = thread_of_handle(p, sh);
+    CHECK(sh > 0 && st->suspend == 1 && !ran_ever(st));
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, sh) == 1 && run_as(st) && run_as(t0));
+    /* Dead threads cannot be suspended or resumed. */
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, sh, 9) == 0 && st->state == PROC_DEAD);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, sh) == -TWEAK_ERR_STATE && SYS1(TWEAK_SYS_THREAD_RESUME, sh) == -TWEAK_ERR_STATE);
+    /* A suspended mutex waiter does not acquire an abandoned mutex until resumed. */
+    i64 m = SYS1(TWEAK_SYS_MUTEX_CREATE, 0);
+    i64 oh = spawn_thread();
+    Thread *owner = thread_of_handle(p, oh);
+    CHECK(run_as(owner) && SYS2(TWEAK_SYS_WAIT_ONE, m, 0) == 0);
+    CHECK(run_as(w));
+    SYS2(TWEAK_SYS_WAIT_ONE, m, INF);
+    CHECK(run_as(t0) && SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, oh, 1) == 0 && mx(p, m)->owner == 0 && mx(p, m)->abandoned == 1);
+    CHECK(w->state == PROC_BLOCKED && SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1);
+    CHECK(w->state == PROC_READY && w->frame->rax == TWEAK_WAIT_ABANDONED && mx(p, m)->owner == w);
+    /* Process termination overrides suspension. */
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(w->state == PROC_DEAD || w->state == PROC_UNUSED);
+    reset_world("suspend");
+}
+
+static void test_terminate(void) {
+    Process *p = start("terminate");
+    Thread *t0 = me();
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    CHECK(run_as(w));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
+    KObject *eo = obj_of(p, ev);
+    CHECK(eo->refs == 2 && me() == t0);
+    i64 weak = dup_rights(wh, HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, weak, 1) == -TWEAK_ERR_PERM && w->state == PROC_BLOCKED);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, wh, -7) == 0 && w->state == PROC_DEAD && eo->refs == 1);
+    TweakExitInfo *info = (TweakExitInfo *)ubuf(p, 4096);
+    CHECK(SYS3(TWEAK_SYS_EXIT_INFO, wh, info, sizeof(*info)) == 0 && info->reason == TWEAK_EXIT_KILLED &&
+          info->status == -7);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, wh, 1) == -TWEAK_ERR_STATE);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, wh, 0) == 0);
+    /* Self-terminate of a non-last thread switches away. */
+    i64 xh = spawn_thread();
+    Thread *x = thread_of_handle(p, xh);
+    CHECK(run_as(x));
+    SYS2(TWEAK_SYS_THREAD_TERMINATE, xh, 3);
+    CHECK(x->state == PROC_DEAD && me() == t0 && p->state == PSTATE_LIVE);
+    /* Terminating the last thread of another process ends that process. */
+    Process *q = proc_create("term-b", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    Thread *qt = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == q) qt = thread_slot(i);
+    CHECK(kobj_ref(&qt->obj) == 0);
+    i64 qh = handle_install(&p->handles, HANDLE_THREAD, 0, qt->tid, &qt->obj, HANDLE_RIGHT_MANAGE | HANDLE_RIGHT_WAIT);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, qh, 44) == 0 && q->state == PSTATE_DEAD && q->exit_status == 44 &&
+          q->exit_reason == TWEAK_EXIT_KILLED);
+    reset_world("terminate");
+}
+
+static TweakThreadContext *g_ctx;
+
+static i64 get_ctx(i64 h) { return SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, h, g_ctx, sizeof(*g_ctx)); }
+static i64 set_ctx(i64 h) { return SYS3(TWEAK_SYS_THREAD_SET_CONTEXT, h, g_ctx, sizeof(*g_ctx)); }
+
+static void test_context(void) {
+    Process *p = start("context");
+    Thread *t0 = me();
+    g_ctx = (TweakThreadContext *)ubuf(p, 4096);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    /* GET of another (stopped) thread: its saved frame. */
+    CHECK(get_ctx(wh) == 0 && g_ctx->size == sizeof(*g_ctx) && g_ctx->version == TWEAK_CONTEXT_VERSION);
+    CHECK(g_ctx->rip == ENTRY && g_ctx->rsp == STACK && g_ctx->rdi == 7 && g_ctx->rflags == 0x202);
+    CHECK(g_ctx->flags == (TWEAK_CONTEXT_CONTROL | TWEAK_CONTEXT_INTEGER | TWEAK_CONTEXT_SEGMENTS |
+                           TWEAK_CONTEXT_FLOATING));
+    CHECK(g_ctx->xstate_mask == (TWEAK_XSTATE_X87 | TWEAK_XSTATE_SSE));
+    u16 fcw;
+    u32 mxcsr;
+    memcpy(&fcw, g_ctx->fxsave, 2);
+    memcpy(&mxcsr, g_ctx->fxsave + 24, 4);
+    CHECK(fcw == 0x37F && mxcsr == 0x1F80);
+    /* Validation of the buffer and handle. */
+    CHECK(SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, wh, g_ctx, sizeof(*g_ctx) - 1) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, wh, TWEAK_KERNEL_VMA, sizeof(*g_ctx)) == -TWEAK_ERR_FAULT);
+    CHECK(SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, wh, (u8 *)g_ctx + 3500, sizeof(*g_ctx)) == -TWEAK_ERR_FAULT);
+    i64 weak = dup_rights(wh, HANDLE_RIGHT_WAIT);
+    CHECK(SYS3(TWEAK_SYS_THREAD_GET_CONTEXT, weak, g_ctx, sizeof(*g_ctx)) == -TWEAK_ERR_PERM);
+    /* GET self: the live FP image and the syscall frame. */
+    memset(sim_fpu, 0x11, sizeof(sim_fpu));
+    i64 self_h = 0;
+    {
+        /* a handle to ourselves, as THREAD_CREATE would give the creator */
+        CHECK(kobj_ref(&t0->obj) == 0);
+        self_h = handle_install(&p->handles, HANDLE_THREAD, 0, t0->tid, &t0->obj, HANDLE_RIGHT_MANAGE);
+    }
+    CHECK(get_ctx(self_h) == 0 && g_ctx->fxsave[100] == 0x11 && g_ctx->rip == t0->frame->rip);
+    CHECK(g_ctx->rax == TWEAK_SYS_THREAD_GET_CONTEXT); /* syscall number at entry */
+    /* SET requires the target suspended (or self). */
+    CHECK(get_ctx(wh) == 0);
+    g_ctx->rax = 0x1234;
+    g_ctx->flags = TWEAK_CONTEXT_INTEGER;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_STATE && w->frame->rax != 0x1234);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    /* Hostile control state is refused and nothing is applied. */
+    u64 rip0 = w->frame->rip;
+    g_ctx->flags = TWEAK_CONTEXT_CONTROL | TWEAK_CONTEXT_INTEGER;
+    g_ctx->rip = TWEAK_KERNEL_VMA;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL && w->frame->rip == rip0 && w->frame->rax != 0x1234);
+    g_ctx->rip = 0;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->rip = 0x800000000000ULL;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->rip = ENTRY + 0x40;
+    g_ctx->rsp = 0xFFFF800000001000ULL;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL && w->frame->rip == rip0);
+    g_ctx->rsp = STACK - 64;
+    g_ctx->flags = TWEAK_CONTEXT_SEGMENTS;
+    g_ctx->fs_base = TWEAK_HHDM_BASE;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->fs_base = 0;
+    g_ctx->flags = 64;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->flags = TWEAK_CONTEXT_CONTROL;
+    g_ctx->version = 2;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->version = 1;
+    g_ctx->size = 512;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    g_ctx->size = sizeof(*g_ctx);
+    CHECK(SYS3(TWEAK_SYS_THREAD_SET_CONTEXT, wh, g_ctx, 100) == -TWEAK_ERR_INVAL);
+    /* RFLAGS sanitization: IOPL, NT, RF, VM, VIF, VIP cleared; IF and bit 1 set. */
+    g_ctx->flags = TWEAK_CONTEXT_CONTROL | TWEAK_CONTEXT_INTEGER | TWEAK_CONTEXT_SEGMENTS;
+    g_ctx->rflags = ~0ULL;
+    g_ctx->fs_base = 0x5000;
+    g_ctx->gs_base = 0x6000;
+    CHECK(set_ctx(wh) == 0);
+    InterruptFrame *f = w->frame;
+    CHECK(f->rip == ENTRY + 0x40 && f->rsp == STACK - 64 && f->rax == 0x1234);
+    CHECK(f->cs == TWEAK_USER_CS && f->ss == TWEAK_USER_SS);
+    CHECK((f->rflags & ((3ULL << 12) | (1ULL << 14) | (1ULL << 16) | (1ULL << 17) | (1ULL << 19) | (1ULL << 20))) == 0);
+    CHECK((f->rflags & 0x202) == 0x202 && user_resume_sysret_ok(f->rip, f->rflags & ~(1ULL << 8), f->cs));
+    CHECK(w->fs_base == 0x5000 && w->gs_base == 0x6000);
+    /* FP image: reserved MXCSR bits are refused (FXRSTOR would #GP in ring 0). */
+    CHECK(get_ctx(wh) == 0);
+    u8 fp_before[512];
+    memcpy(fp_before, w->fpu, 512);
+    g_ctx->flags = TWEAK_CONTEXT_FLOATING;
+    mxcsr = 0x1F80 | (1u << 16);
+    memcpy(g_ctx->fxsave + 24, &mxcsr, 4);
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL && memcmp(fp_before, w->fpu, 512) == 0);
+    mxcsr = 0x1F80 | (1u << 6); /* DAZ: outside the legacy 0xFFBF mask */
+    memcpy(g_ctx->fxsave + 24, &mxcsr, 4);
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL && memcmp(fp_before, w->fpu, 512) == 0);
+    mxcsr = 0x7F80; /* round toward zero */
+    memcpy(g_ctx->fxsave + 24, &mxcsr, 4);
+    g_ctx->fxsave[160] = 0xAB; /* XMM0 byte 0 */
+    CHECK(set_ctx(wh) == 0 && w->fpu[160] == 0xAB && memcmp(w->fpu + 24, &mxcsr, 4) == 0);
+    /* AVX state cannot be set while AVX is not enabled. */
+    g_ctx->flags = TWEAK_CONTEXT_XSTATE;
+    CHECK(set_ctx(wh) == -TWEAK_ERR_INVAL);
+    /* Self SET: resumes in the new context through IRETQ. */
+    CHECK(get_ctx(self_h) == 0);
+    g_ctx->flags = TWEAK_CONTEXT_CONTROL | TWEAK_CONTEXT_INTEGER;
+    g_ctx->rip = ENTRY + 0x80;
+    g_ctx->rbx = 0xBEEF;
+    g_ctx->rax = 0x77;
+    CHECK(set_ctx(self_h) == 0x77 && t0->frame->rip == ENTRY + 0x80 && t0->frame->rbx == 0xBEEF);
+    CHECK(syscall_sysret_ok(t0->frame->rip, t0->frame->rflags, t0->frame->cs) == 0);
+    /* Self FP edit goes to the live registers. */
+    CHECK(get_ctx(self_h) == 0);
+    g_ctx->flags = TWEAK_CONTEXT_FLOATING;
+    g_ctx->fxsave[200] = 0x5A;
+    /* The live image still holds the 0x11 fill: its MXCSR is invalid. */
+    CHECK(set_ctx(self_h) == -TWEAK_ERR_INVAL && sim_fpu[200] == 0x11);
+    mxcsr = 0x1F80;
+    memcpy(g_ctx->fxsave + 24, &mxcsr, 4);
+    CHECK(set_ctx(self_h) == 0 && sim_fpu[200] == 0x5A);
+    /* Dead target. */
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1 && SYS2(TWEAK_SYS_THREAD_TERMINATE, wh, 0) == 0);
+    CHECK(get_ctx(wh) == -TWEAK_ERR_STATE && set_ctx(wh) == -TWEAK_ERR_STATE);
+    reset_world("context");
+}
+
+/* -------------------------------------------------------------- APCs */
+
+#define DISPATCH (ENTRY + 0x200)
+#define ROUTINE (ENTRY + 0x300)
+
+static i64 apc_queue(i64 h, u64 routine, u64 a, u64 b, u64 c) {
+    return sys6(TWEAK_SYS_APC_QUEUE, (u64)h, routine, a, b, c, 0);
+}
+
+static i64 alertable_wait(i64 h, u64 timeout) {
+    g_ids[0] = h;
+    return sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, h ? 1 : 0, timeout, TWEAK_WAIT_ALERTABLE, 0, 0);
+}
+
+static void test_apc(void) {
+    Process *p = start("apc");
+    Thread *t0 = me();
+    g_ids = (i64 *)ubuf(p, 4096);
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    u8 *stk = ubuf(p, 16384);
+    u64 stack_top = (u64)(uptr)stk + 16384 - 64;
+    i64 wh = sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, stack_top, 7, 0, 0, 0);
+    Thread *w = thread_of_handle(p, wh);
+    /* No dispatcher: nothing can be queued. */
+    CHECK(apc_queue(wh, ROUTINE, 1, 2, 3) == -TWEAK_ERR_STATE);
+    CHECK(SYS1(TWEAK_SYS_APC_DISPATCHER, TWEAK_KERNEL_VMA) == -TWEAK_ERR_INVAL);
+    CHECK(SYS1(TWEAK_SYS_APC_DISPATCHER, DISPATCH) == 0 && SYS1(TWEAK_SYS_APC_DISPATCHER, DISPATCH) == (i64)DISPATCH);
+    CHECK(apc_queue(wh, 0, 1, 2, 3) == -TWEAK_ERR_INVAL);
+    CHECK(apc_queue(wh, TWEAK_KERNEL_VMA, 1, 2, 3) == -TWEAK_ERR_INVAL);
+    CHECK(apc_queue(wh, 0x800000000000ULL, 1, 2, 3) == -TWEAK_ERR_INVAL);
+    CHECK(apc_queue(dup_rights(wh, HANDLE_RIGHT_WAIT), ROUTINE, 1, 2, 3) == -TWEAK_ERR_PERM);
+    CHECK(apc_queue(ev, ROUTINE, 1, 2, 3) == -TWEAK_ERR_BADH);
+    /* Count 0 is only valid alertable. */
+    CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(alertable_wait(0, 0) == TWEAK_WAIT_TIMEOUT);
+    /* A non-alertable wait is not interrupted by a queued APC. */
+    CHECK(run_as(w));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
+    CHECK(run_as(t0) && apc_queue(wh, ROUTINE, 0xA1, 0xA2, 0xA3) == 0 && w->state == PROC_BLOCKED && w->apc_count == 1);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && w->state == PROC_READY && w->frame->rip == ENTRY);
+    /* Alertable wait with an APC pending: WAIT_IO_COMPLETION, the event is
+     * not consumed, and the thread resumes in the dispatcher. */
+    CHECK(run_as(w));
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, ev) == 0);
+    u64 rip_before = w->frame->rip, rsp_before = w->frame->rsp;
+    CHECK(alertable_wait(ev, INF) == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(w->frame->rax == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(ev_state(p, ev) == 1 && w->apc_count == 0);
+    InterruptFrame *f = w->frame;
+    CHECK(f->rip == DISPATCH && f->rsp == f->rdi - 8 && (f->rdi & 15) == 0 && f->rdi < rsp_before - 128);
+    CHECK(f->cs == TWEAK_USER_CS && f->rflags == 0x202);
+    TweakApcRecord *rec = (TweakApcRecord *)(uptr)f->rdi; /* host-backed user memory */
+    CHECK(rec && rec->size == sizeof(*rec) && rec->version == TWEAK_APC_VERSION && rec->routine == ROUTINE);
+    CHECK(rec->args[0] == 0xA1 && rec->args[1] == 0xA2 && rec->args[2] == 0xA3);
+    CHECK(rec->rip == rip_before && rec->rsp == rsp_before && rec->rax == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(*(u64 *)(uptr)f->rsp == 0); /* zero return slot */
+    CHECK(syscall_sysret_ok(f->rip, f->rflags, f->cs) == 0);
+    /* APC_RETURN restores the interrupted context. */
+    u64 recp = f->rdi;
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, recp) == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(f->rip == rip_before && f->rsp == rsp_before);
+    /* A blocked alertable waiter is woken by the queue; delivery happens when
+     * it is next scheduled. Two APCs: test-alert delivers the second from
+     * APC_RETURN before the interrupted context runs. */
+    SYS1(TWEAK_SYS_EVENT_RESET, ev);
+    alertable_wait(ev, INF);
+    CHECK(w->state == PROC_BLOCKED && me() == t0);
+    CHECK(apc_queue(wh, ROUTINE, 1, 0, 0) == 0 && w->state == PROC_READY && w->frame->rax == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(apc_queue(wh, ROUTINE + 8, 2, 0, 0) == 0 && w->apc_count == 2);
+    CHECK(run_as(w) && f->rip == DISPATCH && w->apc_count == 1);
+    rec = (TweakApcRecord *)(uptr)f->rdi;
+    CHECK(rec->args[0] == 1);
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, f->rdi) == TWEAK_WAIT_IO_COMPLETION || f->rip == DISPATCH);
+    CHECK(f->rip == DISPATCH && w->apc_count == 0);
+    rec = (TweakApcRecord *)(uptr)f->rdi;
+    CHECK(rec->routine == ROUTINE + 8 && rec->args[0] == 2 && rec->rip == rip_before);
+    SYS1(TWEAK_SYS_APC_RETURN, f->rdi);
+    CHECK(f->rip == rip_before && f->rax == TWEAK_WAIT_IO_COMPLETION);
+    /* Hostile APC_RETURN records. */
+    u8 *ub = ubuf(p, 4096);
+    TweakApcRecord *bad = (TweakApcRecord *)ub;
+    memcpy(bad, rec, sizeof(*bad));
+    bad->size = 100;
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, bad) == -TWEAK_ERR_INVAL && f->rip == rip_before);
+    bad->size = sizeof(*bad);
+    bad->rip = TWEAK_KERNEL_VMA;
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, bad) == -TWEAK_ERR_INVAL && f->rip == rip_before);
+    bad->rip = ENTRY + 4;
+    bad->rsp = 0xFFFF800000000000ULL;
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, bad) == -TWEAK_ERR_INVAL);
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, TWEAK_KERNEL_VMA) == -TWEAK_ERR_FAULT);
+    bad->rsp = stack_top;
+    bad->rflags = ~0ULL;
+    CHECK(SYS1(TWEAK_SYS_APC_RETURN, bad) == (i64)bad->rax && f->rip == ENTRY + 4);
+    CHECK((f->rflags & ((3ULL << 12) | (1ULL << 14) | (1ULL << 16) | (1ULL << 17))) == 0 && (f->rflags & 0x202) == 0x202);
+    /* Queue limit. */
+    CHECK(run_as(t0));
+    int ok = 1;
+    for (u32 i = 0; i < THREAD_APC_MAX; i++) ok &= apc_queue(wh, ROUTINE, i, 0, 0) == 0;
+    CHECK(ok && apc_queue(wh, ROUTINE, 99, 0, 0) == -TWEAK_ERR_AGAIN && w->apc_count == THREAD_APC_MAX);
+    /* Clearing the dispatcher flushes queued APCs. */
+    CHECK(SYS1(TWEAK_SYS_APC_DISPATCHER, 0) == (i64)DISPATCH && w->apc_count == 0);
+    CHECK(apc_queue(wh, ROUTINE, 1, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(SYS1(TWEAK_SYS_APC_DISPATCHER, DISPATCH) == 0);
+    /* Suspended alertable waiter: queued, not woken until resumed. */
+    CHECK(run_as(w));
+    alertable_wait(ev, INF);
+    CHECK(run_as(t0) && SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    CHECK(apc_queue(wh, ROUTINE, 5, 0, 0) == 0 && w->state == PROC_BLOCKED);
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1 && w->state == PROC_READY && w->frame->rax == TWEAK_WAIT_IO_COMPLETION);
+    CHECK(run_as(w) && f->rip == DISPATCH);
+    /* Thread death discards its queue. */
+    CHECK(run_as(t0) && apc_queue(wh, ROUTINE, 6, 0, 0) == 0 && w->apc_count == 1);
+    CHECK(SYS2(TWEAK_SYS_THREAD_TERMINATE, wh, 0) == 0 && w->apc_count == 0);
+    CHECK(apc_queue(wh, ROUTINE, 7, 0, 0) == -TWEAK_ERR_STATE);
+    reset_world("apc");
+}
+
+/* An APC frame that cannot be written terminates the process (FAULT). */
+static void test_apc_bad_stack(void) {
+    Process *p = start("apc-bad");
+    g_ids = (i64 *)ubuf(p, 4096);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    CHECK(SYS1(TWEAK_SYS_APC_DISPATCHER, DISPATCH) == 0 && apc_queue(wh, ROUTINE, 1, 2, 3) == 0);
+    CHECK(run_as(w));
+    w->frame->rsp = 0x20000; /* canonical, unmapped */
+    CHECK(kobj_ref(&p->obj) == 0); /* keep the record readable after exit */
+    EXPECT_HALT(alertable_wait(0, INF));
+    CHECK(p->state == PSTATE_DEAD && p->exit_reason == TWEAK_EXIT_FAULT && p->exit_detail == TWEAK_APC_FAULT_DETAIL);
+    CHECK(p->exit_status == -1);
+    kobj_unref(&p->obj);
+    reset_world("apc-bad-stack");
+}
+
+/* Cross-process APC through a handle with ALERT. */
+static void test_apc_cross(void) {
+    Process *a = start("apc-a");
+    Process *b = proc_create("apc-b", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    Thread *tb = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == b) tb = thread_slot(i);
+    b->apc_dispatcher = DISPATCH;
+    CHECK(kobj_ref(&tb->obj) == 0);
+    i64 h = handle_install(&a->handles, HANDLE_THREAD, 0, tb->tid, &tb->obj, HANDLE_RIGHT_ALERT);
+    CHECK(apc_queue(h, ROUTINE, 9, 9, 9) == 0 && tb->apc_count == 1);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, h) == -TWEAK_ERR_PERM);
+    process_kill(b, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(apc_queue(h, ROUTINE, 9, 9, 9) == -TWEAK_ERR_STATE);
+    reset_world("apc-cross");
+}
+
 int main(void) {
     signal(SIGALRM, watchdog);
     alarm(120);
@@ -562,11 +1010,18 @@ int main(void) {
     test_mutex();
     test_mutex_wait_all();
     test_mutex_process_death();
+    test_suspend();
+    test_terminate();
+    test_context();
+    test_apc();
+    test_apc_bad_stack();
+    test_apc_cross();
     (void)tick;
     (void)ubuf;
     (void)run_as;
     (void)me;
     (void)thread_of_handle;
+    (void)upage;
     (void)spawn_thread;
     printf("M5 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;

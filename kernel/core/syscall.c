@@ -366,7 +366,13 @@ static i64 dup_into(Process *p, i64 id, u64 rights, Process *dst, u32 only_type)
     if (handle_get(&p->handles, id, &e) || e.type == HANDLE_MAP || (only_type && e.type != only_type)) {
         return -TWEAK_ERR_BADH;
     }
-    if (rights == 0 || (rights & ~(u64)e.flags)) {
+    /* MANAGE on a thread implies the M5 thread-control rights, so a MANAGE
+     * handle may be narrowed to any of them (never widened past them). */
+    u64 effective = e.flags;
+    if (e.type == HANDLE_THREAD && (e.flags & HANDLE_RIGHT_MANAGE)) {
+        effective |= HANDLE_RIGHT_SUSPEND | HANDLE_RIGHT_CONTEXT | HANDLE_RIGHT_ALERT;
+    }
+    if (rights == 0 || (rights & ~effective)) {
         return -TWEAK_ERR_PERM;
     }
     if (handle_take_ref(&e)) {
@@ -407,7 +413,7 @@ static i64 sys_handle_info(Process *p, i64 id) {
 /* ------------------------------------------------------------- threads */
 
 static i64 sys_thread_create(Process *p, u64 entry, u64 stack, u64 arg, u64 flags, u64 fs, u64 gs) {
-    if (flags != 0) {
+    if (flags & ~(u64)TWEAK_THREAD_SUSPENDED) {
         return -TWEAK_ERR_INVAL;
     }
     if (handle_reserve(&p->handles, 1) != 0) {
@@ -418,6 +424,7 @@ static i64 sys_thread_create(Process *p, u64 entry, u64 stack, u64 arg, u64 flag
     if (rc) {
         return rc;
     }
+    nt->suspend = (flags & TWEAK_THREAD_SUSPENDED) ? 1 : 0;
     if (kobj_ref(&nt->obj) == 0) {
         i64 id = handle_install(&p->handles, HANDLE_THREAD, 0, nt->tid, &nt->obj,
                                 HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
@@ -516,7 +523,7 @@ static int waitable(Process *p, i64 id, KObject **out) {
 }
 
 static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 count, u64 timeout, int all,
-                        int *blocked) {
+                        int alertable, int *blocked) {
     KObject *objs[TWEAK_WAIT_MAX];
     for (u64 i = 0; i < count; i++) {
         int rc = waitable(t->proc, ids[i], &objs[i]);
@@ -524,7 +531,7 @@ static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 co
             return rc;
         }
     }
-    return wait_objects(t, frame, objs, (u32)count, timeout, all, blocked);
+    return wait_objects(t, frame, objs, (u32)count, timeout, all, alertable, blocked);
 }
 
 /* ----------------------------------------------------------- sync objects */
@@ -658,10 +665,65 @@ static i64 sys_exc_handler(Process *p, u64 entry) {
     return (i64)prev;
 }
 
-/* Restores a (possibly edited) exception record into the thread's frame.
- * Selectors are forced to user values, RFLAGS is reduced to user-owned bits
- * with IF set, and RIP/RSP must be canonical user addresses, so no record
- * can make IRETQ fault in the kernel or return to ring 0. */
+/* ------------------------------------------------- user register restore */
+
+/* The only way user-supplied register state reaches a saved frame
+ * (EXC_RETURN, APC_RETURN, THREAD_SET_CONTEXT). RIP must be a nonzero
+ * canonical user address and RSP canonical user; CS/SS are forced to the
+ * user selectors and RFLAGS is reduced to user-owned bits with IF and the
+ * reserved bit set, so no record can make IRETQ fault in the kernel, raise
+ * IOPL, set NT/VM/RF, or return to ring 0. */
+static int user_control_ok(u64 rip, u64 rsp) {
+    return rip != 0 && rip < TWEAK_USER_LIMIT && rsp < TWEAK_USER_LIMIT;
+}
+
+static void apply_control(InterruptFrame *f, u64 rip, u64 rsp, u64 rflags) {
+    f->rip = rip;
+    f->rsp = rsp;
+    f->rflags = (rflags & USER_RFLAGS_MASK) | 0x202;
+    f->cs = TWEAK_USER_CS;
+    f->ss = TWEAK_USER_SS;
+}
+
+#define APPLY_GPRS(f, r)                                                                                               \
+    do {                                                                                                               \
+        (f)->rax = (r).rax;                                                                                            \
+        (f)->rbx = (r).rbx;                                                                                            \
+        (f)->rcx = (r).rcx;                                                                                            \
+        (f)->rdx = (r).rdx;                                                                                            \
+        (f)->rsi = (r).rsi;                                                                                            \
+        (f)->rdi = (r).rdi;                                                                                            \
+        (f)->rbp = (r).rbp;                                                                                            \
+        (f)->r8 = (r).r8;                                                                                              \
+        (f)->r9 = (r).r9;                                                                                              \
+        (f)->r10 = (r).r10;                                                                                            \
+        (f)->r11 = (r).r11;                                                                                            \
+        (f)->r12 = (r).r12;                                                                                            \
+        (f)->r13 = (r).r13;                                                                                            \
+        (f)->r14 = (r).r14;                                                                                            \
+        (f)->r15 = (r).r15;                                                                                            \
+    } while (0)
+
+#define CAPTURE_GPRS(r, f)                                                                                             \
+    do {                                                                                                               \
+        (r).rax = (f)->rax;                                                                                            \
+        (r).rbx = (f)->rbx;                                                                                            \
+        (r).rcx = (f)->rcx;                                                                                            \
+        (r).rdx = (f)->rdx;                                                                                            \
+        (r).rsi = (f)->rsi;                                                                                            \
+        (r).rdi = (f)->rdi;                                                                                            \
+        (r).rbp = (f)->rbp;                                                                                            \
+        (r).r8 = (f)->r8;                                                                                              \
+        (r).r9 = (f)->r9;                                                                                              \
+        (r).r10 = (f)->r10;                                                                                            \
+        (r).r11 = (f)->r11;                                                                                            \
+        (r).r12 = (f)->r12;                                                                                            \
+        (r).r13 = (f)->r13;                                                                                            \
+        (r).r14 = (f)->r14;                                                                                            \
+        (r).r15 = (f)->r15;                                                                                            \
+    } while (0)
+
+/* Restores a (possibly edited) exception record into the thread's frame. */
 static i64 exc_continue(Thread *t, InterruptFrame *f, u64 recp) {
     TweakExceptionRecord r;
     if (copy_from_user(t->proc->cr3, &r, recp, sizeof(r)) != 0) {
@@ -670,31 +732,146 @@ static i64 exc_continue(Thread *t, InterruptFrame *f, u64 recp) {
     if (r.size != sizeof(r) || r.version != TWEAK_EXC_VERSION) {
         return -TWEAK_ERR_INVAL;
     }
-    if (r.rip == 0 || r.rip >= TWEAK_USER_LIMIT || r.rsp >= TWEAK_USER_LIMIT) {
+    if (!user_control_ok(r.rip, r.rsp)) {
         return -TWEAK_ERR_INVAL;
     }
-    f->rip = r.rip;
-    f->rsp = r.rsp;
-    f->rflags = (r.rflags & USER_RFLAGS_MASK) | 0x202;
-    f->cs = TWEAK_USER_CS;
-    f->ss = TWEAK_USER_SS;
-    f->rax = r.rax;
-    f->rbx = r.rbx;
-    f->rcx = r.rcx;
-    f->rdx = r.rdx;
-    f->rsi = r.rsi;
-    f->rdi = r.rdi;
-    f->rbp = r.rbp;
-    f->r8 = r.r8;
-    f->r9 = r.r9;
-    f->r10 = r.r10;
-    f->r11 = r.r11;
-    f->r12 = r.r12;
-    f->r13 = r.r13;
-    f->r14 = r.r14;
-    f->r15 = r.r15;
+    apply_control(f, r.rip, r.rsp, r.rflags);
+    APPLY_GPRS(f, r);
     t->in_exception = 0;
     sched_force_iret();
+    return 0;
+}
+
+/* ------------------------------------------------------- thread control */
+
+/* Thread handle with the given right, or MANAGE (full control). */
+static int thread_handle(Process *p, i64 id, u32 right, Thread **out) {
+    HandleEnt e;
+    if (handle_get(&p->handles, id, &e) || e.type != HANDLE_THREAD || !e.obj) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (!(e.flags & (right | HANDLE_RIGHT_MANAGE))) {
+        return -TWEAK_ERR_PERM;
+    }
+    *out = (Thread *)(uptr)((u8 *)e.obj - __builtin_offsetof(Thread, obj));
+    return 0;
+}
+
+static int thread_live(const Thread *t) {
+    return t->state != PROC_DEAD && t->state != PROC_UNUSED && t->proc && t->proc->state == PSTATE_LIVE;
+}
+
+static i64 sys_get_context(Thread *self, InterruptFrame *frame, i64 id, u64 ptr, u64 size) {
+    Thread *t = 0;
+    int rc = thread_handle(self->proc, id, HANDLE_RIGHT_CONTEXT, &t);
+    if (rc) {
+        return rc;
+    }
+    if (size < sizeof(TweakThreadContext)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (!thread_live(t)) {
+        return -TWEAK_ERR_STATE;
+    }
+    /* UP: any thread other than the caller is stopped with its frame saved,
+     * so this is a consistent snapshot. (SMP: a thread running on another
+     * CPU must be suspended and drained first.) */
+    InterruptFrame *f = t == self ? frame : t->frame;
+    static TweakThreadContext c; /* 1 KiB; the kernel is non-preemptible */
+    tweak_memset(&c, 0, sizeof(c));
+    c.size = sizeof(c);
+    c.version = TWEAK_CONTEXT_VERSION;
+    c.flags = TWEAK_CONTEXT_CONTROL | TWEAK_CONTEXT_INTEGER | TWEAK_CONTEXT_SEGMENTS | TWEAK_CONTEXT_FLOATING;
+    c.rip = f->rip;
+    c.rsp = f->rsp;
+    c.rflags = f->rflags;
+    CAPTURE_GPRS(c, f);
+    thread_sync_tls(t);
+    c.fs_base = t->fs_base;
+    c.gs_base = t->gs_base;
+    thread_sync_fpu(t);
+    c.xstate_mask = TWEAK_XSTATE_X87 | TWEAK_XSTATE_SSE;
+    arch_fpu_export(t->fpu, c.fxsave, c.ymm_hi, &c.xstate_mask);
+    if (c.xstate_mask & TWEAK_XSTATE_AVX) {
+        c.flags |= TWEAK_CONTEXT_XSTATE;
+    }
+    return copy_to_user(self->proc->cr3, ptr, &c, sizeof(c)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* Another thread's context may be changed only while it is suspended (so it
+ * cannot be mid-flight on another CPU later); the caller may change its own.
+ * Everything is validated before anything is applied. */
+static i64 sys_set_context(Thread *self, InterruptFrame *frame, i64 id, u64 ptr, u64 size, int *restored) {
+    Thread *t = 0;
+    int rc = thread_handle(self->proc, id, HANDLE_RIGHT_CONTEXT, &t);
+    if (rc) {
+        return rc;
+    }
+    if (size < sizeof(TweakThreadContext)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (!thread_live(t) || (t != self && t->suspend == 0)) {
+        return -TWEAK_ERR_STATE;
+    }
+    static TweakThreadContext c;
+    if (copy_from_user(self->proc->cr3, &c, ptr, sizeof(c)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (c.size != sizeof(c) || c.version != TWEAK_CONTEXT_VERSION || (c.flags & ~TWEAK_CONTEXT_ALL)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if ((c.flags & TWEAK_CONTEXT_CONTROL) && !user_control_ok(c.rip, c.rsp)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if ((c.flags & TWEAK_CONTEXT_SEGMENTS) && (c.fs_base >= TWEAK_USER_LIMIT || c.gs_base >= TWEAK_USER_LIMIT)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (c.flags & (TWEAK_CONTEXT_FLOATING | TWEAK_CONTEXT_XSTATE)) {
+        thread_sync_fpu(t);
+        /* Builds a candidate image and rejects anything the restore
+         * instruction would fault on (reserved MXCSR bits, AVX when off). */
+        if (arch_fpu_import(t->fpu, (c.flags & TWEAK_CONTEXT_FLOATING) ? c.fxsave : 0,
+                            (c.flags & TWEAK_CONTEXT_XSTATE) ? c.ymm_hi : 0) != 0) {
+            return -TWEAK_ERR_INVAL;
+        }
+        thread_load_fpu(t);
+    }
+    InterruptFrame *f = t == self ? frame : t->frame;
+    if (c.flags & TWEAK_CONTEXT_CONTROL) {
+        apply_control(f, c.rip, c.rsp, c.rflags);
+    }
+    if (c.flags & TWEAK_CONTEXT_INTEGER) {
+        APPLY_GPRS(f, c);
+    }
+    if (c.flags & TWEAK_CONTEXT_SEGMENTS) {
+        thread_set_tls(t, TWEAK_TLS_FS, c.fs_base);
+        thread_set_tls(t, TWEAK_TLS_GS, c.gs_base);
+    }
+    if (t == self) {
+        sched_force_iret();
+        /* Like NtContinue: the caller resumes in the new context, including
+         * its rax when INTEGER was supplied. */
+        *restored = (c.flags & TWEAK_CONTEXT_INTEGER) != 0;
+    }
+    return 0;
+}
+
+static i64 sys_apc_return(Thread *t, InterruptFrame *f, u64 recp) {
+    TweakApcRecord r;
+    if (copy_from_user(t->proc->cr3, &r, recp, sizeof(r)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (r.size != sizeof(r) || r.version != TWEAK_APC_VERSION || !user_control_ok(r.rip, r.rsp)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    apply_control(f, r.rip, r.rsp, r.rflags);
+    APPLY_GPRS(f, r);
+    sched_force_iret();
+    /* Test-alert: the next queued APC is delivered before the interrupted
+     * context runs again, as NtContinue(..., TRUE) does. */
+    if (t->apc_count) {
+        t->apc_deliver = 1;
+    }
     return 0;
 }
 
@@ -723,7 +900,8 @@ static i64 sys_abi_info(u64 which) {
         return TWEAK_FEATURE_THREADS | TWEAK_FEATURE_FPU | TWEAK_FEATURE_TLS | TWEAK_FEATURE_WAIT |
                TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
-               TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX;
+               TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
+               TWEAK_FEATURE_APC;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -841,7 +1019,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_WAIT_ONE: {
         i64 id = (i64)a0;
-        ret = sys_wait_any(t, frame, &id, 1, a1, 0, &blocked);
+        ret = sys_wait_any(t, frame, &id, 1, a1, 0, 0, &blocked);
         break;
     }
     case TWEAK_SYS_WAIT_ANY: {
@@ -851,7 +1029,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         } else if (copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
             ret = -TWEAK_ERR_FAULT;
         } else {
-            ret = sys_wait_any(t, frame, ids, a1, a2, 0, &blocked);
+            ret = sys_wait_any(t, frame, ids, a1, a2, 0, 0, &blocked);
         }
         break;
     }
@@ -969,12 +1147,13 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_WAIT_MULTIPLE: {
         i64 ids[TWEAK_WAIT_MAX];
-        if (a1 == 0 || a1 > TWEAK_WAIT_MAX || (a3 & ~(u64)TWEAK_WAIT_ALL)) {
+        int alertable = (a3 & TWEAK_WAIT_ALERTABLE) != 0;
+        if ((a1 == 0 && !alertable) || a1 > TWEAK_WAIT_MAX || (a3 & ~(u64)(TWEAK_WAIT_ALL | TWEAK_WAIT_ALERTABLE))) {
             ret = -TWEAK_ERR_INVAL;
-        } else if (copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
+        } else if (a1 && copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
             ret = -TWEAK_ERR_FAULT;
         } else {
-            ret = sys_wait_any(t, frame, ids, a1, a2, (a3 & TWEAK_WAIT_ALL) != 0, &blocked);
+            ret = sys_wait_any(t, frame, ids, a1, a2, (a3 & TWEAK_WAIT_ALL) != 0, alertable, &blocked);
         }
         break;
     }
@@ -983,6 +1162,79 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_MUTEX_RELEASE:
         ret = sys_mutex_release(t, (i64)a0);
+        break;
+    case TWEAK_SYS_THREAD_SUSPEND:
+    case TWEAK_SYS_THREAD_RESUME: {
+        Thread *target = 0;
+        u32 prev = 0;
+        ret = thread_handle(p, (i64)a0, HANDLE_RIGHT_SUSPEND, &target);
+        if (ret == 0) {
+            ret = num == TWEAK_SYS_THREAD_SUSPEND ? thread_suspend(target, &prev) : thread_resume(target, &prev);
+        }
+        if (ret == 0) {
+            ret = prev;
+            if (target == t && t->suspend) {
+                /* Self-suspend takes effect now; RESUME from another thread
+                 * returns here with the previous count in rax. */
+                frame->rax = (u64)ret;
+                accept_syscall_result(p, num, ret);
+                return sched_switch(frame, 1);
+            }
+        }
+        break;
+    }
+    case TWEAK_SYS_THREAD_TERMINATE: {
+        Thread *target = 0;
+        ret = thread_handle(p, (i64)a0, HANDLE_RIGHT_MANAGE, &target);
+        if (ret == 0 && !thread_live(target)) {
+            ret = -TWEAK_ERR_STATE;
+        } else if (ret == 0) {
+            i64 status = (i64)(int)a1;
+            if (target == t) {
+                if (p->nthreads <= 1) {
+                    return end_process(p, frame, num, status, TWEAK_EXIT_KILLED);
+                }
+                thread_kill(t, status, TWEAK_EXIT_KILLED, 0);
+                return sched_switch(frame, 0);
+            }
+            if (target->proc->nthreads <= 1) {
+                process_kill(target->proc, status, TWEAK_EXIT_KILLED, 0);
+            } else {
+                thread_kill(target, status, TWEAK_EXIT_KILLED, 0);
+            }
+            ret = 0;
+        }
+        break;
+    }
+    case TWEAK_SYS_THREAD_GET_CONTEXT:
+        ret = sys_get_context(t, frame, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_THREAD_SET_CONTEXT:
+        ret = sys_set_context(t, frame, (i64)a0, a1, a2, &restored);
+        break;
+    case TWEAK_SYS_APC_DISPATCHER:
+        if (a0 >= TWEAK_USER_LIMIT) {
+            ret = -TWEAK_ERR_INVAL;
+        } else {
+            ret = (i64)p->apc_dispatcher;
+            p->apc_dispatcher = a0;
+            if (a0 == 0) {
+                process_flush_apcs(p);
+            }
+        }
+        break;
+    case TWEAK_SYS_APC_QUEUE: {
+        Thread *target = 0;
+        ret = thread_handle(p, (i64)a0, HANDLE_RIGHT_ALERT, &target);
+        if (ret == 0) {
+            u64 args[3] = {a2, a3, a4};
+            ret = thread_queue_apc(target, a1, args);
+        }
+        break;
+    }
+    case TWEAK_SYS_APC_RETURN:
+        ret = sys_apc_return(t, frame, a0);
+        restored = ret == 0;
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;
@@ -994,6 +1246,11 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     accept_syscall_result(p, num, ret);
     if (!restored) {
         frame->rax = (u64)ret;
+    }
+    if (t->apc_deliver && thread_deliver_apc(t, frame) != 0) {
+        process_kill(p, -1, TWEAK_EXIT_FAULT, TWEAK_APC_FAULT_DETAIL);
+        accept_check();
+        return sched_switch(frame, 0);
     }
     accept_check();
     return frame;
