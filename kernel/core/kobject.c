@@ -73,6 +73,7 @@ static void event_destroy(KObject *o) {
     if (o->wait_head) {
         panic("event destroyed with waiters");
     }
+    namespace_forget(o);
     tweak_memset(o, 0, sizeof(KEvent));
 }
 
@@ -124,6 +125,7 @@ static void sem_destroy(KObject *o) {
     if (o->wait_head) {
         panic("semaphore destroyed with waiters");
     }
+    namespace_forget(o);
     tweak_memset(o, 0, sizeof(KSemaphore));
 }
 
@@ -226,6 +228,7 @@ static void mutex_destroy(KObject *o) {
         panic("mutex destroyed with waiters");
     }
     KMutex *m = (KMutex *)o;
+    namespace_forget(o);
     owned_unlink(m);
     tweak_memset(m, 0, sizeof(*m));
 }

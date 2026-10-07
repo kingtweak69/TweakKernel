@@ -388,6 +388,7 @@ static void section_destroy(KObject *o) {
     if (o->wait_head || s->writable_views || s->exec_views) {
         panic("section destroyed while mapped");
     }
+    namespace_forget(o);
     for (u32 i = 0; i < s->pages; i++) {
         pmm_free(s->frames[i]);
     }

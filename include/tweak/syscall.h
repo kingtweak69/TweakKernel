@@ -79,7 +79,9 @@
 #define TWEAK_SYS_APC_DISPATCHER 57u
 #define TWEAK_SYS_APC_QUEUE 58u
 #define TWEAK_SYS_APC_RETURN 59u
-#define TWEAK_SYS_COUNT 60u
+#define TWEAK_SYS_NS_CREATE 60u
+#define TWEAK_SYS_NS_OPEN 61u
+#define TWEAK_SYS_COUNT 62u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -118,6 +120,7 @@
 #define TWEAK_FEATURE_SUSPEND (1u << 13)
 #define TWEAK_FEATURE_CONTEXT (1u << 14)
 #define TWEAK_FEATURE_APC (1u << 15)
+#define TWEAK_FEATURE_NAMESPACE (1u << 16)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -242,5 +245,15 @@ typedef struct {
     u64 reserved[3];
 } TweakApcRecord;
 _Static_assert(sizeof(TweakApcRecord) == 208, "TweakApcRecord v1 is 208 bytes");
+
+/* NS_CREATE/NS_OPEN object classes (match the KOBJ_* kinds that are namable). */
+#define TWEAK_NS_EVENT 4u
+#define TWEAK_NS_SEMAPHORE 5u
+#define TWEAK_NS_SECTION 6u
+#define TWEAK_NS_MUTEX 7u
+/* NS_CREATE flag: open the existing object if the name is already taken
+ * (same class), instead of failing with STATE. */
+#define TWEAK_NS_OPEN_IF_EXISTS 1u
+#define TWEAK_NAME_MAX 64u
 
 int tweak_syscall_supported(u64 id);

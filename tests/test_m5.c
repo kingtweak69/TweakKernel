@@ -130,7 +130,8 @@ static void reset_world(const char *label) {
     }
     int clean = proc_records_live() == 0 && thread_records_live() == 0 && sync_live_events() == 0 &&
                 sync_live_semaphores() == 0 && section_live_count() == 0 && port_live_count() == 0 &&
-                sync_live_mutexes() == 0 && sim_live == g_baseline_frames && !accept_page_leak();
+                sync_live_mutexes() == 0 && namespace_live() == 0 && sim_live == g_baseline_frames &&
+                !accept_page_leak();
     if (!clean) {
         printf("reset %s: procs=%u threads=%u ev=%u sem=%u sec=%u ports=%u frames=%ld/%ld\n", label,
                proc_records_live(), thread_records_live(), sync_live_events(), sync_live_semaphores(),
@@ -985,6 +986,152 @@ static void test_apc_cross(void) {
     reset_world("apc-cross");
 }
 
+/* ------------------------------------------------------- namespace */
+
+static i64 ns_create(Process *p_unused, const char *name, u64 cls, u64 flags, u64 a0, u64 a1) {
+    (void)p_unused;
+    u64 n = 0;
+    while (name[n]) n++;
+    char *b = (char *)g_ids;
+    for (u64 i = 0; i <= n; i++) b[i] = name[i];
+    return sys6(TWEAK_SYS_NS_CREATE, (u64)(uptr)b, n, cls, flags, a0, a1);
+}
+static i64 ns_open(Process *p_unused, const char *name, u64 cls, u64 rights) {
+    (void)p_unused;
+    u64 n = 0;
+    while (name[n]) n++;
+    char *b = (char *)g_ids;
+    for (u64 i = 0; i <= n; i++) b[i] = name[i];
+    return sys6(TWEAK_SYS_NS_OPEN, (u64)(uptr)b, n, cls, rights, 0, 0);
+}
+
+static void test_namespace(void) {
+    Process *p = start("ns");
+    g_ids = (i64 *)ubuf(p, 4096);
+    /* Name validation. */
+    CHECK(ns_create(p, "", TWEAK_NS_EVENT, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    char longname[80];
+    for (int i = 0; i < 70; i++) longname[i] = 'a';
+    longname[70] = 0;
+    CHECK(ns_create(p, longname, TWEAK_NS_EVENT, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    char ctrl[4] = {'a', 0x01, 'b', 0};
+    CHECK(ns_create(p, ctrl, TWEAK_NS_EVENT, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_NS_CREATE, TWEAK_KERNEL_VMA, 4, TWEAK_NS_EVENT, 0, 0, 0) == -TWEAK_ERR_FAULT);
+    CHECK(ns_create(p, "e", 99, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(ns_create(p, "e", TWEAK_NS_EVENT, 2, 0, 0) == -TWEAK_ERR_INVAL); /* bad flag */
+    /* Create a named manual event; it is findable and usable. */
+    i64 e = ns_create(p, "evt", TWEAK_NS_EVENT, 0, TWEAK_EVENT_MANUAL, 0);
+    CHECK(e > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, e) >> 32) == HANDLE_EVENT && namespace_live() == 1);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, e) == 0 && SYS2(TWEAK_SYS_WAIT_ONE, e, 0) == 0);
+    KObject *eo = obj_of(p, e);
+    CHECK(eo->name_slot != 0 && eo->refs == 1);
+    /* Collision without the flag fails; the object is untouched. */
+    CHECK(ns_create(p, "evt", TWEAK_NS_EVENT, 0, 0, 0) == -TWEAK_ERR_STATE && eo->refs == 1 && namespace_live() == 1);
+    /* Wrong class on the same name is STATE too (collision detected first). */
+    CHECK(ns_create(p, "evt", TWEAK_NS_SEMAPHORE, 0, 0, 1) == -TWEAK_ERR_STATE);
+    /* OPEN_IF_EXISTS returns a second handle to the same object. */
+    i64 e2 = ns_create(p, "evt", TWEAK_NS_EVENT, TWEAK_NS_OPEN_IF_EXISTS, 0, 0);
+    CHECK(e2 > 0 && e2 != e && obj_of(p, e2) == eo && eo->refs == 2 && namespace_live() == 1);
+    /* NS_OPEN of a present object with narrowed rights. */
+    i64 e3 = ns_open(p, "evt", TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT);
+    CHECK(e3 > 0 && obj_of(p, e3) == eo && eo->refs == 3 &&
+          (SYS1(TWEAK_SYS_HANDLE_INFO, e3) & 0xFFFFFFFF) == HANDLE_RIGHT_WAIT);
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, e3) == -TWEAK_ERR_PERM); /* no SIGNAL right */
+    /* OPEN validation: missing, wrong class, zero/over-broad rights. */
+    CHECK(ns_open(p, "absent", TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT) == -TWEAK_ERR_BADH);
+    CHECK(ns_open(p, "evt", TWEAK_NS_SEMAPHORE, HANDLE_RIGHT_WAIT) == -TWEAK_ERR_BADH);
+    CHECK(ns_open(p, "evt", TWEAK_NS_EVENT, 0) == -TWEAK_ERR_PERM);
+    CHECK(ns_open(p, "evt", TWEAK_NS_EVENT, HANDLE_RIGHT_MANAGE) == -TWEAK_ERR_PERM);
+    /* Closing handles one by one keeps the name until the last reference. */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, e2) == 0 && eo->refs == 2 && namespace_live() == 1);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, e3) == 0 && eo->refs == 1 && namespace_live() == 1);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, e) == 0 && namespace_live() == 0 && sync_live_events() == 0);
+    /* The name is now free and reusable (no resurrection of the old object). */
+    i64 e4 = ns_open(p, "evt", TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT);
+    CHECK(e4 == -TWEAK_ERR_BADH);
+    i64 e5 = ns_create(p, "evt", TWEAK_NS_EVENT, 0, 0, 0);
+    CHECK(e5 > 0 && namespace_live() == 1 && obj_of(p, e5)->name_slot != 0);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, e5) == 0 && namespace_live() == 0);
+    /* Case sensitivity, and the other classes. */
+    i64 lo = ns_create(p, "Mix", TWEAK_NS_MUTEX, 0, 0, 0);
+    i64 hi = ns_create(p, "mix", TWEAK_NS_MUTEX, 0, 0, 0);
+    CHECK(lo > 0 && hi > 0 && obj_of(p, lo) != obj_of(p, hi) && namespace_live() == 2);
+    i64 sm = ns_create(p, "sem", TWEAK_NS_SEMAPHORE, 0, 1, 4);
+    CHECK(sm > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, sm) >> 32) == HANDLE_SEMAPHORE);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, sm, 0) == 0);
+    i64 sc = ns_create(p, "shm", TWEAK_NS_SECTION, 0, 8192, 0);
+    CHECK(sc > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, sc) >> 32) == HANDLE_SECTION);
+    HandleEnt se;
+    CHECK(handle_get(&p->handles, sc, &se) == 0 && se.length == 8192);
+    CHECK(ns_create(p, "shm", TWEAK_NS_SECTION, 0, 4096, 1) == -TWEAK_ERR_STATE); /* bad arg after collision check */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, lo) == 0 && SYS1(TWEAK_SYS_CLOSE, hi) == 0 && SYS1(TWEAK_SYS_CLOSE, sm) == 0 &&
+          SYS1(TWEAK_SYS_CLOSE, sc) == 0 && namespace_live() == 0);
+    reset_world("namespace");
+}
+
+/* Cross-process sharing and death cleanup. */
+static void test_namespace_shared(void) {
+    Process *a = start("ns-a");
+    g_ids = (i64 *)ubuf(a, 4096);
+    i64 ea = ns_create(a, "shared", TWEAK_NS_EVENT, 0, TWEAK_EVENT_MANUAL, 0);
+    KObject *eo = obj_of(a, ea);
+    CHECK(ea > 0 && namespace_live() == 1);
+    Process *b = proc_create("ns-b", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    Thread *tb = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == b) tb = thread_slot(i);
+    CHECK(run_as(tb));
+    i64 *bids = (i64 *)ubuf(b, 4096);
+    const char *nm = "shared";
+    char *bb = (char *)bids;
+    for (int i = 0; i < 7; i++) bb[i] = nm[i];
+    i64 eb = sys6(TWEAK_SYS_NS_OPEN, (u64)(uptr)bb, 6, TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT, 0, 0);
+    CHECK(eb > 0 && obj_of(b, eb) == eo && eo->refs == 2);
+    /* a dies (b is current); the name and object persist via b's handle. */
+    CHECK(thread_current()->proc == b);
+    process_kill(a, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(namespace_live() == 1 && eo->refs == 1 && obj_of(b, eb) == eo);
+    /* b's handle is the last reference: closing it frees the name. */
+    CHECK(run_as(tb));
+    CHECK(sys6(TWEAK_SYS_CLOSE, (u64)eb, 0, 0, 0, 0, 0) == 0 && namespace_live() == 0 && sync_live_events() == 0);
+    reset_world("namespace-shared");
+}
+
+/* Namespace table exhaustion rolls back the just-created object. The 64-entry
+ * table is filled with a mix of types (events 32 + sections 16 + mutexes 16)
+ * so a mutex pool slot is still free: the next create fails in the namespace,
+ * not the object pool, exercising the rollback path. */
+static void test_namespace_full(void) {
+    Process *p = start("ns-full");
+    g_ids = (i64 *)ubuf(p, 4096);
+    CHECK(SYS1(TWEAK_SYS_HANDLE_LIMIT, 256) == HANDLE_SLOTS);
+    i64 h[NAMESPACE_CAP];
+    int made = 0;
+    char nm[8];
+    nm[4] = 0;
+    struct { u64 cls; int n; u64 a0, a1; } plan[] = {
+        {TWEAK_NS_EVENT, 32, 0, 0}, {TWEAK_NS_SECTION, 16, 4096, 0}, {TWEAK_NS_MUTEX, 16, 0, 0}};
+    for (int g = 0; g < 3; g++) {
+        for (int i = 0; i < plan[g].n; i++) {
+            nm[0] = 'f';
+            nm[1] = (char)('A' + g);
+            nm[2] = (char)('a' + i / 26);
+            nm[3] = (char)('a' + i % 26);
+            i64 r = ns_create(p, nm, plan[g].cls, 0, plan[g].a0, plan[g].a1);
+            CHECK(r > 0);
+            if (r > 0) h[made++] = r;
+        }
+    }
+    CHECK(made == NAMESPACE_CAP && namespace_live() == NAMESPACE_CAP);
+    CHECK(sync_live_events() == 32 && section_live_count() == 16 && sync_live_mutexes() == 16);
+    /* A mutex pool slot is free, but the namespace is full: NOMEM, rolled back. */
+    i64 r = ns_create(p, "overflow", TWEAK_NS_MUTEX, 0, 0, 0);
+    CHECK(r == -TWEAK_ERR_NOMEM && sync_live_mutexes() == 16 && namespace_live() == NAMESPACE_CAP);
+    for (int i = 0; i < made; i++) CHECK(SYS1(TWEAK_SYS_CLOSE, h[i]) == 0);
+    CHECK(namespace_live() == 0 && sync_live_events() == 0 && section_live_count() == 0 && sync_live_mutexes() == 0);
+    reset_world("namespace-full");
+}
+
 int main(void) {
     signal(SIGALRM, watchdog);
     alarm(120);
@@ -1016,6 +1163,9 @@ int main(void) {
     test_apc();
     test_apc_bad_stack();
     test_apc_cross();
+    test_namespace();
+    test_namespace_shared();
+    test_namespace_full();
     (void)tick;
     (void)ubuf;
     (void)run_as;

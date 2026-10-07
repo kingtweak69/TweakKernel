@@ -68,7 +68,8 @@ typedef struct KObject {
     u32 type;
     u32 refs;
     u32 ref_max;
-    u32 pad;
+    u16 name_slot; /* 1-based namespace entry, 0 = unnamed (weak back-link) */
+    u16 pad;
     WaitBlock *wait_head;
     WaitBlock *wait_tail;
 } KObject;
@@ -78,6 +79,7 @@ static inline void kobj_init(KObject *o, u32 type, const KObjectOps *ops, u32 re
     o->type = type;
     o->refs = 1;
     o->ref_max = ref_max;
+    o->name_slot = 0;
     o->pad = 0;
     o->wait_head = 0;
     o->wait_tail = 0;
@@ -175,3 +177,25 @@ void mutex_abandon_all(struct Thread *t);
 /* 1 when t owns m at the recursion ceiling (a further acquire must fail). */
 int mutex_at_limit(const KObject *o, const struct Thread *t);
 u32 sync_live_mutexes(void);
+
+/* Named object namespace (M5). A single global, flat, case-sensitive table.
+ * Names are 1..NAME_MAX-1 bytes of printable ASCII (0x21..0x7E), so '\' is a
+ * legal name byte but the namespace is flat (no directory walk): TweakWin
+ * prefixes names itself. A name is a WEAK link: it holds no reference, and
+ * namespace_forget runs from an object's destroy so the entry disappears
+ * exactly when the object does. Lookups are therefore never stale and an id
+ * can never be resurrected. */
+#define NAMESPACE_CAP 64
+#define NAME_MAX 64
+/* Registers o under name (NUL-terminated, already validated) if free. 0 and
+ * the slot, -1 on a full table. */
+int namespace_insert(KObject *o, const char *name);
+/* Live object of exactly `type` registered under name, with a new reference
+ * taken, or 0 (absent, wrong type, or ref ceiling). */
+KObject *namespace_lookup(const char *name, u32 type);
+/* KObject type registered under name, or KOBJ_NONE. Takes no reference. */
+u32 namespace_type_at(const char *name);
+/* Removes o's entry if it has one. Called from destroy. */
+void namespace_forget(KObject *o);
+int namespace_name_ok(const char *name, u64 len);
+u32 namespace_live(void);

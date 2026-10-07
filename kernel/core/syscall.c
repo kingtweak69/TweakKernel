@@ -6,6 +6,7 @@
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/kobject.h"
 #include "tweak/usercopy.h"
 #include "tweak/userva.h"
 
@@ -901,9 +902,165 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
-               TWEAK_FEATURE_APC;
+               TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE;
     }
     return -TWEAK_ERR_INVAL;
+}
+
+/* ------------------------------------------------------------- namespace */
+
+/* Maps an NS class to the handle type and the rights a creator/opener gets.
+ * The rights are the same set the type's own create call grants. */
+static int ns_class(u64 cls, u32 *htype, u32 *rights) {
+    switch (cls) {
+    case TWEAK_NS_EVENT:
+        *htype = HANDLE_EVENT;
+        *rights = HANDLE_RIGHT_WAIT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_QUERY;
+        return 0;
+    case TWEAK_NS_SEMAPHORE:
+        *htype = HANDLE_SEMAPHORE;
+        *rights = HANDLE_RIGHT_WAIT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_QUERY;
+        return 0;
+    case TWEAK_NS_MUTEX:
+        *htype = HANDLE_MUTEX;
+        *rights = HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY;
+        return 0;
+    case TWEAK_NS_SECTION:
+        *htype = HANDLE_SECTION;
+        *rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_EXEC | HANDLE_RIGHT_QUERY;
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+/* Copies and validates a user name into buf (NAME_MAX). */
+static int ns_copy_name(Process *p, u64 ptr, u64 len, char *buf) {
+    if (len == 0 || len >= TWEAK_NAME_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (copy_from_user(p->cr3, buf, ptr, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    buf[len] = 0;
+    if (!namespace_name_ok(buf, len)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    return 0;
+}
+
+/* Handle type to KObject kind, and the byte length publish records (only
+ * sections carry one, as in the M4 SECTION_CREATE path). */
+static u32 htype_to_kobj(u32 htype) {
+    switch (htype) {
+    case HANDLE_EVENT: return KOBJ_EVENT;
+    case HANDLE_SEMAPHORE: return KOBJ_SEMAPHORE;
+    case HANDLE_MUTEX: return KOBJ_MUTEX;
+    case HANDLE_SECTION: return KOBJ_SECTION;
+    default: return KOBJ_NONE;
+    }
+}
+
+static u64 ns_length(const KObject *o, u32 htype) {
+    return htype == HANDLE_SECTION ? (u64)((const Section *)o)->pages * TWEAK_PAGE_SIZE : 0;
+}
+
+/* Creates a fresh object of the class with the two type-specific arguments. */
+static KObject *ns_make(u64 cls, u64 a0, u64 a1, int *err) {
+    *err = -TWEAK_ERR_INVAL;
+    if (cls == TWEAK_NS_EVENT) {
+        if (a0 & ~(u64)(TWEAK_EVENT_MANUAL | TWEAK_EVENT_SIGNALED)) {
+            return 0;
+        }
+        KEvent *e = event_create(a0 & TWEAK_EVENT_MANUAL, a0 & TWEAK_EVENT_SIGNALED);
+        *err = e ? 0 : -TWEAK_ERR_NOMEM;
+        return e ? &e->obj : 0;
+    }
+    if (cls == TWEAK_NS_SEMAPHORE) {
+        if (a1 == 0 || a1 > TWEAK_SEM_MAX || a0 > a1) {
+            return 0;
+        }
+        KSemaphore *s = semaphore_create((u32)a0, (u32)a1);
+        *err = s ? 0 : -TWEAK_ERR_NOMEM;
+        return s ? &s->obj : 0;
+    }
+    if (cls == TWEAK_NS_MUTEX) {
+        if (a0 & ~(u64)TWEAK_MUTEX_OWNED) {
+            return 0;
+        }
+        KMutex *m = mutex_create((a0 & TWEAK_MUTEX_OWNED) ? thread_current() : 0);
+        *err = m ? 0 : -TWEAK_ERR_NOMEM;
+        return m ? &m->obj : 0;
+    }
+    if (cls == TWEAK_NS_SECTION) {
+        if (a1 != 0) {
+            return 0;
+        }
+        Section *sec = section_create(a0, err);
+        return sec ? &sec->obj : 0;
+    }
+    return 0;
+}
+
+static i64 sys_ns_create(Process *p, u64 ptr, u64 len, u64 cls, u64 flags, u64 a0, u64 a1) {
+    u32 htype, rights;
+    if (ns_class(cls, &htype, &rights) != 0 || (flags & ~(u64)TWEAK_NS_OPEN_IF_EXISTS)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[NAME_MAX];
+    int rc = ns_copy_name(p, ptr, len, name);
+    if (rc) {
+        return rc;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    /* Any existing name (of any class) is a collision. With OPEN_IF_EXISTS
+     * and a matching class, open it; otherwise STATE. */
+    u32 present = namespace_type_at(name);
+    if (present != KOBJ_NONE) {
+        if (!(flags & TWEAK_NS_OPEN_IF_EXISTS) || present != htype_to_kobj(htype)) {
+            return -TWEAK_ERR_STATE;
+        }
+        KObject *existing = namespace_lookup(name, present);
+        if (!existing) {
+            return -TWEAK_ERR_STATE;
+        }
+        return publish(p, htype, existing, ns_length(existing, htype), rights);
+    }
+    int err = 0;
+    KObject *o = ns_make(cls, a0, a1, &err);
+    if (!o) {
+        return err;
+    }
+    if (namespace_insert(o, name) < 0) {
+        kobj_unref(o); /* table full: destroy the just-created object */
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, htype, o, ns_length(o, htype), rights);
+}
+
+static i64 sys_ns_open(Process *p, u64 ptr, u64 len, u64 cls, u64 want_rights) {
+    u32 htype, rights;
+    if (ns_class(cls, &htype, &rights) != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (want_rights == 0 || (want_rights & ~(u64)rights)) {
+        return -TWEAK_ERR_PERM;
+    }
+    char name[NAME_MAX];
+    int rc = ns_copy_name(p, ptr, len, name);
+    if (rc) {
+        return rc;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KObject *o = namespace_lookup(name, htype_to_kobj(htype));
+    if (!o) {
+        return -TWEAK_ERR_BADH;
+    }
+    return publish(p, htype, o, ns_length(o, htype), (u32)want_rights);
 }
 
 /* -------------------------------------------------------------- dispatch */
@@ -1235,6 +1392,12 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     case TWEAK_SYS_APC_RETURN:
         ret = sys_apc_return(t, frame, a0);
         restored = ret == 0;
+        break;
+    case TWEAK_SYS_NS_CREATE:
+        ret = sys_ns_create(p, a0, a1, a2, a3, a4, a5);
+        break;
+    case TWEAK_SYS_NS_OPEN:
+        ret = sys_ns_open(p, a0, a1, a2, a3);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;
