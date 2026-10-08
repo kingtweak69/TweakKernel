@@ -1,0 +1,64 @@
+name: TweakKernel CI
+
+on:
+  push:
+    branches:
+      - main
+      - "develop/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 qemu-system-x86 ovmf
+
+      - name: Build kernel and UEFI disk image
+        run: make -j"$(nproc)"
+
+      - name: Run host tests
+        run: make test
+
+      - name: Run sanitizer tests
+        run: make test-sanitize
+
+      - name: Boot in QEMU and require acceptance markers
+        env:
+          QEMU_TIMEOUT: "60"
+        run: make qemu
+
+      - name: Show serial output
+        if: always()
+        run: |
+          ls -lh build/ || true
+          if [ -f build/serial.log ]; then
+            tail -n 200 build/serial.log
+          fi
+
+      - name: Upload boot artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tweakkernel-ci
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            build/kernel.elf
+            build/BOOTX64.EFI
+            build/disk.img
+            build/serial.log
+            build/debugcon.log
