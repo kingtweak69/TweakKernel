@@ -43,6 +43,7 @@ KERNEL_SRCS := \
 	kernel/core/process.c \
 	kernel/core/kobject.c \
 	kernel/core/namespace.c \
+	kernel/core/io.c \
 	kernel/core/vm.c \
 	kernel/core/syscall.c \
 	kernel/core/accept.c \
@@ -169,7 +170,7 @@ test-m3: $(BUILD)/m3-core-tests $(BUILD)/m3-paging-tests
 test: test-m3
 
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -197,7 +198,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(BUILD)/san-m4-host
 
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c

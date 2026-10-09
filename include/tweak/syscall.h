@@ -81,7 +81,16 @@
 #define TWEAK_SYS_APC_RETURN 59u
 #define TWEAK_SYS_NS_CREATE 60u
 #define TWEAK_SYS_NS_OPEN 61u
-#define TWEAK_SYS_COUNT 62u
+#define TWEAK_SYS_FILE_CREATE 62u
+#define TWEAK_SYS_FILE_READ 63u
+#define TWEAK_SYS_FILE_WRITE 64u
+#define TWEAK_SYS_FILE_QUERY 65u
+#define TWEAK_SYS_COMPLETION_CREATE 66u
+#define TWEAK_SYS_COMPLETION_POST 67u
+#define TWEAK_SYS_COMPLETION_GET 68u
+#define TWEAK_SYS_IO_SUBMIT 69u
+#define TWEAK_SYS_IO_CANCEL 70u
+#define TWEAK_SYS_COUNT 71u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -121,6 +130,9 @@
 #define TWEAK_FEATURE_CONTEXT (1u << 14)
 #define TWEAK_FEATURE_APC (1u << 15)
 #define TWEAK_FEATURE_NAMESPACE (1u << 16)
+#define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
+#define TWEAK_FEATURE_FILE (1u << 18)
+#define TWEAK_FEATURE_COMPLETION (1u << 19)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -246,6 +258,10 @@ typedef struct {
 } TweakApcRecord;
 _Static_assert(sizeof(TweakApcRecord) == 208, "TweakApcRecord v1 is 208 bytes");
 
+/* SECTION_CREATE flags. IMAGE enforces W^X per page (for PE images with
+ * disjoint RX .text and RW .data in one section) instead of per object. */
+#define TWEAK_SECTION_IMAGE 1u
+
 /* NS_CREATE/NS_OPEN object classes (match the KOBJ_* kinds that are namable). */
 #define TWEAK_NS_EVENT 4u
 #define TWEAK_NS_SEMAPHORE 5u
@@ -255,5 +271,38 @@ _Static_assert(sizeof(TweakApcRecord) == 208, "TweakApcRecord v1 is 208 bytes");
  * (same class), instead of failing with STATE. */
 #define TWEAK_NS_OPEN_IF_EXISTS 1u
 #define TWEAK_NAME_MAX 64u
+
+/* File handle classes for IO_SUBMIT.op. */
+#define TWEAK_IO_READ 1u
+#define TWEAK_IO_WRITE 2u
+
+typedef struct {            /* FILE_QUERY, 16 bytes */
+    u64 size;
+    u64 capacity;
+} TweakFileInfo;
+_Static_assert(sizeof(TweakFileInfo) == 16, "TweakFileInfo v1 is 16 bytes");
+
+typedef struct {            /* COMPLETION_GET / POST record, 32 bytes */
+    u64 key;
+    i64 status;             /* >= 0 bytes, or negative TWEAK_ERR_* */
+    u64 info;               /* request id for an I/O completion */
+    u64 reserved;
+} TweakIoCompletion;
+_Static_assert(sizeof(TweakIoCompletion) == 32, "TweakIoCompletion v1 is 32 bytes");
+
+typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
+    u32 size;
+    u32 version;
+    u32 op;                 /* TWEAK_IO_READ or TWEAK_IO_WRITE */
+    u32 flags;
+    i64 file;
+    i64 completion;
+    u64 buffer;
+    u64 length;
+    u64 offset;
+    u64 key;
+} TweakIoRequest;
+_Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
+#define TWEAK_IO_REQUEST_VERSION 1u
 
 int tweak_syscall_supported(u64 id);

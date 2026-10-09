@@ -37,8 +37,14 @@ typedef struct Section {
     u32 pages;
     u32 writable_views; /* views mapped with WRITE, across all processes */
     u32 exec_views;     /* views mapped with EXEC, across all processes */
-    u32 pad;
+    u8 image;           /* image section: W^X enforced per page, not per object */
+    u8 pad[3];
     u64 *frames;
+    /* Image sections only: per-page counts of writable and executable views
+     * across all processes, so disjoint page ranges may be RW and RX at once
+     * while no single page is ever both. NULL for ordinary sections. */
+    u32 *wpage;
+    u32 *xpage;
 } Section;
 
 typedef struct {
@@ -73,6 +79,7 @@ int vm_unmap_section(VmSpace *vm, u64 base);
  * table. Private frames are left to arch_user_as_destroy. */
 void vm_teardown(VmSpace *vm);
 
-Section *section_create(u64 size, int *err);
+/* image != 0 creates an image section (per-page W^X; see above). */
+Section *section_create(u64 size, int image, int *err);
 u32 section_live_count(void);
 u64 section_live_pages(void);

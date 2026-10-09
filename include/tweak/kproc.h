@@ -3,6 +3,7 @@
 #include "tweak/arch.h"
 #include "tweak/frame.h"
 #include "tweak/handle.h"
+#include "tweak/io.h"
 #include "tweak/kobject.h"
 #include "tweak/port.h"
 #include "tweak/sched.h"
@@ -40,7 +41,7 @@ typedef struct {
 #define TWEAK_TID_MAX 0x7FFFFFFFULL
 
 enum { PSTATE_FREE = 0, PSTATE_LIVE = 1, PSTATE_DYING = 2, PSTATE_DEAD = 3 };
-enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4 };
+enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4, WK_COMPLETION = 5 };
 
 typedef struct {
     u8 kind;
@@ -149,6 +150,8 @@ void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks);
 int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int alertable,
                  int *blocked);
 int wait_recv(Thread *t, InterruptFrame *frame, int port, u64 user, u32 len);
+/* Blocks on a completion queue; dequeues one record to user at wake time. */
+int wait_completion(Thread *t, InterruptFrame *frame, KCompletion *c, u64 user);
 int wait_child(Thread *t, InterruptFrame *frame, Process *child, i64 handle);
 
 InterruptFrame *sched_switch(InterruptFrame *frame, int keep_ready);

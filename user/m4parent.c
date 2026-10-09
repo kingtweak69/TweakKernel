@@ -490,7 +490,7 @@ static void test_exceptions(void) {
 static void test_section(void) {
     CHECK(tweak_section_create(0, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_section_create((4UL << 20) + 1, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_section_create(4096, 1) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_section_create(4096, 2) == -TWEAK_ERR_INVAL); /* bit 0 is IMAGE since M5 */
     long sec = tweak_section_create(8192, 0);
     CHECK(sec > 0);
     long rw = tweak_section_map(sec, 0, RW, 0, 0);

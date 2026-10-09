@@ -7,6 +7,7 @@
 #include "tweak/accept.h"
 #include "tweak/arch.h"
 #include "tweak/heap.h"
+#include "tweak/io.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/pmm.h"
@@ -34,6 +35,9 @@ static int passed, failed;
         }                                                                                                              \
     } while (0)
 
+#define RW (TWEAK_PROT_READ | TWEAK_PROT_WRITE)
+#define RX (TWEAK_PROT_READ | TWEAK_PROT_EXEC)
+#define RO TWEAK_PROT_READ
 #define ENTRY 0x400000ULL
 #define STACK 0x7FF000ULL
 #define INF TWEAK_WAIT_INFINITE
@@ -130,8 +134,8 @@ static void reset_world(const char *label) {
     }
     int clean = proc_records_live() == 0 && thread_records_live() == 0 && sync_live_events() == 0 &&
                 sync_live_semaphores() == 0 && section_live_count() == 0 && port_live_count() == 0 &&
-                sync_live_mutexes() == 0 && namespace_live() == 0 && sim_live == g_baseline_frames &&
-                !accept_page_leak();
+                sync_live_mutexes() == 0 && namespace_live() == 0 && file_live_count() == 0 &&
+                completion_live_count() == 0 && sim_live == g_baseline_frames && !accept_page_leak();
     if (!clean) {
         printf("reset %s: procs=%u threads=%u ev=%u sem=%u sec=%u ports=%u frames=%ld/%ld\n", label,
                proc_records_live(), thread_records_live(), sync_live_events(), sync_live_semaphores(),
@@ -1167,6 +1171,239 @@ static void test_namespace_full(void) {
     reset_world("namespace-full");
 }
 
+/* ------------------------------------------------------- image sections */
+
+static void test_image_section(void) {
+    Process *p = start("img");
+    /* 4 pages: page 0 = .text (RX), page 1 = .rdata (R), pages 2-3 = .data (RW). */
+    i64 sec = SYS2(TWEAK_SYS_SECTION_CREATE, 4 * 4096, TWEAK_SECTION_IMAGE);
+    CHECK(sec > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, sec) >> 32) == HANDLE_SECTION);
+    HandleEnt se;
+    handle_get(&p->handles, sec, &se);
+    Section *s = (Section *)se.obj;
+    CHECK(s->image == 1 && s->wpage && s->xpage);
+    /* Disjoint ranges may be RX and RW at once (what an ordinary section forbids). */
+    i64 text = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RX, 0, 4096, 0);
+    i64 rdata = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RO, 4096, 4096, 0);
+    i64 data = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RW, 2 * 4096, 2 * 4096, 0);
+    CHECK(text > 0 && rdata > 0 && data > 0);
+    CHECK(s->exec_views == 1 && s->writable_views == 1);
+    CHECK(s->xpage[0] == 1 && s->wpage[0] == 0 && s->wpage[2] == 1 && s->wpage[3] == 1 && s->xpage[2] == 0);
+    /* But the SAME page can never be both: RW over the text page is refused. */
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RW, 0, 4096, 0) == -TWEAK_ERR_STATE);
+    /* and RX over a data page is refused. */
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RX, 2 * 4096, 4096, 0) == -TWEAK_ERR_STATE);
+    /* A second RX view of the text page is fine (shared read-only/exec frame). */
+    i64 text2 = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RX, 0, 4096, 0);
+    CHECK(text2 > 0 && s->xpage[0] == 2);
+    /* Data can be written and read back through its RW view; same frame as a
+     * later RO view once the RW view is gone. */
+    u8 *dp = upage(p, (u64)data);
+    CHECK(dp != 0);
+    dp[0] = 0xEE;
+    CHECK(SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)data) == 0 && s->wpage[2] == 0 && s->wpage[3] == 0);
+    i64 dro = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RO, 2 * 4096, 4096, 0);
+    CHECK(dro > 0 && upage(p, (u64)dro)[0] == 0xEE); /* same frame, data preserved */
+    /* Now that the data page has no writable view, mapping it RX is allowed. */
+    i64 dx = sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RX, 2 * 4096, 4096, 0);
+    CHECK(dx > 0 && s->xpage[2] == 1);
+    CHECK(SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)text) == 0 && SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)text2) == 0);
+    CHECK(SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)rdata) == 0 && SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)dro) == 0);
+    CHECK(SYS1(TWEAK_SYS_SECTION_UNMAP, (u64)dx) == 0);
+    CHECK(s->exec_views == 0 && s->writable_views == 0);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, sec) == 0 && section_live_count() == 0);
+    reset_world("image-section");
+}
+
+/* ------------------------------------------------------------- files */
+
+static void test_files(void) {
+    Process *p = start("files");
+    u8 *buf = ubuf(p, 8192);
+    CHECK(SYS2(TWEAK_SYS_FILE_CREATE, 0, 0) == -TWEAK_ERR_INVAL);                 /* cap 0 */
+    CHECK(SYS2(TWEAK_SYS_FILE_CREATE, 10, 4) == -TWEAK_ERR_INVAL);                /* initial > cap */
+    CHECK(SYS2(TWEAK_SYS_FILE_CREATE, 0, FILE_MAX_BYTES + 1) == -TWEAK_ERR_INVAL);
+    i64 f = SYS2(TWEAK_SYS_FILE_CREATE, 0, 65536);
+    CHECK(f > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, f) >> 32) == HANDLE_FILE && file_live_count() == 1);
+    TweakFileInfo *info = (TweakFileInfo *)buf;
+    CHECK(SYS2(TWEAK_SYS_FILE_QUERY, f, info) == 0 && info->size == 0 && info->capacity == 65536);
+    /* Write grows the size; read clamps to it. */
+    for (int i = 0; i < 256; i++) buf[4096 + i] = (u8)i;
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, f, buf + 4096, 256, 0) == 256);
+    CHECK(SYS2(TWEAK_SYS_FILE_QUERY, f, info) == 0 && info->size == 256);
+    memset(buf, 0, 512);
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, f, buf, 512, 0) == 256); /* clamped to size */
+    int same = 1;
+    for (int i = 0; i < 256; i++) same &= buf[i] == (u8)i;
+    CHECK(same);
+    /* Read at an offset; read past EOF returns 0. */
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, f, buf, 16, 100) == 16 && buf[0] == 100);
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, f, buf, 16, 256) == 0 && SYS4(TWEAK_SYS_FILE_READ, f, buf, 16, 999) == 0);
+    /* Sparse write at an offset leaves the gap zero. */
+    buf[0] = 0xAB;
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, f, buf, 1, 4096) == 1);
+    CHECK(SYS2(TWEAK_SYS_FILE_QUERY, f, info) == 0 && info->size == 4097);
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, f, buf, 1, 300) == 1 && buf[0] == 0);
+    /* Capacity enforced. */
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, f, buf, 1, 65536) == -TWEAK_ERR_NOMEM);
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, f, buf, 100, 65500) == -TWEAK_ERR_NOMEM);
+    /* Bad user pointers. */
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, f, TWEAK_KERNEL_VMA, 16, 0) == -TWEAK_ERR_FAULT);
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, f, TWEAK_KERNEL_VMA, 16, 0) == -TWEAK_ERR_FAULT);
+    /* Rights: a READ-only duplicate cannot write; QUERY needed for query. */
+    i64 ro = dup_rights(f, HANDLE_RIGHT_READ);
+    CHECK(ro > 0 && SYS4(TWEAK_SYS_FILE_WRITE, ro, buf, 1, 0) == -TWEAK_ERR_PERM);
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, ro, buf, 1, 0) == 1);
+    CHECK(SYS2(TWEAK_SYS_FILE_QUERY, ro, info) == -TWEAK_ERR_PERM);
+    /* Wrong handle type. */
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    CHECK(SYS4(TWEAK_SYS_FILE_READ, ev, buf, 1, 0) == -TWEAK_ERR_BADH);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ev) == 0);
+    /* Close releases the file. */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ro) == 0 && file_live_count() == 1);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, f) == 0 && file_live_count() == 0);
+    reset_world("files");
+}
+
+/* ---------------------------------------------------- completion queues */
+
+static void test_completion(void) {
+    Process *p = start("iocp");
+    g_ids = (i64 *)ubuf(p, 4096);
+    TweakIoCompletion *rec = (TweakIoCompletion *)ubuf(p, 4096);
+    i64 c = SYS0(TWEAK_SYS_COMPLETION_CREATE);
+    CHECK(c > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, c) >> 32) == HANDLE_COMPLETION && completion_live_count() == 1);
+    /* Empty, non-blocking. */
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == TWEAK_WAIT_TIMEOUT);
+    /* Post then get. */
+    CHECK(sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 0xAA, 7, 0x99, 0, 0) == 0);
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0 && rec->key == 0xAA && rec->status == 7 && rec->info == 0x99);
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == TWEAK_WAIT_TIMEOUT);
+    /* FIFO order. */
+    for (int i = 0; i < 5; i++) CHECK(sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 100 + i, i, 0, 0, 0) == 0);
+    for (int i = 0; i < 5; i++) {
+        CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0 && rec->key == (u64)(100 + i));
+    }
+    /* Queue full. */
+    int posted = 0;
+    while (sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, posted, 0, 0, 0, 0) == 0) posted++;
+    CHECK(posted == COMPLETION_Q && sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 0, 0, 0, 0, 0) == -TWEAK_ERR_AGAIN);
+    for (int i = 0; i < posted; i++) CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0);
+    /* Rights. */
+    i64 waitonly = dup_rights(c, HANDLE_RIGHT_WAIT);
+    CHECK(waitonly > 0 && sys6(TWEAK_SYS_COMPLETION_POST, (u64)waitonly, 0, 0, 0, 0, 0) == -TWEAK_ERR_PERM);
+    i64 postonly = dup_rights(c, HANDLE_RIGHT_SIGNAL);
+    CHECK(postonly > 0 && SYS3(TWEAK_SYS_COMPLETION_GET, postonly, rec, 0) == -TWEAK_ERR_PERM);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, waitonly) == 0 && SYS1(TWEAK_SYS_CLOSE, postonly) == 0);
+    /* Bad user record pointer. */
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, TWEAK_KERNEL_VMA, 0) == -TWEAK_ERR_FAULT);
+    /* Blocking get: a waiter wakes when a record is posted, and the record is
+     * delivered to its buffer. */
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    i64 wc = dup_rights(c, HANDLE_RIGHT_WAIT);
+    u8 *wrec = ubuf(p, 4096);
+    CHECK(run_as(w));
+    /* The worker blocks in GET; a post from t0 wakes it and its buffer
+     * receives the dequeued record. */
+    {
+        InterruptFrame *wf = w->frame;
+        wf->rax = TWEAK_SYS_COMPLETION_GET;
+        wf->rdi = (u64)wc;
+        wf->rsi = (u64)(uptr)wrec;
+        wf->rdx = INF;
+        wf->r10 = 0;
+        wf->r8 = 0;
+        wf->r9 = 0;
+        syscall_dispatch(wf);
+        CHECK(w->state == PROC_BLOCKED && obj_of(p, c)->wait_head != 0);
+    }
+    CHECK(run_as(me()));
+    CHECK(sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 0x1234, 55, 0x77, 0, 0) == 0);
+    CHECK(w->state == PROC_READY && w->frame->rax == 0 && completion_live_count() == 1);
+    CHECK(run_as(w)); /* delivers the pending copy */
+    TweakIoCompletion *got = (TweakIoCompletion *)wrec;
+    CHECK(got->key == 0x1234 && got->status == 55 && got->info == 0x77);
+    CHECK(obj_of(p, c)->wait_head == 0);
+    /* Readiness through WAIT_ONE (level-triggered, non-consuming like a port). */
+    CHECK(run_as(me()));
+    CHECK(sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 1, 1, 1, 0, 0) == 0);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, wc, 0) == 0);          /* ready */
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0); /* WAIT did not consume */
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, wc, 0) == TWEAK_WAIT_TIMEOUT);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, wc) == 0);
+    reset_world("completion");
+}
+
+/* ------------------------------------------- async submit + completion */
+
+static void test_io_submit(void) {
+    Process *p = start("submit");
+    g_ids = (i64 *)ubuf(p, 4096);
+    u8 *buf = ubuf(p, 8192);
+    TweakIoCompletion *rec = (TweakIoCompletion *)ubuf(p, 4096);
+    i64 f = SYS2(TWEAK_SYS_FILE_CREATE, 0, 65536);
+    i64 c = SYS0(TWEAK_SYS_COMPLETION_CREATE);
+    TweakIoRequest *r = (TweakIoRequest *)ubuf(p, 4096);
+    memset(r, 0, sizeof(*r));
+    r->size = sizeof(*r);
+    r->version = TWEAK_IO_REQUEST_VERSION;
+    r->op = TWEAK_IO_WRITE;
+    r->file = f;
+    r->completion = c;
+    r->buffer = (u64)(uptr)buf;
+    r->length = 200;
+    r->offset = 0;
+    r->key = 0xF00D;
+    for (int i = 0; i < 200; i++) buf[i] = (u8)(i + 1);
+    i64 rid = SYS1(TWEAK_SYS_IO_SUBMIT, r);
+    CHECK(rid > 0);
+    /* The write completed and posted a record carrying the key and byte count. */
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0 && rec->key == 0xF00D && rec->status == 200 &&
+          rec->info == (u64)rid);
+    /* Read it back through a second submit. */
+    memset(buf + 4096, 0, 200);
+    r->op = TWEAK_IO_READ;
+    r->buffer = (u64)(uptr)(buf + 4096);
+    r->length = 200;
+    r->key = 0xBEEF;
+    i64 rid2 = SYS1(TWEAK_SYS_IO_SUBMIT, r);
+    CHECK(rid2 > (i64)rid);
+    CHECK(SYS3(TWEAK_SYS_COMPLETION_GET, c, rec, 0) == 0 && rec->key == 0xBEEF && rec->status == 200);
+    int same = 1;
+    for (int i = 0; i < 200; i++) same &= buf[4096 + i] == (u8)(i + 1);
+    CHECK(same);
+    /* Validation: bad version/size/op/flags. */
+    r->version = 2;
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_INVAL);
+    r->version = 1;
+    r->op = 99;
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_INVAL);
+    r->op = TWEAK_IO_READ;
+    r->flags = 1;
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_INVAL);
+    r->flags = 0;
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, TWEAK_KERNEL_VMA) == -TWEAK_ERR_FAULT);
+    /* Wrong handle types and missing rights. */
+    r->file = c; /* not a file */
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_BADH);
+    r->file = f;
+    r->completion = f; /* not a completion */
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_BADH);
+    r->completion = c;
+    i64 rof = dup_rights(f, HANDLE_RIGHT_READ);
+    r->op = TWEAK_IO_WRITE;
+    r->file = rof;
+    CHECK(SYS1(TWEAK_SYS_IO_SUBMIT, r) == -TWEAK_ERR_PERM); /* no WRITE right */
+    r->file = f;
+    r->op = TWEAK_IO_READ;
+    /* Cancel is groundwork: a synchronous backend has nothing to cancel. */
+    CHECK(SYS2(TWEAK_SYS_IO_CANCEL, c, rid) == -TWEAK_ERR_STATE);
+    CHECK(SYS2(TWEAK_SYS_IO_CANCEL, f, rid) == -TWEAK_ERR_BADH);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, f) == 0 && SYS1(TWEAK_SYS_CLOSE, rof) == 0 && SYS1(TWEAK_SYS_CLOSE, c) == 0);
+    reset_world("io-submit");
+}
+
 int main(void) {
     signal(SIGALRM, watchdog);
     alarm(120);
@@ -1202,6 +1439,10 @@ int main(void) {
     test_namespace();
     test_namespace_shared();
     test_namespace_full();
+    test_image_section();
+    test_files();
+    test_completion();
+    test_io_submit();
     (void)tick;
     (void)ubuf;
     (void)run_as;

@@ -394,12 +394,18 @@ static void section_destroy(KObject *o) {
     }
     g_section_pages -= s->pages;
     kfree(s->frames);
+    if (s->wpage) {
+        kfree(s->wpage);
+    }
+    if (s->xpage) {
+        kfree(s->xpage);
+    }
     tweak_memset(s, 0, sizeof(*s));
 }
 
 static const KObjectOps g_section_ops = {section_destroy, 0, 0};
 
-Section *section_create(u64 size, int *err) {
+Section *section_create(u64 size, int image, int *err) {
     if (size == 0 || size > SECTION_MAX_BYTES) {
         *err = -TWEAK_ERR_INVAL;
         return 0;
@@ -416,7 +422,12 @@ Section *section_create(u64 size, int *err) {
         return 0;
     }
     u64 *frames = kmalloc((u64)pages * sizeof(u64));
-    if (!frames) {
+    u32 *wpage = image ? kmalloc((u64)pages * sizeof(u32)) : 0;
+    u32 *xpage = image ? kmalloc((u64)pages * sizeof(u32)) : 0;
+    if (!frames || (image && (!wpage || !xpage))) {
+        kfree(frames);
+        kfree(wpage);
+        kfree(xpage);
         return 0;
     }
     for (u32 i = 0; i < pages; i++) {
@@ -426,14 +437,23 @@ Section *section_create(u64 size, int *err) {
                 pmm_free(frames[j]);
             }
             kfree(frames);
+            kfree(wpage);
+            kfree(xpage);
             return 0;
         }
         tweak_memset(arch_page_pointer(frames[i], 1), 0, PAGE);
     }
     tweak_memset(s, 0, sizeof(*s));
+    if (image) {
+        tweak_memset(wpage, 0, (u64)pages * sizeof(u32));
+        tweak_memset(xpage, 0, (u64)pages * sizeof(u32));
+    }
     kobj_init(&s->obj, KOBJ_SECTION, &g_section_ops, KOBJ_REF_MAX);
     s->pages = pages;
     s->frames = frames;
+    s->image = (u8)(image != 0);
+    s->wpage = wpage;
+    s->xpage = xpage;
     g_section_pages += pages;
     *err = 0;
     return s;
@@ -464,10 +484,24 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
     if (base && range_ok(base, &size, SECTION_MAX_BYTES)) {
         return -TWEAK_ERR_INVAL;
     }
-    /* Object-level W^X: no frame is ever writable through one view while
-     * executable through another, in any process. */
-    if (((prot & TWEAK_PROT_WRITE) && s->exec_views) || ((prot & TWEAK_PROT_EXEC) && s->writable_views)) {
-        return -TWEAK_ERR_STATE;
+    u32 n = (u32)(size / PAGE);
+    u32 first = (u32)(offset / PAGE);
+    if (s->image) {
+        /* Per-page W^X: a page may be writable in one view and executable in
+         * another only if never both. Disjoint ranges (an image's RW data and
+         * RX text) coexist. */
+        for (u32 i = 0; i < n; i++) {
+            if (((prot & TWEAK_PROT_WRITE) && s->xpage[first + i]) ||
+                ((prot & TWEAK_PROT_EXEC) && s->wpage[first + i])) {
+                return -TWEAK_ERR_STATE;
+            }
+        }
+    } else {
+        /* Object-level W^X: no frame is ever writable through one view while
+         * executable through another, in any process. */
+        if (((prot & TWEAK_PROT_WRITE) && s->exec_views) || ((prot & TWEAK_PROT_EXEC) && s->writable_views)) {
+            return -TWEAK_ERR_STATE;
+        }
     }
     u64 at = 0;
     int rc = place(vm, base, size, &at);
@@ -477,8 +511,6 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
     if (kobj_ref(&s->obj)) {
         return -TWEAK_ERR_NOMEM;
     }
-    u32 n = (u32)(size / PAGE);
-    u32 first = (u32)(offset / PAGE);
     for (u32 i = 0; i < n; i++) {
         arch_user_charge(vm->pages);
         int bad = arch_user_map4k(vm->root, at + (u64)i * PAGE, s->frames[first + i], flags);
@@ -497,17 +529,32 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
     }
     s->writable_views += (prot & TWEAK_PROT_WRITE) != 0;
     s->exec_views += (prot & TWEAK_PROT_EXEC) != 0;
+    if (s->image) {
+        for (u32 i = 0; i < n; i++) {
+            s->wpage[first + i] += (prot & TWEAK_PROT_WRITE) != 0;
+            s->xpage[first + i] += (prot & TWEAK_PROT_EXEC) != 0;
+        }
+    }
     *out = at;
     return 0;
 }
 
 static void drop_view(VmSpace *vm, int i) {
     VmRegion r = vm->r[i];
+    Section *s = r.section;
     unmap_view(vm, r.base, (u32)(r.size / PAGE));
     remove_at(vm, i);
-    r.section->writable_views -= (r.prot & TWEAK_PROT_WRITE) != 0;
-    r.section->exec_views -= (r.prot & TWEAK_PROT_EXEC) != 0;
-    kobj_unref(&r.section->obj);
+    s->writable_views -= (r.prot & TWEAK_PROT_WRITE) != 0;
+    s->exec_views -= (r.prot & TWEAK_PROT_EXEC) != 0;
+    if (s->image) {
+        u32 n = (u32)(r.size / PAGE);
+        u32 first = (u32)(r.offset / PAGE);
+        for (u32 k = 0; k < n; k++) {
+            s->wpage[first + k] -= (r.prot & TWEAK_PROT_WRITE) != 0;
+            s->xpage[first + k] -= (r.prot & TWEAK_PROT_EXEC) != 0;
+        }
+    }
+    kobj_unref(&s->obj);
 }
 
 int vm_unmap_section(VmSpace *vm, u64 base) {

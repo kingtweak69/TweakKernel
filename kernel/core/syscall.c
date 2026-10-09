@@ -6,6 +6,7 @@
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/io.h"
 #include "tweak/kobject.h"
 #include "tweak/usercopy.h"
 #include "tweak/userva.h"
@@ -505,6 +506,7 @@ static int waitable(Process *p, i64 id, KObject **out) {
     case HANDLE_EVENT:
     case HANDLE_SEMAPHORE:
     case HANDLE_MUTEX:
+    case HANDLE_COMPLETION:
         break;
     case HANDLE_PORT:
         need = HANDLE_RIGHT_RECV;
@@ -619,14 +621,14 @@ static i64 sys_mutex_release(Thread *t, i64 id) {
 /* ------------------------------------------------------------- sections */
 
 static i64 sys_section_create(Process *p, u64 size, u64 flags) {
-    if (flags != 0) {
+    if (flags & ~(u64)TWEAK_SECTION_IMAGE) {
         return -TWEAK_ERR_INVAL;
     }
     if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     int err = 0;
-    Section *s = section_create(size, &err);
+    Section *s = section_create(size, (flags & TWEAK_SECTION_IMAGE) != 0, &err);
     if (!s) {
         return err;
     }
@@ -902,7 +904,8 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
-               TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE;
+               TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
+               TWEAK_FEATURE_COMPLETION;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -996,7 +999,7 @@ static KObject *ns_make(u64 cls, u64 a0, u64 a1, int *err) {
         if (a1 != 0) {
             return 0;
         }
-        Section *sec = section_create(a0, err);
+        Section *sec = section_create(a0, 0, err);
         return sec ? &sec->obj : 0;
     }
     return 0;
@@ -1061,6 +1064,163 @@ static i64 sys_ns_open(Process *p, u64 ptr, u64 len, u64 cls, u64 want_rights) {
         return -TWEAK_ERR_BADH;
     }
     return publish(p, htype, o, ns_length(o, htype), (u32)want_rights);
+}
+
+/* --------------------------------------------------------------- I/O */
+
+static KFile *file_of(const HandleEnt *e) {
+    return (KFile *)(uptr)((u8 *)e->obj - __builtin_offsetof(KFile, obj));
+}
+static KCompletion *comp_of(const HandleEnt *e) {
+    return (KCompletion *)(uptr)((u8 *)e->obj - __builtin_offsetof(KCompletion, obj));
+}
+
+static i64 sys_file_create(Process *p, u64 initial, u64 cap) {
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    KFile *f = file_create(initial, cap, &err);
+    if (!f) {
+        return err;
+    }
+    return publish(p, HANDLE_FILE, &f->obj, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_file_rw(Process *p, i64 id, u64 user, u64 len, u64 offset, int write) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, write ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ, &e);
+    if (rc) {
+        return rc;
+    }
+    if (len && user_span_ok(user, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    return write ? file_write(file_of(&e), p->cr3, user, len, offset)
+                 : file_read(file_of(&e), p->cr3, user, len, offset);
+}
+
+static i64 sys_file_query(Process *p, i64 id, u64 ptr) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, HANDLE_RIGHT_QUERY, &e);
+    if (rc) {
+        return rc;
+    }
+    TweakFileInfo info;
+    file_info(file_of(&e), &info.size, &info.capacity);
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_completion_create(Process *p) {
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    KCompletion *c = completion_create(&err);
+    if (!c) {
+        return err;
+    }
+    return publish(p, HANDLE_COMPLETION, &c->obj, 0,
+                   HANDLE_RIGHT_WAIT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_completion_post(Process *p, i64 id, u64 key, i64 status, u64 info) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_COMPLETION, HANDLE_RIGHT_SIGNAL, &e);
+    if (rc) {
+        return rc;
+    }
+    return completion_post(comp_of(&e), key, status, info) ? -TWEAK_ERR_AGAIN : 0;
+}
+
+static i64 sys_completion_get(Thread *t, InterruptFrame *frame, i64 id, u64 ptr, u64 timeout, int *blocked) {
+    Process *p = t->proc;
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_COMPLETION, HANDLE_RIGHT_WAIT, &e);
+    if (rc) {
+        return rc;
+    }
+    if (user_span_ok(ptr, sizeof(TweakIoCompletion)) != 0 ||
+        arch_user_accessible(p->cr3, ptr, sizeof(TweakIoCompletion), 1) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    KCompletion *c = comp_of(&e);
+    IoCompletion rec;
+    if (completion_dequeue(c, &rec) == 0) {
+        return copy_to_user(p->cr3, ptr, &rec, sizeof(rec)) ? -TWEAK_ERR_FAULT : 0;
+    }
+    if (timeout == 0) {
+        return TWEAK_WAIT_TIMEOUT;
+    }
+    rc = wait_completion(t, frame, c, ptr);
+    if (rc) {
+        return rc;
+    }
+    /* A finite timeout uses the generic wait timer. */
+    if (timeout != TWEAK_WAIT_INFINITE) {
+        t->wait.has_timeout = 1;
+        t->wait.start = timer_ticks();
+        t->wait.ticks = timeout;
+    }
+    *blocked = 1;
+    return 0;
+}
+
+/* Synchronous RAM I/O presented as an asynchronous submit: the transfer
+ * runs now and a completion record is posted. A future latency-bearing
+ * backend would queue the request and post on completion; the request id
+ * and the cancel entry point are that groundwork. */
+static u64 g_io_request_id = 1;
+
+static i64 sys_io_submit(Process *p, u64 reqptr) {
+    TweakIoRequest r;
+    if (copy_from_user(p->cr3, &r, reqptr, sizeof(r)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (r.size != sizeof(r) || r.version != TWEAK_IO_REQUEST_VERSION || r.flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (r.op != TWEAK_IO_READ && r.op != TWEAK_IO_WRITE) {
+        return -TWEAK_ERR_INVAL;
+    }
+    HandleEnt fe, ce;
+    int rc = lookup(p, r.file, HANDLE_FILE, r.op == TWEAK_IO_WRITE ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ, &fe);
+    if (rc) {
+        return rc;
+    }
+    rc = lookup(p, r.completion, HANDLE_COMPLETION, HANDLE_RIGHT_SIGNAL, &ce);
+    if (rc) {
+        return rc;
+    }
+    if (r.length && user_span_ok(r.buffer, r.length) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    KCompletion *c = comp_of(&ce);
+    /* Reserve the completion slot before doing the work so a successful
+     * transfer can always report (no lost completion). */
+    if (c->count >= COMPLETION_Q) {
+        return -TWEAK_ERR_AGAIN;
+    }
+    u64 rid = g_io_request_id++;
+    i64 status = r.op == TWEAK_IO_WRITE ? file_write(file_of(&fe), p->cr3, r.buffer, r.length, r.offset)
+                                        : file_read(file_of(&fe), p->cr3, r.buffer, r.length, r.offset);
+    if (completion_post(c, r.key, status, rid) != 0) {
+        panic("reserved completion slot vanished");
+    }
+    return (i64)rid;
+}
+
+static i64 sys_io_cancel(Process *p, i64 id, u64 request_id) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_COMPLETION, HANDLE_RIGHT_SIGNAL, &e);
+    if (rc) {
+        return rc;
+    }
+    (void)request_id;
+    /* The only backend completes synchronously, so a submitted request is
+     * always already complete: nothing is cancellable. The entry point is
+     * the groundwork for a latency-bearing backend. */
+    return -TWEAK_ERR_STATE;
 }
 
 /* -------------------------------------------------------------- dispatch */
@@ -1398,6 +1558,33 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_NS_OPEN:
         ret = sys_ns_open(p, a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FILE_CREATE:
+        ret = sys_file_create(p, a0, a1);
+        break;
+    case TWEAK_SYS_FILE_READ:
+        ret = sys_file_rw(p, (i64)a0, a1, a2, a3, 0);
+        break;
+    case TWEAK_SYS_FILE_WRITE:
+        ret = sys_file_rw(p, (i64)a0, a1, a2, a3, 1);
+        break;
+    case TWEAK_SYS_FILE_QUERY:
+        ret = sys_file_query(p, (i64)a0, a1);
+        break;
+    case TWEAK_SYS_COMPLETION_CREATE:
+        ret = sys_completion_create(p);
+        break;
+    case TWEAK_SYS_COMPLETION_POST:
+        ret = sys_completion_post(p, (i64)a0, a1, (i64)a2, a3);
+        break;
+    case TWEAK_SYS_COMPLETION_GET:
+        ret = sys_completion_get(t, frame, (i64)a0, a1, a2, &blocked);
+        break;
+    case TWEAK_SYS_IO_SUBMIT:
+        ret = sys_io_submit(p, a0);
+        break;
+    case TWEAK_SYS_IO_CANCEL:
+        ret = sys_io_cancel(p, (i64)a0, a1);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

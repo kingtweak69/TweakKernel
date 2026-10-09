@@ -4,6 +4,7 @@
 #include "tweak/arch.h"
 #include "tweak/console.h"
 #include "tweak/heap.h"
+#include "tweak/io.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
@@ -289,6 +290,16 @@ int kwait_offer(Thread *t, WaitBlock *b) {
         t->pending_len = n;
         t->pending_copy = 1;
         result = n;
+    } else if (w->kind == WK_COMPLETION) {
+        IoCompletion rec;
+        if (completion_dequeue((KCompletion *)b->obj, &rec) != 0) {
+            panic("signaled completion queue was empty");
+        }
+        tweak_memcpy(t->kbuf, &rec, sizeof(rec));
+        t->pending_user = w->user;
+        t->pending_len = sizeof(rec);
+        t->pending_copy = 1;
+        result = 0;
     } else if (w->kind == WK_CHILD) {
         Process *c = (Process *)b->obj;
         result = (u64)c->exit_status;
@@ -429,6 +440,19 @@ int wait_recv(Thread *t, InterruptFrame *frame, int port, u64 user, u32 len) {
     t->wait.user = user;
     t->wait.len = len;
     int rc = wait_one_object(t, frame, o, WK_RECV, "recv");
+    if (rc) {
+        wait_reset(t);
+    }
+    return rc;
+}
+
+int wait_completion(Thread *t, InterruptFrame *frame, KCompletion *c, u64 user) {
+    if (!c) {
+        return -TWEAK_ERR_BADH;
+    }
+    wait_reset(t);
+    t->wait.user = user;
+    int rc = wait_one_object(t, frame, &c->obj, WK_COMPLETION, "completion");
     if (rc) {
         wait_reset(t);
     }
