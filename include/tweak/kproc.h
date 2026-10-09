@@ -82,8 +82,8 @@ typedef struct Process {
     VmSpace vm;
 } Process;
 
-typedef struct Thread {
-    u8 fpu[ARCH_FPU_BYTES] TWEAK_ALIGN(16); /* FXSAVE image, first for alignment */
+typedef struct TWEAK_ALIGN(64) Thread {
+    u8 fpu[ARCH_FPU_BYTES] TWEAK_ALIGN(64); /* FXSAVE/XSAVE image, first and 64-aligned */
     KObject obj; /* signaled when DEAD */
     u64 tid;
     u8 state;

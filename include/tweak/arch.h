@@ -67,10 +67,18 @@ void arch_enter_user(struct InterruptFrame *frame) TWEAK_NORETURN;
  * never touches x87/SSE, so user FP state stays live in the CPU while in the
  * kernel and is switched eagerly between threads with FXSAVE/FXRSTOR.
  * arch_fpu_init returns -1 when the CPU lacks FPU/FXSR/SSE/SSE2. */
-#define ARCH_FPU_BYTES 512u
+/* Per-thread extended-state area. Big enough for the XSAVE area of
+ * x87+SSE+AVX (legacy 512 + header 64 + AVX 256 = 832), 64-byte aligned for
+ * XSAVE. FXSAVE uses only the first 512 bytes. */
+#define ARCH_FPU_BYTES 1024u
 int arch_fpu_init(void);
 void arch_fpu_save(void *area);
 void arch_fpu_restore(const void *area);
+/* XCR0 components enabled for user state (TWEAK_XSTATE_*): x87|SSE always,
+ * +AVX when the CPU has XSAVE and AVX. 0 before arch_fpu_init. */
+u64 arch_fpu_xfeatures(void);
+void arch_fpu_get_ymm_hi(const void *area, u8 *out256);
+void arch_fpu_set_ymm_hi(void *area, const u8 *in256);
 /* User FS base and user GS base. While in the kernel the user GS base lives
  * in IA32_KERNEL_GS_BASE (every kernel entry from ring 3 executes SWAPGS). */
 void arch_tls_load(u64 fs_base, u64 gs_base);
@@ -84,20 +92,19 @@ int arch_fpu_import(void *area, const u8 *fxsave, const u8 *ymm_hi);
 void arch_fpu_export(const void *area, u8 *fxsave, u8 *ymm_hi, u64 *mask);
 /* Enabled user state components (TWEAK_XSTATE_*), and AVX upper-half access
  * inside a thread's save area (only meaningful when AVX is enabled). */
-u64 arch_fpu_xfeatures(void);
-void arch_fpu_get_ymm_hi(const void *area, u8 *out256);
-void arch_fpu_set_ymm_hi(void *area, const u8 *in256);
-
 /* Deterministic initial FXSAVE image: FCW 0x37F, MXCSR 0x1F80, all else 0. */
 static inline void arch_fpu_reset_image(void *area) {
     u8 *a = (u8 *)area;
     for (u32 i = 0; i < ARCH_FPU_BYTES; i++) {
         a[i] = 0;
     }
-    a[0] = 0x7F;
+    a[0] = 0x7F;  /* FCW 0x037F */
     a[1] = 0x03;
-    a[24] = 0x80;
+    a[24] = 0x80; /* MXCSR 0x1F80 */
     a[25] = 0x1F;
+    /* The XSAVE header (bytes 512+) stays zero: XSTATE_BV = 0 restores every
+     * component to its init state, which equals the values above, so this is
+     * a valid image for both FXRSTOR and XRSTOR. */
 }
 
 /* GS base swapped in on SYSCALL. Offsets are part of the entry ABI. */

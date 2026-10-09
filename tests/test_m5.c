@@ -834,6 +834,41 @@ static void test_context(void) {
     reset_world("context");
 }
 
+/* The context AVX group, exercised with a simulated AVX-capable CPU (the
+ * qemu64 boot CPU has no XSAVE, so the AVX path cannot be reached in QEMU;
+ * this verifies the kernel's import/export and XSTATE round-trip). */
+static void test_context_avx(void) {
+    Process *p = start("ctx-avx");
+    g_ctx = (TweakThreadContext *)ubuf(p, 4096);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    sim_xfeatures = TWEAK_XSTATE_X87 | TWEAK_XSTATE_SSE | TWEAK_XSTATE_AVX;
+    /* GET now reports AVX present and sets the XSTATE flag. */
+    CHECK(get_ctx(wh) == 0);
+    CHECK((g_ctx->xstate_mask & TWEAK_XSTATE_AVX) != 0);
+    CHECK((g_ctx->flags & TWEAK_CONTEXT_XSTATE) != 0);
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    /* Set AVX upper halves; they land in the thread's save area. */
+    g_ctx->flags = TWEAK_CONTEXT_XSTATE;
+    for (int i = 0; i < 256; i++) g_ctx->ymm_hi[i] = (u8)(i ^ 0x5A);
+    CHECK(set_ctx(wh) == 0);
+    /* Read them back. */
+    memset(g_ctx->ymm_hi, 0, 256);
+    CHECK(get_ctx(wh) == 0);
+    int same = 1;
+    for (int i = 0; i < 256; i++) same &= g_ctx->ymm_hi[i] == (u8)(i ^ 0x5A);
+    CHECK(same);
+    /* FP + AVX together in one SET. */
+    g_ctx->flags = TWEAK_CONTEXT_FLOATING | TWEAK_CONTEXT_XSTATE;
+    u32 mxcsr = 0x1F80;
+    memcpy(g_ctx->fxsave + 24, &mxcsr, 4);
+    g_ctx->fxsave[160] = 0x3C;
+    g_ctx->ymm_hi[0] = 0x99;
+    CHECK(set_ctx(wh) == 0 && w->fpu[160] == 0x3C);
+    sim_xfeatures = TWEAK_XSTATE_X87 | TWEAK_XSTATE_SSE;
+    reset_world("context-avx");
+}
+
 /* -------------------------------------------------------------- APCs */
 
 #define DISPATCH (ENTRY + 0x200)
@@ -1160,6 +1195,7 @@ int main(void) {
     test_suspend();
     test_terminate();
     test_context();
+    test_context_avx();
     test_apc();
     test_apc_bad_stack();
     test_apc_cross();

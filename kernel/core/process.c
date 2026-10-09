@@ -48,7 +48,7 @@ _Static_assert(__builtin_offsetof(Thread, fpu) == 0 && sizeof(Thread) % 16 == 0,
  */
 
 static Process g_proc[PROC_CAP];
-static Thread g_thread[THREAD_CAP];
+static Thread g_thread[THREAD_CAP] TWEAK_ALIGN(64);
 static int g_cur = -1;
 static int g_active;
 static u64 g_next_pid = 1;
@@ -1190,7 +1190,9 @@ void process_enter(void) {
     if (arch_fpu_init() != 0) {
         panic("CPU lacks the FPU/FXSR/SSE/SSE2 baseline required for user FP state");
     }
-    klog("fpu: per-thread x87+sse fxsave eager, xsave/avx disabled\n");
+    /* arch_fpu_init already logged the save mechanism (fxsave vs xsave) and
+     * whether AVX is enabled; this keeps the stable acceptance marker. */
+    klog("fpu: per-thread x87+sse eager-switch\n");
     InterruptFrame *frame = process_boot();
     Thread *t = thread_current();
     klog("user: enter pid=%u name=%s rip=%p\n", (unsigned)t->proc->pid, t->proc->name, (void *)t->proc->entry);

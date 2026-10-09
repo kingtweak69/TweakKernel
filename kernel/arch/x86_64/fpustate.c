@@ -11,8 +11,7 @@
  * be a user-triggerable kernel fault. The XSAVE header is never taken from
  * user space; it is rebuilt by the kernel. */
 
-/* MXCSR bits the CPU accepts (FXSAVE's MXCSR_MASK, 0xFFBF when it reports 0). */
-u32 g_fpu_mxcsr_mask = 0xFFBFu;
+/* g_fpu_mxcsr_mask is defined in fpu.c (and kstubs.c for the host harness). */
 
 int arch_fpu_import(void *area, const u8 *fxsave, const u8 *ymm_hi) {
     if (ymm_hi && !(arch_fpu_xfeatures() & TWEAK_XSTATE_AVX)) {

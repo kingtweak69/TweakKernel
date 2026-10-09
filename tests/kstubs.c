@@ -118,12 +118,20 @@ void arch_tls_save(u64 *fs, u64 *gs) {
     *gs = sim_kgs;
 }
 
+u32 g_fpu_mxcsr_mask = 0xFFBFu;
 u64 sim_xfeatures = 3;
+/* Simulated AVX upper halves kept at a fixed offset in the save area. */
+#define SIM_AVX_OFF 576
 u64 arch_fpu_xfeatures(void) { return sim_xfeatures; }
 /* Simulated AVX upper halves live in a fixed spot of the host save area
  * image (the real kernel uses the CPUID-reported XSAVE offset). */
-void arch_fpu_get_ymm_hi(const void *area, u8 *out256) { memset(out256, 0, 256); (void)area; }
-void arch_fpu_set_ymm_hi(void *area, const u8 *in256) { (void)area; (void)in256; }
+void arch_fpu_get_ymm_hi(const void *area, u8 *out256) {
+    if (sim_xfeatures & 4) memcpy(out256, (const u8 *)area + SIM_AVX_OFF, 256);
+    else memset(out256, 0, 256);
+}
+void arch_fpu_set_ymm_hi(void *area, const u8 *in256) {
+    if (sim_xfeatures & 4) memcpy((u8 *)area + SIM_AVX_OFF, in256, 256);
+}
 
 u64 timer_ticks(void) { return sim_ticks; }
 

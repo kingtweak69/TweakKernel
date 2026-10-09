@@ -135,7 +135,7 @@ unchanged), then the markers below in this order, exactly one `M4_OK`, and no
 
 | Marker | Evidence (ring 3 unless stated) |
 |---|---|
-| `fpu: per-thread x87+sse` | Kernel enabled FXSAVE-based FP ownership with XSAVE/AVX, FSGSBASE and PKE off |
+| `fpu: per-thread x87+sse` | Kernel enabled per-thread FP ownership (eager switch); the preceding `fpu:` line reports fxsave vs xsave and whether AVX was enabled (fxsave on qemu64, which lacks XSAVE), FSGSBASE and PKE off |
 | `m4: threads` | Two threads of one process run independently, both increment shared memory (4000 atomic adds), distinct TIDs disjoint from the PID, join through WAIT_ANY/WAIT_ONE, exit statuses 100/101 |
 | `m4: tls` | Each thread reads its own block through `fs:0` and `gs:0x30` across ≥4 timer ticks of mutual preemption; TLS_SET retargets FS live; kernel/non-canonical bases rejected; the creator's bases stay 0 |
 | `m4: fp` | A fresh thread sees the deterministic image (XMM0–15 zero, MXCSR 0x1F80, FCW 0x37F); two threads hold distinct XMM0–15, MXCSR rounding modes and an x87 stack value across ≥6 ticks; the parent's own XMM/MXCSR survive |
