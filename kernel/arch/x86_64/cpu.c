@@ -1,6 +1,7 @@
 #include "tweak/arch.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
+#include "tweak/percpu.h"
 
 ArchGs g_arch_gs;
 
@@ -52,6 +53,11 @@ void arch_syscall_init(void) {
  * cannot return to ring 3. Unreachable in the shipping kernel. */
 void kernel_compat_reject(void) {
     panic("compat-mode syscall rejected");
+}
+
+/* One CPU until M6 AP bring-up (see percpu.h). */
+u32 tweak_cpu_count(void) {
+    return 1;
 }
 
 void arch_halt(void) {

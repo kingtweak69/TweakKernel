@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tweak/spinlock.h"
 #include "tweak/types.h"
 
 /* Native kernel objects (M4, extended in M5).
@@ -85,27 +86,39 @@ static inline void kobj_init(KObject *o, u32 type, const KObjectOps *ops, u32 re
     o->wait_tail = 0;
 }
 
-/* Takes a counted reference. Fails on a dead object or at the type bound. */
+/* Takes a counted reference. Fails on a dead object or at the type bound.
+ * The refcount is the one KObject field genuinely shared across processes
+ * (a handle or a wait in another address space holds a reference), so it is
+ * maintained with atomic read-modify-write: a bounded CAS loop here and an
+ * atomic decrement in unref keep it correct without a lock once there are
+ * multiple CPUs. On UP these lower to ordinary ops. (The wait queue, state
+ * and type still need the dispatcher lock under SMP; see ARCHITECTURE.md.) */
 static inline int kobj_ref(KObject *o) {
-    if (o == 0 || o->refs == 0 || o->refs >= o->ref_max) {
+    if (o == 0) {
         return -1;
     }
-    o->refs++;
-    return 0;
+    u32 cur = atomic_load_u32(&o->refs);
+    for (;;) {
+        if (cur == 0 || cur >= o->ref_max) {
+            return -1;
+        }
+        if (atomic_cas_u32(&o->refs, &cur, cur + 1)) {
+            return 0;
+        }
+    }
 }
 
 static inline void kobj_unref(KObject *o) {
-    if (o == 0 || o->refs == 0) {
+    if (o == 0 || atomic_load_u32(&o->refs) == 0) {
         return;
     }
-    o->refs--;
-    if (o->refs == 0 && o->ops && o->ops->destroy) {
+    if (atomic_dec_u32(&o->refs) == 0 && o->ops && o->ops->destroy) {
         o->ops->destroy(o);
     }
 }
 
 static inline int kobj_signaled_for(const KObject *o, const struct Thread *t) {
-    return o && o->refs && o->ops && o->ops->signaled && o->ops->signaled(o, t);
+    return o && atomic_load_u32(&o->refs) && o->ops && o->ops->signaled && o->ops->signaled(o, t);
 }
 
 static inline int kobj_signaled(const KObject *o) {

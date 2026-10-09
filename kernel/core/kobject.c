@@ -43,11 +43,11 @@ void kobj_wait_unlink(KObject *o, WaitBlock *b) {
 }
 
 void kobj_signal(KObject *o) {
-    if (o == 0 || o->refs == 0) {
+    if (o == 0 || atomic_load_u32(&o->refs) == 0) {
         return;
     }
     /* Completion actions may drop other references; pin across the loop. */
-    o->refs++;
+    atomic_inc_u32(&o->refs);
     /* A completed waiter unlinks all of its blocks (possibly several on this
      * object, possibly the scan cursor's successor), so rescan from the head
      * after every completion. Each completion removes at least one block, so

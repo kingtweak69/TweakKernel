@@ -8,6 +8,8 @@
 #include "tweak/arch.h"
 #include "tweak/heap.h"
 #include "tweak/io.h"
+#include "tweak/percpu.h"
+#include "tweak/spinlock.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/pmm.h"
@@ -1404,6 +1406,42 @@ static void test_io_submit(void) {
     reset_world("io-submit");
 }
 
+/* ----------------------------------------------------- SMP primitives */
+
+static void test_atomics(void) {
+    u32 v = 0;
+    CHECK(atomic_inc_u32(&v) == 1 && atomic_inc_u32(&v) == 2 && atomic_load_u32(&v) == 2);
+    CHECK(atomic_dec_u32(&v) == 1 && atomic_dec_u32(&v) == 0);
+    atomic_store_u32(&v, 10);
+    u32 exp = 10;
+    CHECK(atomic_cas_u32(&v, &exp, 11) == 1 && v == 11);
+    exp = 10; /* stale */
+    CHECK(atomic_cas_u32(&v, &exp, 99) == 0 && exp == 11 && v == 11);
+    TweakSpinlock l = TWEAK_SPINLOCK_INIT;
+    CHECK(!spin_held(&l));
+    spin_lock(&l);
+    CHECK(spin_held(&l) && spin_trylock(&l) == 0);
+    spin_unlock(&l);
+    CHECK(!spin_held(&l) && spin_trylock(&l) == 1);
+    spin_unlock(&l);
+    CHECK(tweak_cpu_count() == 1);
+    /* The atomic refcount still enforces the type bound and single destroy. */
+    Process *p = start("atomic-ref");
+    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
+    KObject *o = obj_of(p, ev);
+    CHECK(o->refs == 1);
+    int taken = 0;
+    while (kobj_ref(o) == 0) {
+        taken++;
+        if (taken > (int)KOBJ_REF_MAX + 8) break;
+    }
+    CHECK(o->refs == KOBJ_REF_MAX && kobj_ref(o) == -1); /* bounded */
+    for (int i = 0; i < taken; i++) kobj_unref(o);
+    CHECK(o->refs == 1 && sync_live_events() == 1);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ev) == 0 && sync_live_events() == 0);
+    reset_world("atomics");
+}
+
 int main(void) {
     signal(SIGALRM, watchdog);
     alarm(120);
@@ -1443,6 +1481,7 @@ int main(void) {
     test_files();
     test_completion();
     test_io_submit();
+    test_atomics();
     (void)tick;
     (void)ubuf;
     (void)run_as;
