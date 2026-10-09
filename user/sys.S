@@ -162,6 +162,29 @@ TWEAKSYS tweak_section_unmap, 44
 TWEAKSYS tweak_exc_handler, 45
 TWEAKSYS tweak_exc_return, 46
 TWEAKSYS tweak_abi_info, 47
+TWEAKSYS tweak_handle_limit, 48
+TWEAKSYS tweak_wait_multiple, 49
+TWEAKSYS tweak_mutex_create, 50
+TWEAKSYS tweak_mutex_release, 51
+TWEAKSYS tweak_thread_suspend, 52
+TWEAKSYS tweak_thread_resume, 53
+TWEAKSYS tweak_thread_terminate, 54
+TWEAKSYS tweak_thread_get_context, 55
+TWEAKSYS tweak_thread_set_context, 56
+TWEAKSYS tweak_apc_dispatcher, 57
+TWEAKSYS tweak_apc_queue, 58
+TWEAKSYS tweak_apc_return, 59
+TWEAKSYS tweak_ns_create, 60
+TWEAKSYS tweak_ns_open, 61
+TWEAKSYS tweak_file_create, 62
+TWEAKSYS tweak_file_read, 63
+TWEAKSYS tweak_file_write, 64
+TWEAKSYS tweak_file_query, 65
+TWEAKSYS tweak_completion_create, 66
+TWEAKSYS tweak_completion_post, 67
+TWEAKSYS tweak_completion_get, 68
+TWEAKSYS tweak_io_submit, 69
+TWEAKSYS tweak_io_cancel, 70
 
 .global tweak_thread_exit
 tweak_thread_exit:
