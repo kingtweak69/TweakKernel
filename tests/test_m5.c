@@ -1442,6 +1442,93 @@ static void test_atomics(void) {
     reset_world("atomics");
 }
 
+/* ------------------------------ adversarial review regressions (M5) */
+
+/* A thread blocked in COMPLETION_GET and then suspended must not consume a
+ * posted record until it is resumed (the non-WK_OBJECTS resume path). */
+static void test_review_suspended_completion(void) {
+    Process *p = start("rv-susp-comp");
+    g_ids = (i64 *)ubuf(p, 4096);
+    u8 *wrec = ubuf(p, 4096);
+    i64 c = SYS0(TWEAK_SYS_COMPLETION_CREATE);
+    i64 wh = spawn_thread();
+    Thread *w = thread_of_handle(p, wh);
+    i64 wc = dup_rights(c, HANDLE_RIGHT_WAIT);
+    CHECK(run_as(w));
+    {
+        InterruptFrame *wf = w->frame;
+        wf->rax = TWEAK_SYS_COMPLETION_GET;
+        wf->rdi = (u64)wc;
+        wf->rsi = (u64)(uptr)wrec;
+        wf->rdx = INF;
+        wf->r10 = wf->r8 = wf->r9 = 0;
+        syscall_dispatch(wf);
+        CHECK(w->state == PROC_BLOCKED);
+    }
+    CHECK(run_as(me()));
+    CHECK(SYS1(TWEAK_SYS_THREAD_SUSPEND, wh) == 0);
+    /* Posting wakes nothing while suspended; the record stays queued. */
+    CHECK(sys6(TWEAK_SYS_COMPLETION_POST, (u64)c, 0x5151, 3, 0x9, 0, 0) == 0);
+    CHECK(w->state == PROC_BLOCKED && obj_of(p, c)->wait_head != 0);
+    /* Resume re-offers the wait: the record is dequeued and delivered. */
+    CHECK(SYS1(TWEAK_SYS_THREAD_RESUME, wh) == 1);
+    CHECK(w->state == PROC_READY && w->frame->rax == 0);
+    CHECK(run_as(w));
+    TweakIoCompletion *got = (TweakIoCompletion *)wrec;
+    CHECK(got->key == 0x5151 && got->status == 3 && got->info == 0x9);
+    CHECK(obj_of(p, c)->wait_head == 0);
+    CHECK(run_as(me()) && SYS1(TWEAK_SYS_CLOSE, wc) == 0 && SYS1(TWEAK_SYS_CLOSE, c) == 0);
+    reset_world("review-suspended-completion");
+}
+
+/* process_kill with image-section views still mapped frees the per-page W^X
+ * accounting and the section exactly once (no leak, no double free). */
+static void test_review_image_teardown(void) {
+    Process *p = start("rv-img");
+    i64 sec = SYS2(TWEAK_SYS_SECTION_CREATE, 4 * 4096, TWEAK_SECTION_IMAGE);
+    CHECK(sec > 0);
+    HandleEnt se;
+    handle_get(&p->handles, sec, &se);
+    Section *s = (Section *)se.obj;
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RX, 0, 4096, 0) > 0);
+    CHECK(sys6(TWEAK_SYS_SECTION_MAP, (u64)sec, 0, RW, 2 * 4096, 2 * 4096, 0) > 0);
+    CHECK(s->xpage[0] == 1 && s->wpage[2] == 1 && section_live_count() == 1);
+    /* Kill with views live and the section handle still open. */
+    process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(section_live_count() == 0);
+    reset_world("review-image-teardown");
+}
+
+/* A mutex owned by a thread in one process, waited on from another, is
+ * abandoned to the waiter when the owning thread (not the whole process)
+ * exits. */
+static void test_review_cross_thread_abandon(void) {
+    Process *a = start("rv-ab-a");
+    i64 m = SYS1(TWEAK_SYS_MUTEX_CREATE, 0);
+    KObject *mo = obj_of(a, m);
+    /* Owner thread in A. */
+    i64 oh = spawn_thread();
+    Thread *owner = thread_of_handle(a, oh);
+    Process *b = proc_create("rv-ab-b", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    CHECK(kobj_ref(mo) == 0);
+    i64 bm = handle_install(&b->handles, HANDLE_MUTEX, 0, 0, mo, HANDLE_RIGHT_WAIT);
+    Thread *tb = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == b) tb = thread_slot(i);
+    CHECK(bm > 0 && run_as(owner) && SYS2(TWEAK_SYS_WAIT_ONE, m, 0) == 0);
+    CHECK(run_as(tb));
+    SYS2(TWEAK_SYS_WAIT_ONE, bm, INF);
+    CHECK(tb->state == PROC_BLOCKED);
+    /* Terminate only the owner thread in A (A keeps running). */
+    Thread *ca = 0;
+    for (int i = 0; i < THREAD_CAP; i++)
+        if (thread_slot(i)->proc == a && thread_slot(i) != owner) ca = thread_slot(i);
+    CHECK(run_as(ca) && SYS2(TWEAK_SYS_THREAD_TERMINATE, oh, 0) == 0);
+    CHECK(owner->state == PROC_DEAD);
+    CHECK(tb->state == PROC_READY && tb->frame->rax == TWEAK_WAIT_ABANDONED && ((KMutex *)mo)->owner == tb);
+    reset_world("review-cross-thread-abandon");
+}
+
 int main(void) {
     signal(SIGALRM, watchdog);
     alarm(120);
@@ -1482,6 +1569,9 @@ int main(void) {
     test_completion();
     test_io_submit();
     test_atomics();
+    test_review_suspended_completion();
+    test_review_image_teardown();
+    test_review_cross_thread_abandon();
     (void)tick;
     (void)ubuf;
     (void)run_as;
