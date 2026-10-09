@@ -163,3 +163,34 @@ privilege checks, TLB behaviour or real FP instructions; QEMU covers those.
 
 The QEMU default timeout is 45 s. On the development host M4_OK appears after
 about 13–18 s including firmware; status 124 after the final halt is expected.
+
+## M5 acceptance
+
+Run `make test`, `make test-sanitize`, and boot repeatedly with `make qemu`.
+The runner requires every M0–M4 marker (historical versioned strings
+unchanged, including `M4_OK TweakKernel 0.5.0-m4`), then the markers below in
+this order, exactly one `M5_OK`, and no `m5: FAIL`, `acceptance: incomplete`,
+`PANIC:` or page leak. The banner is now `TweakKernel 0.6.0-m5`.
+
+| Marker | Evidence (ring 3 unless stated) |
+|---|---|
+| `m5: handles` | A process raises its handle limit and holds 65 live handles, well past the inline 16, then frees them |
+| `m5: wait-all` | WAIT_ALL times out while one of two events is unset, succeeds when both are set, and consumes both auto-reset events |
+| `m5: mutex` | Recursive acquire/release, owner-only release, and a thread that exits owning the mutex is acquired ABANDONED by the next waiter |
+| `m5: suspend` | A CREATE_SUSPENDED thread does not run until resumed |
+| `m5: context` | GET then SET_CONTEXT redirects a suspended thread's RIP to a new function, which then runs |
+| `m5: apc` | A process APC dispatcher is set; an APC queued to a thread in an alertable wait is delivered and runs the user routine |
+| `m5: namespace` | A named event is created, a duplicate name collides (STATE), and OPEN by name returns a working second handle |
+| `m5: image` | An image section's page is written through an RW view, remapped RX and executed, with an RW data page mapped at the same time; the same page RW+RX is refused |
+| `m5: file` | A RAM file write/read round-trips, size tracks writes, reads past EOF return 0 |
+| `m5: completion` | COMPLETION_POST/GET round-trips a record and IO_SUBMIT posts a completion carrying the byte count and request id |
+| `m5: accounting procs=0 threads=0 objects=0 section-pages=0` | Kernel: no process/thread record, event, semaphore, mutex, section, port, file, completion or named object remains; pages balanced |
+| `M5_OK TweakKernel 0.6.0-m5` | Kernel, after `m5-main` exited 0 and the accounting above |
+
+Host evidence: `tests/test_m5.c` links the production code and drives it
+through `syscall_dispatch`/`process_resume_frame` exactly as the M4 harness
+does; it covers the exhaustive edge cases (684 checks). `m5-main` proves the
+features in ring 3 on real hardware. XSAVE/AVX is host-simulated and reasoned
+for hardware: qemu64 has no XSAVE, so the kernel takes the FXSAVE fallback
+(the `fpu:` boot line reports which). The QEMU default timeout is 45 s;
+M5_OK appears after about 15–22 s under TCG.
