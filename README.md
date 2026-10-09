@@ -1,10 +1,16 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 3 (`0.4.0-m3` on
-`develop/m3`) hardens anonymous VM, user copies, handle ownership and failure
-cleanup on the frozen M2 baseline. M0–M2 acceptance runs before M3 acceptance.
-M2 is frozen at annotated tag `v0.3.0-m2`
-(`b2337888de5688129890fd36c287b5a447d7185c`).
+Freestanding x86_64 kernel for TweakOS. Milestone 4 (`0.5.0-m4` on
+`develop/m4`) separates processes from threads and adds the first native
+object/wait substrate: first-class user threads with per-thread FP/SIMD and
+FS/GS bases, refcounted waitable objects (processes, threads, ports, events,
+semaphores, sections), generic rights-narrowing handle duplication,
+reserve/commit virtual memory, shared sections and user exception delivery.
+These primitives are deliberately NT-friendly so the future TweakWin
+personality can map onto them cheaply; they are not Win32 and do not by
+themselves provide Windows application compatibility. M0–M3 acceptance runs
+before M4 acceptance. M3 is frozen at annotated tag `v0.4.0-m3`
+(`60596d2cb87b7abff3c830809b2a29a1c658f116`); M2 at `v0.3.0-m2` (`b233788`).
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
@@ -24,7 +30,8 @@ GNU make. QEMU and OVMF are required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-make test     # host unit tests against the linked kernel ELF
+make test     # host unit tests (M0-M3 suites plus the M4 production-code harness)
+make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU and require the serial proof
 make check    # test, then qemu
 make clean
@@ -34,7 +41,8 @@ make clean
 `/opt/tweak-sys/usr/bin/qemu-system-x86_64`. Firmware is the first of
 `OVMF_CODE_4M.fd` / `OVMF_VARS_4M.fd` under `/usr/share/OVMF`,
 `/usr/share/ovmf`, or `/opt/tweak-sys/usr/share/OVMF`. Override with `QEMU`,
-`OVMF_CODE`, `OVMF_VARS`, and `QEMU_TIMEOUT` (seconds, default 30).
+`OVMF_CODE`, `OVMF_VARS`, and `QEMU_TIMEOUT` (seconds, default 45; M4_OK is
+reached after roughly 13-18 s under TCG on the development host).
 
 On a Debian-like machine the packages are `build-essential`, `qemu-system-x86`,
 `ovmf`, and `python3`.
@@ -47,8 +55,10 @@ storage so OVMF can treat it as a removable ESP. Serial is COM1
 
 Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
-`task: worker ran`, `M0_OK`, the M1 ring-3 markers, and `M2_OK`, `M3_OK TweakKernel 0.4.0-m3`, and that
-does not contain `PANIC:`.
+`task: worker ran`, `M0_OK`, the M1 ring-3 markers, `M2_OK`,
+`M3_OK TweakKernel 0.4.0-m3`, every M4 stage marker and
+`M4_OK TweakKernel 0.5.0-m4`, and that does not contain `PANIC:` or any failure
+text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ## Layout
 
@@ -62,7 +72,8 @@ include/tweak/        kernel-facing headers
 linker/               kernel ELF and EFI ELF scripts
 scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
-docs/                 architecture, acceptance, M0, M1, and M2 reports
+user/                 embedded ring-3 acceptance programs and the native ABI stubs
+docs/                 architecture, syscalls, acceptance, M0-M4 reports
 ```
 
 The bitmap font in `kernel/font/font8x8_basic.h` is public domain
@@ -70,7 +81,9 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 
 ## Status
 
-M0, M1 and M2 are frozen. See [docs/M0-REPORT.md](docs/M0-REPORT.md) and
-[docs/M1-REPORT.md](docs/M1-REPORT.md). M2 evidence is
-[docs/M2-REPORT.md](docs/M2-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-is the design. M3 scope and evidence are in [docs/M3-REPORT.md](docs/M3-REPORT.md). [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) is the pass bar.
+M0–M3 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`).
+Reports: [M0](docs/M0-REPORT.md), [M1](docs/M1-REPORT.md),
+[M2](docs/M2-REPORT.md), [M3](docs/M3-REPORT.md), [M4](docs/M4-REPORT.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the design,
+[docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
+[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M4 is not tagged.

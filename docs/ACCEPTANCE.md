@@ -14,7 +14,7 @@ Required serial markers, in the order the runner checks them:
 | Marker | What it proves |
 |---|---|
 | `tweakboot: jump` | UEFI loader left boot services and transferred to the kernel entry |
-| `TweakKernel 0.4.0-m3` | Kernel banner, version, and architecture string |
+| `TweakKernel 0.5.0-m4` | Kernel banner, version, and architecture string |
 | `handoff: magic ok` | `TweakHandoff` magic and protocol version matched |
 | `uefi-mem:` | Physical memory map was copied into the handoff and printed |
 | `pmm: self-test ok` | Allocate, free, and reallocate one physical page |
@@ -29,7 +29,7 @@ QEMU is expected to be stopped by the runner timeout after the system is
 idle in `tweak-init`. Exit status 124 from `timeout` is success when the
 markers match. A missing marker or a panic line is failure.
 
-The banner version is `TweakKernel 0.4.0-m3`. `M0_OK` is still required. It is
+The banner version is `TweakKernel 0.5.0-m4`. `M0_OK` is still required. It is
 printed before any user process starts. The frozen M0 tag remains `v0.1.0-m0`.
 
 ## M1 acceptance
@@ -124,3 +124,42 @@ and physical allocation with a bounded simulated RAM, so table OOM, overlap,
 all-or-nothing protection and copy validation are deterministic. It does not
 simulate hardware permission enforcement or TLB invalidation; QEMU tests both
 using actual user stores and instruction fetches.
+
+
+## M4 acceptance
+
+Run `make test`, `make test-sanitize`, and boot repeatedly with `make qemu`.
+The runner requires every M0–M3 marker (historical M1/M2/M3 strings are
+unchanged), then the markers below in this order, exactly one `M4_OK`, and no
+`m3: FAIL`, `m4: FAIL`, `acceptance: incomplete`, `PANIC:` or page leak.
+
+| Marker | Evidence (ring 3 unless stated) |
+|---|---|
+| `fpu: per-thread x87+sse` | Kernel enabled FXSAVE-based FP ownership with XSAVE/AVX, FSGSBASE and PKE off |
+| `m4: threads` | Two threads of one process run independently, both increment shared memory (4000 atomic adds), distinct TIDs disjoint from the PID, join through WAIT_ANY/WAIT_ONE, exit statuses 100/101 |
+| `m4: tls` | Each thread reads its own block through `fs:0` and `gs:0x30` across ≥4 timer ticks of mutual preemption; TLS_SET retargets FS live; kernel/non-canonical bases rejected; the creator's bases stay 0 |
+| `m4: fp` | A fresh thread sees the deterministic image (XMM0–15 zero, MXCSR 0x1F80, FCW 0x37F); two threads hold distinct XMM0–15, MXCSR rounding modes and an x87 stack value across ≥6 ticks; the parent's own XMM/MXCSR survive |
+| `m4: thread exit and join` | THREAD_EXIT(77) ends only that thread; EXIT_INFO is STATE while running, then reason/status/TID; poll and timed waits time out; dead threads stay signaled; QUERY right enforced; closed handles are BADH; a handle-less thread is reclaimed |
+| `m4: event and semaphore` | Auto-reset releases one waiter per set and is consumed; manual-reset releases all and stays set; reset; semaphore limit STATE, release wakes a blocked waiter, counting; WAIT_ANY index, timeout, count/pointer/handle validation |
+| `m4: dup and rights` | HANDLE_INFO; rights narrowing, zero/high/amplifying rights PERM; WAIT-only duplicate cannot signal; a duplicate keeps the object after the original closes; stale source BADH; MAP not duplicable; table fill → NOMEM with no leak |
+| `m4: vm` | Reserve fixed/default, alignment/range/flag/protection validation, overlap with image and legacy windows; reserve costs nothing; commit zero-fill and preservation; query; uncommitted and inaccessible pages fault for kernel copies; partial protect returns old; NONE and RX transitions keep contents; decommit/recommit zero-fills; 1 GiB sparse reservation; per-call cap; region-table exhaustion |
+| `m4: exception` | `#PF` on a NONE page delivered to the registered handler with CR2, handler unprotects and the store retries; `#UD` delivered, a kernel-half resume address refused, edited RBX/RIP restored; a fault inside the handler (`m4-exc`) terminates the process with reason FAULT, vector 14 |
+| `m4: section` | Two views alias one frame; object-level W^X (no RX while RW exists and vice versa); bad offsets/placement; PROTECT/RELEASE refused on views; duplication into a child (`m4-child`) with narrowed rights, child maps RW and writes, RO handle refuses RW; views keep the section alive; RX view executes code written earlier through an RW view |
+| `m4: process exit` | `m4-mt` EXIT(5) from one thread ends four threads (blocked on an event, sleeping 1000 ticks, spinning); last THREAD_EXIT(11) becomes the process status; PROCESS_TERMINATE needs MANAGE, stops a child whose threads are all blocked, reason KILLED, second terminate STATE |
+| `m4: malformed and limits` | THREAD_CREATE with null/kernel/non-canonical entry or stack, unaligned stack, flags, kernel GS base; unknown syscalls; wrong handle types; 15 extra threads reach the 16-per-process limit, all exit, a new one can be created |
+| `m4: accounting procs=0 threads=0 objects=0 section-pages=0` | Kernel: no process/thread record, event, semaphore, section or port remains; per-process page balance held; free+heap pages equal their pre-M4 value |
+| `M4_OK TweakKernel 0.5.0-m4` | Kernel, after `m4-parent` exited 0 and the accounting above |
+
+`m3-fp` changed meaning: M3 required FP to fault with `#NM`; with per-thread
+FP ownership it now requires an unmasked x87 divide-by-zero to be contained
+as `#MF` (vector 16), still reaped with status -1.
+
+Host evidence: `tests/test_m4.c` links the production process, thread,
+scheduler, wait, object, VM, section, paging, copy, handle and syscall code
+and drives it through `syscall_dispatch` and `process_resume_frame`. Only the
+CPU (CR3, MSRs, FXSAVE register file, HLT/idle), timer, console and physical
+memory are simulated in `tests/kstubs.c`. It does not simulate hardware
+privilege checks, TLB behaviour or real FP instructions; QEMU covers those.
+
+The QEMU default timeout is 45 s. On the development host M4_OK appears after
+about 13–18 s including firmware; status 124 after the final halt is expected.

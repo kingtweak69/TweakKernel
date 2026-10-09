@@ -42,8 +42,20 @@ void arch_gdt_init(void) {
     g_tss.iopb = sizeof(g_tss);
     write_desc(1, 0, 0, 0x9A, 0x20);
     write_desc(2, 0, 0, 0x92, 0x00);
-    /* Index 5 is the SYSRET base. Index 6 is user data, index 7 is 64-bit user code. */
-    write_desc(5, 0, 0xFFFFF, 0xFA, 0xC0);
+    /* STAR[63:48] is 0x28, so SYSRET loads SS from index 6 (0x30) and 64-bit
+     * CS from index 7 (0x38). Index 5 (selector 0x28/0x2B) is the SYSRET
+     * compatibility-mode CS base. SYSRET forges its CS/SS hidden state and
+     * never reads these entries, so index 5's *contents* are unused; only
+     * its slot position matters for that arithmetic.
+     *
+     * It is deliberately left NULL. A present DPL3 32-bit code descriptor
+     * here (L=0, D/B=1) would let ring 3 far-return/jump into 0x2B, enter
+     * compatibility mode at CPL 3, and on AMD execute SYSCALL dispatched
+     * through IA32_CSTAR instead of the 64-bit LSTAR entry stub. 32-bit
+     * user mode is out of scope for M4, so that door stays shut: a far
+     * transfer to 0x2B now faults (#GP/#NP) at CPL 3 and is contained like
+     * any other user fault. CSTAR is also pointed at a reject stub as
+     * defense in depth (see arch_syscall_init / syscall_compat_reject). */
     write_desc(6, 0, 0, 0xF2, 0x00);
     write_desc(7, 0, 0, 0xFA, 0x20);
 

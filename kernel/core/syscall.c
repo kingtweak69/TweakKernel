@@ -1,0 +1,934 @@
+#include "tweak/accept.h"
+#include "tweak/arch.h"
+#include "tweak/console.h"
+#include "tweak/kproc.h"
+#include "tweak/layout.h"
+#include "tweak/panic.h"
+#include "tweak/string.h"
+#include "tweak/timer.h"
+#include "tweak/usercopy.h"
+#include "tweak/userva.h"
+
+/* Tweak-native syscall layer. Every argument is hostile: handles are checked
+ * for type, generation and rights; user pointers go through copy_*_user;
+ * sizes and flags are validated before any state changes; every partial
+ * failure is unwound before returning. Numbers 0-18 keep their M1-M3
+ * contracts (docs/SYSCALLS.md); 19-47 are the M4 additions. */
+
+#define USER_RFLAGS_MASK 0x240DD5ULL /* CF PF AF ZF SF TF DF OF AC ID */
+
+static int lookup(Process *p, i64 id, u32 type, u32 rights, HandleEnt *e) {
+    int rc = handle_lookup_rights(&p->handles, id, type, rights, e);
+    return rc == 0 ? 0 : rc == -2 ? -TWEAK_ERR_PERM : -TWEAK_ERR_BADH;
+}
+
+/* Installs a handle that owns one reference already taken on obj. */
+static i64 publish(Process *p, u32 type, KObject *obj, u64 length, u32 rights) {
+    i64 id = handle_install(&p->handles, type, 0, length, obj, rights);
+    if (id < 0) {
+        kobj_unref(obj);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return id;
+}
+
+/* ------------------------------------------------------------ M1-M3 calls */
+
+static i64 sys_debug(Process *p, u64 ptr, u64 len) {
+    if (len > 256) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char buf[256];
+    if (copy_from_user(p->cr3, buf, ptr, len)) {
+        return -TWEAK_ERR_FAULT;
+    }
+    console_write(buf, len);
+    return (i64)len;
+}
+
+static i64 legacy_map(Process *p, u64 len, u64 pte, u32 rights) {
+    UserMapTxn txn;
+    u64 cursor;
+    if (handle_map_gap(&p->handles, len, &cursor)) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    if (user_map_txn_begin(&txn, cursor, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT, len) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    u32 mapped = 0;
+    for (u64 off = 0; off < txn.bytes; off += TWEAK_PAGE_SIZE) {
+        if (proc_map_page(p, txn.base + off, pte) == 0) {
+            proc_unmap_pages(p, txn.base, mapped);
+            return -TWEAK_ERR_NOMEM;
+        }
+        mapped++;
+        user_map_txn_note(&txn);
+    }
+    i64 id = handle_open(&p->handles, HANDLE_MAP, txn.base, txn.bytes, rights);
+    if (user_map_txn_finish(&txn, &cursor, id >= 0) != 0) {
+        if (id >= 0) {
+            handle_close(&p->handles, id);
+        }
+        proc_unmap_pages(p, txn.base, mapped);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return id;
+}
+
+static i64 sys_map(Process *p, u64 len) {
+    if (len == 0 || len > (1024u * 1024u)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    return legacy_map(p, len, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX,
+                      HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_MANAGE);
+}
+
+static i64 sys_anon(Process *p, u64 len, u64 prot) {
+    if (len == 0 || len > (1024u * 1024u)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (prot == 0 || (prot & ~(u64)(TWEAK_PROT_READ | TWEAK_PROT_WRITE | TWEAK_PROT_EXEC)) != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if ((prot & TWEAK_PROT_WRITE) && (prot & TWEAK_PROT_EXEC)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 pte = TWEAK_VMM_USER | TWEAK_VMM_NX;
+    u32 rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_MANAGE;
+    if (prot & TWEAK_PROT_WRITE) {
+        pte |= TWEAK_VMM_WRITE;
+        rights |= HANDLE_RIGHT_WRITE;
+    }
+    if (prot & TWEAK_PROT_EXEC) {
+        pte &= ~TWEAK_VMM_NX;
+    }
+    return legacy_map(p, len, pte, rights);
+}
+
+static i64 sys_handle(Process *p, u64 raw) {
+    if (raw > 0x7FFFFFFFFFFFFFFFULL) {
+        return -TWEAK_ERR_BADH;
+    }
+    HandleEnt ent;
+    if (handle_lookup(&p->handles, (i64)raw, HANDLE_MAP, &ent) != 0 || user_span_ok(ent.base, ent.length) != 0) {
+        return -TWEAK_ERR_BADH;
+    }
+    return (i64)ent.base;
+}
+
+static i64 sys_unmap(Process *p, i64 id) {
+    HandleEnt ent;
+    int rc = lookup(p, id, HANDLE_MAP, HANDLE_RIGHT_WRITE, &ent);
+    if (rc) {
+        return rc;
+    }
+    if ((ent.length & 0xFFF) != 0 || ent.length == 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u32 pages = (u32)(ent.length / TWEAK_PAGE_SIZE);
+    u32 before = p->pages;
+    proc_unmap_pages(p, ent.base, pages);
+    handle_close(&p->handles, id);
+    if (before >= pages && p->pages == before - pages) {
+        accept_anon_unmapped(p);
+    }
+    return 0;
+}
+
+static i64 sys_spawn(Process *parent, u64 ptr, u64 len, u64 grant) {
+    if (len == 0 || len >= 16) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[16];
+    if (copy_from_user(parent->cr3, name, ptr, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    for (u64 i = 0; i < len; i++) {
+        if (!name[i]) {
+            return -TWEAK_ERR_INVAL;
+        }
+    }
+    name[len] = 0;
+    const u8 *elf = 0;
+    u32 elf_len = 0;
+    if (accept_image(name, &elf, &elf_len) != 0) {
+        accept_spawn_rejected();
+        return -TWEAK_ERR_INVAL;
+    }
+    HandleEnt port_ent;
+    if (grant != 0) {
+        int rc = lookup(parent, (i64)grant, HANDLE_PORT, HANDLE_RIGHT_SEND, &port_ent);
+        if (rc) {
+            return rc;
+        }
+    }
+    if (handle_free_slots(&parent->handles) == 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    Process *child = proc_create(name, elf, elf_len, 1, -1);
+    if (!child) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    child->parent_slot = proc_index(parent);
+    child->parent_pid = parent->pid;
+    i64 cid = 0;
+    if (grant != 0) {
+        int port = (int)port_ent.base - 1;
+        if (port_ref(port) != 0) {
+            cid = -1;
+        } else {
+            cid = handle_open(&child->handles, HANDLE_PORT, port_ent.base, 0, HANDLE_RIGHT_SEND);
+            if (cid < 0) {
+                port_unref(port);
+            }
+        }
+    }
+    i64 id = -1;
+    if (cid >= 0 && kobj_ref(&child->obj) == 0) {
+        id = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
+                            HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        if (id < 0) {
+            kobj_unref(&child->obj);
+        }
+    }
+    if (id < 0) {
+        /* Never ran: tear it down without counting it as an acceptance reap. */
+        child->spawned = 0;
+        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
+        return -TWEAK_ERR_NOMEM;
+    }
+    child->inherit_id = cid;
+    if (parent->verbose) {
+        klog("proc: spawn pid=%u child=%u\n", (unsigned)parent->pid, (unsigned)child->pid);
+    }
+    return id;
+}
+
+static i64 sys_wait(Thread *t, InterruptFrame *frame, i64 id, int *blocked) {
+    Process *p = t->proc;
+    HandleEnt ent;
+    int rc = lookup(p, id, HANDLE_PROC, HANDLE_RIGHT_WAIT, &ent);
+    if (rc) {
+        return rc;
+    }
+    Process *child = ent.obj;
+    if (!child || child->pid != ent.length) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (child->state == PSTATE_DEAD) {
+        i64 status = child->exit_status;
+        accept_wait_status(child->name, status);
+        proc_handle_close(p, id);
+        return status;
+    }
+    rc = wait_child(t, frame, child, id);
+    if (rc) {
+        return rc;
+    }
+    *blocked = 1;
+    return 0;
+}
+
+static i64 sys_port(Process *p) {
+    int port = port_create();
+    if (port < 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    i64 id = handle_open(&p->handles, HANDLE_PORT, (u64)port + 1, 0, HANDLE_RIGHT_SEND | HANDLE_RIGHT_RECV);
+    if (id < 0) {
+        port_unref(port);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return id;
+}
+
+static i64 sys_send(Process *p, i64 id, u64 ptr, u64 len) {
+    HandleEnt ent;
+    int rc = lookup(p, id, HANDLE_PORT, HANDLE_RIGHT_SEND, &ent);
+    if (rc) {
+        return rc;
+    }
+    if (len == 0 || len > PORT_MSG) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u8 tmp[PORT_MSG];
+    if (copy_from_user(p->cr3, tmp, ptr, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    int port = (int)ent.base - 1;
+    int sent = port_send(port, tmp, (u32)len);
+    if (sent == -1) {
+        return -TWEAK_ERR_AGAIN;
+    }
+    if (sent != 0) {
+        return -TWEAK_ERR_BADH;
+    }
+    kobj_signal(port_object(port));
+    if (p->verbose) {
+        klog("ipc: send pid=%u len=%u\n", (unsigned)p->pid, (unsigned)len);
+    }
+    return (i64)len;
+}
+
+static i64 sys_recv(Thread *t, InterruptFrame *frame, i64 id, u64 ptr, u64 len, int *blocked) {
+    Process *p = t->proc;
+    HandleEnt ent;
+    int rc = lookup(p, id, HANDLE_PORT, HANDLE_RIGHT_RECV, &ent);
+    if (rc) {
+        if (rc == -TWEAK_ERR_PERM) {
+            accept_perm_denied();
+        }
+        return rc;
+    }
+    if (len == 0 || len > PORT_MSG) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (user_span_ok(ptr, len) != 0 || arch_user_accessible(p->cr3, ptr, len, 1) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    int port = (int)ent.base - 1;
+    u8 tmp[PORT_MSG];
+    u32 n = 0;
+    int got = port_recv(port, tmp, (u32)len, &n);
+    if (got == -1) {
+        rc = wait_recv(t, frame, port, ptr, (u32)len);
+        if (rc) {
+            return rc;
+        }
+        *blocked = 1;
+        return 0;
+    }
+    if (got != 0) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (copy_to_user(p->cr3, ptr, tmp, n) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    accept_ipc(p, tmp, n);
+    return (i64)n;
+}
+
+/* Closing is an ownership operation, independent of current page permissions.
+ * Closing the parent's handle to a live child detaches it; the last reference
+ * to a dead process releases its record. */
+static i64 sys_close(Process *p, i64 id) {
+    HandleEnt ent;
+    if (handle_get(&p->handles, id, &ent)) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (ent.type == HANDLE_MAP) {
+        proc_unmap_pages(p, ent.base, (u32)(ent.length / TWEAK_PAGE_SIZE));
+    }
+    return proc_handle_close(p, id) ? -TWEAK_ERR_BADH : 0;
+}
+
+static i64 sys_protect(Process *p, i64 id, u64 prot) {
+    HandleEnt ent;
+    int rc = lookup(p, id, HANDLE_MAP, HANDLE_RIGHT_MANAGE, &ent);
+    if (rc) {
+        return rc;
+    }
+    if (!prot || (prot & ~7ULL) || ((prot & TWEAK_PROT_WRITE) && (prot & TWEAK_PROT_EXEC))) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 flags = TWEAK_VMM_USER;
+    if (prot & TWEAK_PROT_WRITE) {
+        flags |= TWEAK_VMM_WRITE;
+    }
+    if (!(prot & TWEAK_PROT_EXEC)) {
+        flags |= TWEAK_VMM_NX;
+    }
+    return arch_user_protect(p->cr3, ent.base, ent.length, flags) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* ---------------------------------------------------------- handle dup */
+
+static int handle_take_ref(const HandleEnt *e) {
+    if (e->type == HANDLE_PORT) {
+        return port_ref((int)e->base - 1);
+    }
+    return kobj_ref((KObject *)e->obj);
+}
+
+static void handle_drop_ref(const HandleEnt *e) {
+    if (e->type == HANDLE_PORT) {
+        port_unref((int)e->base - 1);
+    } else {
+        kobj_unref((KObject *)e->obj);
+    }
+}
+
+/* Generic duplication: same object, rights narrowed (never amplified), into
+ * the caller's table or into a target process named by a MANAGE handle.
+ * Address-range MAP records are unique owners and are not duplicable. */
+static i64 dup_into(Process *p, i64 id, u64 rights, Process *dst, u32 only_type) {
+    HandleEnt e;
+    if (handle_get(&p->handles, id, &e) || e.type == HANDLE_MAP || (only_type && e.type != only_type)) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (rights == 0 || (rights & ~(u64)e.flags)) {
+        return -TWEAK_ERR_PERM;
+    }
+    if (handle_take_ref(&e)) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    i64 nid = handle_install(&dst->handles, e.type, e.base, e.length, e.obj, (u32)rights);
+    if (nid < 0) {
+        handle_drop_ref(&e);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return nid;
+}
+
+static i64 sys_handle_dup(Process *p, i64 id, u64 rights, i64 target) {
+    Process *dst = p;
+    if (target != 0) {
+        HandleEnt te;
+        int rc = lookup(p, target, HANDLE_PROC, HANDLE_RIGHT_MANAGE, &te);
+        if (rc) {
+            return rc;
+        }
+        dst = te.obj;
+        if (!dst || dst->state != PSTATE_LIVE) {
+            return -TWEAK_ERR_STATE;
+        }
+    }
+    return dup_into(p, id, rights, dst, 0);
+}
+
+static i64 sys_handle_info(Process *p, i64 id) {
+    HandleEnt e;
+    if (handle_get(&p->handles, id, &e)) {
+        return -TWEAK_ERR_BADH;
+    }
+    return ((i64)e.type << 32) | (i64)e.flags;
+}
+
+/* ------------------------------------------------------------- threads */
+
+static i64 sys_thread_create(Process *p, u64 entry, u64 stack, u64 arg, u64 flags, u64 fs, u64 gs) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_free_slots(&p->handles) == 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    Thread *nt = 0;
+    int rc = thread_spawn(p, entry, stack, arg, fs, gs, &nt);
+    if (rc) {
+        return rc;
+    }
+    if (kobj_ref(&nt->obj) == 0) {
+        i64 id = handle_install(&p->handles, HANDLE_THREAD, 0, nt->tid, &nt->obj,
+                                HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        if (id >= 0) {
+            return id;
+        }
+        kobj_unref(&nt->obj);
+    }
+    thread_kill(nt, 0, TWEAK_EXIT_KILLED, 0);
+    return -TWEAK_ERR_NOMEM;
+}
+
+static i64 sys_tls_set(Thread *t, u64 which, u64 base) {
+    if (which > TWEAK_TLS_GS || base >= TWEAK_USER_LIMIT) {
+        return -TWEAK_ERR_INVAL;
+    }
+    thread_set_tls(t, (u32)which, base);
+    return 0;
+}
+
+static i64 sys_tls_get(Thread *t, u64 which) {
+    if (which > TWEAK_TLS_GS) {
+        return -TWEAK_ERR_INVAL;
+    }
+    thread_sync_tls(t);
+    return (i64)(which == TWEAK_TLS_FS ? t->fs_base : t->gs_base);
+}
+
+static i64 sys_exit_info(Process *p, i64 id, u64 ptr, u64 size) {
+    HandleEnt e;
+    if (handle_get(&p->handles, id, &e) || (e.type != HANDLE_PROC && e.type != HANDLE_THREAD)) {
+        return -TWEAK_ERR_BADH;
+    }
+    if (!(e.flags & HANDLE_RIGHT_QUERY)) {
+        return -TWEAK_ERR_PERM;
+    }
+    if (size < sizeof(TweakExitInfo)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    TweakExitInfo info;
+    tweak_memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if (e.type == HANDLE_PROC) {
+        Process *c = e.obj;
+        if (c->state != PSTATE_DEAD) {
+            return -TWEAK_ERR_STATE;
+        }
+        info.reason = c->exit_reason;
+        info.status = c->exit_status;
+        info.detail = c->exit_detail;
+        info.id = c->pid;
+    } else {
+        Thread *th = (Thread *)(uptr)((u8 *)e.obj - __builtin_offsetof(Thread, obj));
+        if (th->state != PROC_DEAD) {
+            return -TWEAK_ERR_STATE;
+        }
+        info.reason = th->exit_reason;
+        info.status = th->exit_status;
+        info.detail = th->exit_detail;
+        info.id = th->tid;
+    }
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* --------------------------------------------------------------- waits */
+
+static int waitable(Process *p, i64 id, KObject **out) {
+    HandleEnt e;
+    if (handle_get(&p->handles, id, &e)) {
+        return -TWEAK_ERR_BADH;
+    }
+    u32 need = HANDLE_RIGHT_WAIT;
+    KObject *o = e.obj;
+    switch (e.type) {
+    case HANDLE_PROC:
+    case HANDLE_THREAD:
+    case HANDLE_EVENT:
+    case HANDLE_SEMAPHORE:
+        break;
+    case HANDLE_PORT:
+        need = HANDLE_RIGHT_RECV;
+        o = port_object((int)e.base - 1);
+        break;
+    default:
+        return -TWEAK_ERR_BADH;
+    }
+    if (!o) {
+        return -TWEAK_ERR_BADH;
+    }
+    if ((e.flags & need) != need) {
+        return -TWEAK_ERR_PERM;
+    }
+    *out = o;
+    return 0;
+}
+
+static i64 sys_wait_any(Thread *t, InterruptFrame *frame, const i64 *ids, u64 count, u64 timeout, int *blocked) {
+    KObject *objs[TWEAK_WAIT_MAX];
+    for (u64 i = 0; i < count; i++) {
+        int rc = waitable(t->proc, ids[i], &objs[i]);
+        if (rc) {
+            return rc;
+        }
+    }
+    return wait_objects(t, frame, objs, (u32)count, timeout, blocked);
+}
+
+/* ----------------------------------------------------------- sync objects */
+
+static i64 sys_event_create(Process *p, u64 flags) {
+    if (flags & ~(u64)(TWEAK_EVENT_MANUAL | TWEAK_EVENT_SIGNALED)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_free_slots(&p->handles) == 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KEvent *e = event_create(flags & TWEAK_EVENT_MANUAL, flags & TWEAK_EVENT_SIGNALED);
+    if (!e) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, HANDLE_EVENT, &e->obj, 0, HANDLE_RIGHT_WAIT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_event_op(Process *p, i64 id, int set) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_EVENT, HANDLE_RIGHT_SIGNAL, &e);
+    if (rc) {
+        return rc;
+    }
+    return set ? event_set(e.obj) : event_reset(e.obj);
+}
+
+static i64 sys_sem_create(Process *p, u64 initial, u64 max) {
+    if (max == 0 || max > TWEAK_SEM_MAX || initial > max) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_free_slots(&p->handles) == 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KSemaphore *s = semaphore_create((u32)initial, (u32)max);
+    if (!s) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, HANDLE_SEMAPHORE, &s->obj, 0, HANDLE_RIGHT_WAIT | HANDLE_RIGHT_SIGNAL | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_sem_release(Process *p, i64 id, u64 count) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_SEMAPHORE, HANDLE_RIGHT_SIGNAL, &e);
+    if (rc) {
+        return rc;
+    }
+    if (count == 0 || count > TWEAK_SEM_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u32 prev = 0;
+    return semaphore_release(e.obj, (u32)count, &prev) ? -TWEAK_ERR_STATE : (i64)prev;
+}
+
+/* ------------------------------------------------------------- sections */
+
+static i64 sys_section_create(Process *p, u64 size, u64 flags) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_free_slots(&p->handles) == 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Section *s = section_create(size, &err);
+    if (!s) {
+        return err;
+    }
+    return publish(p, HANDLE_SECTION, &s->obj, size,
+                   HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_EXEC | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_section_map(Process *p, i64 id, u64 base, u64 prot, u64 offset, u64 size) {
+    HandleEnt e;
+    if (prot == 0 || prot > 7) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u32 need = HANDLE_RIGHT_READ;
+    if (prot & TWEAK_PROT_WRITE) {
+        need |= HANDLE_RIGHT_WRITE;
+    }
+    if (prot & TWEAK_PROT_EXEC) {
+        need |= HANDLE_RIGHT_EXEC;
+    }
+    int rc = lookup(p, id, HANDLE_SECTION, need, &e);
+    if (rc) {
+        return rc;
+    }
+    u64 at = 0;
+    rc = vm_map_section(&p->vm, e.obj, base, (u32)prot, offset, size, &at);
+    return rc ? rc : (i64)at;
+}
+
+/* ------------------------------------------------------------ exceptions */
+
+static i64 sys_exc_handler(Process *p, u64 entry) {
+    if (entry >= TWEAK_USER_LIMIT) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 prev = p->exc_handler;
+    p->exc_handler = entry;
+    return (i64)prev;
+}
+
+/* Restores a (possibly edited) exception record into the thread's frame.
+ * Selectors are forced to user values, RFLAGS is reduced to user-owned bits
+ * with IF set, and RIP/RSP must be canonical user addresses, so no record
+ * can make IRETQ fault in the kernel or return to ring 0. */
+static i64 exc_continue(Thread *t, InterruptFrame *f, u64 recp) {
+    TweakExceptionRecord r;
+    if (copy_from_user(t->proc->cr3, &r, recp, sizeof(r)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (r.size != sizeof(r) || r.version != TWEAK_EXC_VERSION) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (r.rip == 0 || r.rip >= TWEAK_USER_LIMIT || r.rsp >= TWEAK_USER_LIMIT) {
+        return -TWEAK_ERR_INVAL;
+    }
+    f->rip = r.rip;
+    f->rsp = r.rsp;
+    f->rflags = (r.rflags & USER_RFLAGS_MASK) | 0x202;
+    f->cs = TWEAK_USER_CS;
+    f->ss = TWEAK_USER_SS;
+    f->rax = r.rax;
+    f->rbx = r.rbx;
+    f->rcx = r.rcx;
+    f->rdx = r.rdx;
+    f->rsi = r.rsi;
+    f->rdi = r.rdi;
+    f->rbp = r.rbp;
+    f->r8 = r.r8;
+    f->r9 = r.r9;
+    f->r10 = r.r10;
+    f->r11 = r.r11;
+    f->r12 = r.r12;
+    f->r13 = r.r13;
+    f->r14 = r.r14;
+    f->r15 = r.r15;
+    t->in_exception = 0;
+    sched_force_iret();
+    return 0;
+}
+
+static i64 sys_abi_info(u64 which) {
+    if (which == TWEAK_ABI_INFO_VERSION) {
+        return TWEAK_ABI_VERSION;
+    }
+    if (which == TWEAK_ABI_INFO_SYSCALLS) {
+        return TWEAK_SYS_COUNT;
+    }
+    if (which == TWEAK_ABI_INFO_FEATURES) {
+        return TWEAK_FEATURE_THREADS | TWEAK_FEATURE_FPU | TWEAK_FEATURE_TLS | TWEAK_FEATURE_WAIT |
+               TWEAK_FEATURE_EVENT | TWEAK_FEATURE_SEMAPHORE | TWEAK_FEATURE_DUP | TWEAK_FEATURE_VM |
+               TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION;
+    }
+    return -TWEAK_ERR_INVAL;
+}
+
+/* -------------------------------------------------------------- dispatch */
+
+static InterruptFrame *end_process(Process *p, InterruptFrame *frame, u64 num, i64 status, u32 reason) {
+    accept_exit_call(p, num, status);
+    process_kill(p, status, reason, 0);
+    accept_check();
+    return sched_switch(frame, 0);
+}
+
+InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
+    Thread *t = thread_current();
+    if (!t || t->state != PROC_RUNNING) {
+        panic("syscall without a running thread");
+    }
+    sched_kernel_entry();
+    Process *p = t->proc;
+    accept_syscall_enter(proc_index(p));
+    u64 num = frame->rax;
+    u64 a0 = frame->rdi, a1 = frame->rsi, a2 = frame->rdx;
+    u64 a3 = frame->r10, a4 = frame->r8, a5 = frame->r9;
+    if (num == TWEAK_SYS_EXIT) {
+        return end_process(p, frame, num, (i64)(int)a0, TWEAK_EXIT_NORMAL);
+    }
+    if (num == TWEAK_SYS_THREAD_EXIT) {
+        if (p->nthreads <= 1) {
+            return end_process(p, frame, num, (i64)(int)a0, TWEAK_EXIT_NORMAL);
+        }
+        thread_exit_current((i64)(int)a0);
+        return sched_switch(frame, 0);
+    }
+    if (num == TWEAK_SYS_YIELD) {
+        frame->rax = 0;
+        accept_syscall_result(p, num, 0);
+        accept_check();
+        return sched_switch(frame, 1);
+    }
+    int blocked = 0;
+    int restored = 0;
+    i64 ret;
+    switch (num) {
+    case TWEAK_SYS_DEBUG:
+        ret = sys_debug(p, a0, a1);
+        break;
+    case TWEAK_SYS_MAP:
+        ret = sys_map(p, a0);
+        break;
+    case TWEAK_SYS_HANDLE:
+        ret = sys_handle(p, a0);
+        break;
+    case TWEAK_SYS_TICKS:
+        ret = (i64)timer_ticks();
+        break;
+    case TWEAK_SYS_SLEEP:
+        if (a0 > 1000) {
+            ret = -TWEAK_ERR_INVAL;
+        } else if (a0 == 0) {
+            ret = 0;
+        } else {
+            wait_sleep(t, frame, a0);
+            blocked = 1;
+            ret = 0;
+        }
+        break;
+    case TWEAK_SYS_SPAWN:
+        ret = sys_spawn(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_WAIT:
+        ret = sys_wait(t, frame, (i64)a0, &blocked);
+        break;
+    case TWEAK_SYS_ANON:
+        ret = sys_anon(p, a0, a1);
+        break;
+    case TWEAK_SYS_UNMAP:
+        ret = sys_unmap(p, (i64)a0);
+        break;
+    case TWEAK_SYS_PORT:
+        ret = sys_port(p);
+        break;
+    case TWEAK_SYS_SEND:
+        ret = sys_send(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_RECV:
+        ret = sys_recv(t, frame, (i64)a0, a1, a2, &blocked);
+        break;
+    case TWEAK_SYS_ABI:
+        ret = TWEAK_ABI_VERSION;
+        break;
+    case TWEAK_SYS_INHERIT:
+        ret = p->inherit_id;
+        break;
+    case TWEAK_SYS_CLOSE:
+        ret = sys_close(p, (i64)a0);
+        break;
+    case TWEAK_SYS_PROTECT:
+        ret = sys_protect(p, (i64)a0, a1);
+        break;
+    case TWEAK_SYS_DUP_PORT:
+        ret = dup_into(p, (i64)a0, a1, p, HANDLE_PORT);
+        break;
+    case TWEAK_SYS_THREAD_CREATE:
+        ret = sys_thread_create(p, a0, a1, a2, a3, a4, a5);
+        break;
+    case TWEAK_SYS_THREAD_SELF:
+        ret = (i64)t->tid;
+        break;
+    case TWEAK_SYS_TLS_SET:
+        ret = sys_tls_set(t, a0, a1);
+        break;
+    case TWEAK_SYS_TLS_GET:
+        ret = sys_tls_get(t, a0);
+        break;
+    case TWEAK_SYS_WAIT_ONE: {
+        i64 id = (i64)a0;
+        ret = sys_wait_any(t, frame, &id, 1, a1, &blocked);
+        break;
+    }
+    case TWEAK_SYS_WAIT_ANY: {
+        i64 ids[TWEAK_WAIT_MAX];
+        if (a1 == 0 || a1 > TWEAK_WAIT_MAX) {
+            ret = -TWEAK_ERR_INVAL;
+        } else if (copy_from_user(p->cr3, ids, a0, a1 * sizeof(i64)) != 0) {
+            ret = -TWEAK_ERR_FAULT;
+        } else {
+            ret = sys_wait_any(t, frame, ids, a1, a2, &blocked);
+        }
+        break;
+    }
+    case TWEAK_SYS_EVENT_CREATE:
+        ret = sys_event_create(p, a0);
+        break;
+    case TWEAK_SYS_EVENT_SET:
+        ret = sys_event_op(p, (i64)a0, 1);
+        break;
+    case TWEAK_SYS_EVENT_RESET:
+        ret = sys_event_op(p, (i64)a0, 0);
+        break;
+    case TWEAK_SYS_SEM_CREATE:
+        ret = sys_sem_create(p, a0, a1);
+        break;
+    case TWEAK_SYS_SEM_RELEASE:
+        ret = sys_sem_release(p, (i64)a0, a1);
+        break;
+    case TWEAK_SYS_HANDLE_DUP:
+        ret = sys_handle_dup(p, (i64)a0, a1, (i64)a2);
+        break;
+    case TWEAK_SYS_HANDLE_INFO:
+        ret = sys_handle_info(p, (i64)a0);
+        break;
+    case TWEAK_SYS_EXIT_INFO:
+        ret = sys_exit_info(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_PROCESS_SELF:
+        ret = (i64)p->pid;
+        break;
+    case TWEAK_SYS_PROCESS_TERMINATE: {
+        HandleEnt e;
+        ret = lookup(p, (i64)a0, HANDLE_PROC, HANDLE_RIGHT_MANAGE, &e);
+        if (ret == 0) {
+            Process *target = e.obj;
+            if (target->state != PSTATE_LIVE) {
+                ret = -TWEAK_ERR_STATE;
+            } else if (target == p) {
+                return end_process(p, frame, num, (i64)(int)a1, TWEAK_EXIT_KILLED);
+            } else {
+                process_kill(target, (i64)(int)a1, TWEAK_EXIT_KILLED, 0);
+            }
+        }
+        break;
+    }
+    case TWEAK_SYS_VM_RESERVE: {
+        u64 at = 0;
+        ret = a2 > 0xFFFFFFFFULL || a3 > 0xFFFFFFFFULL ? -TWEAK_ERR_INVAL
+                                                      : vm_reserve(&p->vm, a0, a1, (u32)a2, (u32)a3, &at);
+        if (ret == 0) {
+            ret = (i64)at;
+        }
+        break;
+    }
+    case TWEAK_SYS_VM_COMMIT:
+        ret = a2 > 7 ? -TWEAK_ERR_INVAL : vm_commit(&p->vm, a0, a1, (u32)a2);
+        break;
+    case TWEAK_SYS_VM_DECOMMIT:
+        ret = vm_decommit(&p->vm, a0, a1);
+        break;
+    case TWEAK_SYS_VM_RELEASE:
+        ret = vm_release(&p->vm, a0);
+        break;
+    case TWEAK_SYS_VM_PROTECT: {
+        u32 old = 0;
+        ret = a2 > 7 ? -TWEAK_ERR_INVAL : vm_protect(&p->vm, a0, a1, (u32)a2, &old);
+        if (ret == 0) {
+            ret = old;
+        }
+        break;
+    }
+    case TWEAK_SYS_VM_QUERY: {
+        TweakVmInfo info;
+        if (a2 < sizeof(info)) {
+            ret = -TWEAK_ERR_INVAL;
+        } else {
+            ret = vm_query(&p->vm, a0, &info);
+            if (ret == 0 && copy_to_user(p->cr3, a1, &info, sizeof(info)) != 0) {
+                ret = -TWEAK_ERR_FAULT;
+            }
+        }
+        break;
+    }
+    case TWEAK_SYS_SECTION_CREATE:
+        ret = sys_section_create(p, a0, a1);
+        break;
+    case TWEAK_SYS_SECTION_MAP:
+        ret = sys_section_map(p, (i64)a0, a1, a2, a3, a4);
+        break;
+    case TWEAK_SYS_SECTION_UNMAP:
+        ret = vm_unmap_section(&p->vm, a0);
+        break;
+    case TWEAK_SYS_EXC_HANDLER:
+        ret = sys_exc_handler(p, a0);
+        break;
+    case TWEAK_SYS_EXC_RETURN:
+        if (!t->in_exception) {
+            ret = -TWEAK_ERR_STATE;
+        } else if (a1 == TWEAK_EXC_TERMINATE) {
+            process_kill(p, -1, TWEAK_EXIT_FAULT, 0);
+            accept_check();
+            return sched_switch(frame, 0);
+        } else if (a1 != TWEAK_EXC_CONTINUE) {
+            ret = -TWEAK_ERR_INVAL;
+        } else {
+            ret = exc_continue(t, frame, a0);
+            restored = ret == 0;
+        }
+        break;
+    case TWEAK_SYS_ABI_INFO:
+        ret = sys_abi_info(a0);
+        break;
+    default:
+        ret = -TWEAK_ERR_NOSYS;
+        break;
+    }
+    if (blocked) {
+        return sched_switch(frame, 0);
+    }
+    accept_syscall_result(p, num, ret);
+    if (!restored) {
+        frame->rax = (u64)ret;
+    }
+    accept_check();
+    return frame;
+}

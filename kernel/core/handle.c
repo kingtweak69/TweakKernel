@@ -36,14 +36,29 @@ static int slot_of(const HandleTable *table, i64 id, int *index_out) {
 }
 
 i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags) {
-    if (table == 0 || type == HANDLE_NONE) {
+    return handle_install(table, type, base, length, 0, flags);
+}
+
+int handle_free_slots(const HandleTable *table) {
+    int n = 0;
+    for (int i = 0; table && i < HANDLE_SLOTS; i++) {
+        const HandleEnt *ent = &table->ent[i];
+        if (ent->type == HANDLE_NONE && ent->generation != 0 && ent->generation <= HANDLE_GEN_MAX) {
+            n++;
+        }
+    }
+    return n;
+}
+
+i64 handle_install(HandleTable *table, u32 type, u64 base, u64 length, void *obj, u32 flags) {
+    if (table == 0 || type == HANDLE_NONE || type > HANDLE_TYPE_MAX || (flags & ~HANDLE_RIGHTS_ALL)) {
         return -1;
     }
     if (type == HANDLE_MAP) {
-        if (user_span_ok(base, length) != 0) {
+        if (user_span_ok(base, length) != 0 || obj != 0) {
             return -1;
         }
-    } else if (type != HANDLE_PORT && type != HANDLE_PROC) {
+    } else if (type != HANDLE_PORT && type != HANDLE_PROC && obj == 0) {
         return -1;
     }
     for (int i = 0; i < HANDLE_SLOTS; i++) {
@@ -58,6 +73,7 @@ i64 handle_open(HandleTable *table, u32 type, u64 base, u64 length, u32 flags) {
         ent->flags = flags;
         ent->base = base;
         ent->length = length;
+        ent->obj = obj;
         return ((i64)ent->generation << HANDLE_GEN_SHIFT) | (i64)(i + 1);
     }
     return -1;
@@ -92,6 +108,7 @@ int handle_close(HandleTable *table, i64 id) {
     ent->flags = 0;
     ent->base = 0;
     ent->length = 0;
+    ent->obj = 0;
     if (ent->generation >= HANDLE_GEN_MAX) {
         ent->generation = 0;
     } else {

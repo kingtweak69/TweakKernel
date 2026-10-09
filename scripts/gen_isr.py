@@ -17,6 +17,11 @@ def main() -> None:
         asm.append("    jmp isr_common")
     asm.append("")
     asm.append("isr_common:")
+    # From ring 3, make the kernel GS base active (vector at 0, err at 8, rip at 16, cs at 24).
+    asm.append("    testb $3, 24(%rsp)")
+    asm.append("    jz 2f")
+    asm.append("    swapgs")
+    asm.append("2:")
     for reg in ["rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]:
         asm.append(f"    pushq %{reg}")
     asm.append("    cld")
@@ -30,6 +35,11 @@ def main() -> None:
     asm.append("    jz 1f")
     asm.append("    movq %rax, %rbx")
     asm.append("1:")
+    # Returning to ring 3 (possibly another thread's frame): restore user GS. CS is at 144.
+    asm.append("    testb $3, 144(%rbx)")
+    asm.append("    jz 3f")
+    asm.append("    swapgs")
+    asm.append("3:")
     asm.append("    movq %rbx, %rsp")
     for reg in ["r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rbx", "rdx", "rcx", "rax"]:
         asm.append(f"    popq %{reg}")

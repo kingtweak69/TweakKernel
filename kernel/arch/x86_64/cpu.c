@@ -1,5 +1,6 @@
 #include "tweak/arch.h"
 #include "tweak/layout.h"
+#include "tweak/panic.h"
 
 ArchGs g_arch_gs;
 
@@ -18,9 +19,11 @@ static void wrmsr(u32 msr, u64 value) {
 
 void arch_syscall_init(void) {
     extern void syscall_entry(void);
+    extern void syscall_compat_reject(void);
     const u32 MSR_EFER = 0xC0000080;
     const u32 MSR_STAR = 0xC0000081;
     const u32 MSR_LSTAR = 0xC0000082;
+    const u32 MSR_CSTAR = 0xC0000083;
     const u32 MSR_SFMASK = 0xC0000084;
     const u32 MSR_GS_BASE = 0xC0000101;
     const u32 MSR_KERNEL_GS_BASE = 0xC0000102;
@@ -28,15 +31,27 @@ void arch_syscall_init(void) {
     efer |= 1ULL | (1ULL << 11);
     wrmsr(MSR_EFER, efer);
     arch_paging_apply_nx();
-    /* Until FP context ownership exists, user x87/SIMD raises contained #NM. */
-    u64 cr0 = arch_read_cr0() | (1ULL << 3);
-    __asm__ volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
+    /* M4: user x87/SSE is owned per thread (see fpu.c), not trapped with CR0.TS. */
     wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
+    /* Compatibility-mode SYSCALL (AMD) must never dispatch through a
+     * reset-state CSTAR. It is unreachable while the GDT exposes no DPL3
+     * compat code segment; point it at a safe reject stub regardless. */
+    wrmsr(MSR_CSTAR, (u64)(uptr)syscall_compat_reject);
     /* TF IF DF NT AC. IF stays set in the saved user RFLAGS, not in the kernel window. */
     wrmsr(MSR_SFMASK, 0x44700ULL);
-    wrmsr(MSR_GS_BASE, 0);
-    wrmsr(MSR_KERNEL_GS_BASE, (u64)(uptr)&g_arch_gs);
+    /* M4: kernel code always runs with the kernel GS base active. Every entry
+     * from ring 3 (SYSCALL and interrupts) executes SWAPGS, and every return to
+     * ring 3 swaps back, so the inactive KERNEL_GS_BASE holds the user's base. */
+    wrmsr(MSR_GS_BASE, (u64)(uptr)&g_arch_gs);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
+}
+
+/* Reached only from syscall_compat_reject, on the kernel stack with the
+ * kernel GS base already active. Deterministic, privilege-safe stop: it
+ * cannot return to ring 3. Unreachable in the shipping kernel. */
+void kernel_compat_reject(void) {
+    panic("compat-mode syscall rejected");
 }
 
 void arch_halt(void) {
