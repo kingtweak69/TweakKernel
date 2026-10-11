@@ -85,7 +85,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.5.0-m4" \
+    "TweakKernel 0.6.0-m5" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -139,14 +139,26 @@ for needle in \
     "m4: process exit" \
     "m4: malformed and limits" \
     "m4: accounting procs=0 threads=0 objects=0 section-pages=0" \
-    "M4_OK TweakKernel 0.5.0-m4"
+    "M4_OK TweakKernel 0.5.0-m4" \
+    "m5: handles" \
+    "m5: wait-all" \
+    "m5: mutex" \
+    "m5: suspend" \
+    "m5: context" \
+    "m5: apc" \
+    "m5: namespace" \
+    "m5: image" \
+    "m5: file" \
+    "m5: completion" \
+    "m5: accounting procs=0 threads=0 objects=0 section-pages=0" \
+    "M5_OK TweakKernel 0.6.0-m5"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -230,6 +242,25 @@ if [ -n "$m4_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+m5_line=$(first_line "M5_OK TweakKernel 0.6.0-m5")
+if [ -n "$m5_line" ]; then
+    if [ "$(grep -c "M5_OK" "$LOG")" -ne 1 ]; then
+        echo "M5_OK printed more than once" >&2
+        fail=1
+    fi
+    prev=0
+    for earlier in "M4_OK TweakKernel 0.5.0-m4" "m5: handles" "m5: wait-all" "m5: mutex" "m5: suspend" \
+        "m5: context" "m5: apc" "m5: namespace" "m5: image" "m5: file" "m5: completion" "m5: done" \
+        "status=0 name=m5-main" "m5: accounting"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m5_line" ] || [ "$n" -lt "$prev" ]; then
+            echo "M5_OK is not after (in order): $earlier" >&2
+            fail=1
+        fi
+        [ -n "$n" ] && prev=$n
+    done
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -239,5 +270,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M4 acceptance passed (QEMU status $QEMU_RC)"
+echo "M5 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

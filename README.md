@@ -1,16 +1,19 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 4 (`0.5.0-m4` on
-`develop/m4`) separates processes from threads and adds the first native
-object/wait substrate: first-class user threads with per-thread FP/SIMD and
-FS/GS bases, refcounted waitable objects (processes, threads, ports, events,
-semaphores, sections), generic rights-narrowing handle duplication,
-reserve/commit virtual memory, shared sections and user exception delivery.
+Freestanding x86_64 kernel for TweakOS. Milestone 5 (`0.6.0-m5` on
+`develop/m5`) turns the M4 process/thread/object substrate into a fuller
+runtime: growable per-process handle tables, `WAIT_ALL`, mutexes with
+abandonment, user APCs with alertable waits, thread suspend/resume and
+get/set context, a named object namespace, image sections with per-page
+W^X for PE mapping, a file object model with a RAM backend, I/O completion
+queues with an async submit path, XSAVE/AVX extended state (with an FXSAVE
+fallback), and real SMP primitives with a documented locking architecture.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
-themselves provide Windows application compatibility. M0–M3 acceptance runs
-before M4 acceptance. M3 is frozen at annotated tag `v0.4.0-m3`
-(`60596d2cb87b7abff3c830809b2a29a1c658f116`); M2 at `v0.3.0-m2` (`b233788`).
+themselves provide Windows application compatibility. M0–M4 acceptance runs
+before M5 acceptance. M4 is frozen at annotated tag `v0.5.0-m4`
+(`378bc5480f87e000111afc7da61fdec81a8d9110`); M3 at `v0.4.0-m3`
+(`60596d2`).
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
@@ -30,7 +33,7 @@ GNU make. QEMU and OVMF are required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-make test     # host unit tests (M0-M3 suites plus the M4 production-code harness)
+make test     # host unit tests (M0-M5 production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU and require the serial proof
 make check    # test, then qemu
@@ -56,9 +59,9 @@ storage so OVMF can treat it as a removable ESP. Serial is COM1
 Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
 `task: worker ran`, `M0_OK`, the M1 ring-3 markers, `M2_OK`,
-`M3_OK TweakKernel 0.4.0-m3`, every M4 stage marker and
-`M4_OK TweakKernel 0.5.0-m4`, and that does not contain `PANIC:` or any failure
-text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
+`M3_OK TweakKernel 0.4.0-m3`, `M4_OK TweakKernel 0.5.0-m4`, every M5 stage
+marker and `M5_OK TweakKernel 0.6.0-m5`, and that does not contain `PANIC:`
+or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ## Layout
 
@@ -81,9 +84,9 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 
 ## Status
 
-M0–M3 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`).
-Reports: [M0](docs/M0-REPORT.md), [M1](docs/M1-REPORT.md),
-[M2](docs/M2-REPORT.md), [M3](docs/M3-REPORT.md), [M4](docs/M4-REPORT.md).
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the design,
-[docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
-[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M4 is not tagged.
+M0–M4 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`,
+`v0.5.0-m4`). Reports: [M0](docs/M0-REPORT.md), [M1](docs/M1-REPORT.md),
+[M2](docs/M2-REPORT.md), [M3](docs/M3-REPORT.md), [M4](docs/M4-REPORT.md),
+[M5](docs/M5-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
+design, [docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
+[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M5 is not tagged.

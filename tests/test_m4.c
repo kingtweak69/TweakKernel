@@ -202,7 +202,7 @@ static void test_thread_model(void) {
     CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK + 4, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, 0xFFFFFFFFFFFFF000ULL, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
-    CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK, 0, 2, 0, 0) == -TWEAK_ERR_INVAL); /* bit 0 is CREATE_SUSPENDED since M5 */
     CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK, 0, 0, TWEAK_HHDM_BASE, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_THREAD_CREATE, ENTRY, STACK, 0, 0, 0, 0x800000000000ULL) == -TWEAK_ERR_INVAL);
     CHECK(thread_records_live() == before && p->nthreads == 1);
@@ -641,7 +641,7 @@ static void test_sections(void) {
     Process *p = start("t-sec");
     Process *q = proc_create("t-sec2", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
     CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 0, 0) == -TWEAK_ERR_INVAL);
-    CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 4096, 1) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 4096, 2) == -TWEAK_ERR_INVAL); /* bit 0 is IMAGE since M5 */
     CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, (4ULL << 20) + 1, 0) == -TWEAK_ERR_INVAL);
     long frames = sim_live;
     sim_budget = 1;
@@ -1101,9 +1101,9 @@ static void test_review_exceptions(void) {
 
 static void test_abi(void) {
     start("t-abi");
-    CHECK(SYS0(TWEAK_SYS_ABI) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 0) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 1) == 48);
-    CHECK(SYS1(TWEAK_SYS_ABI_INFO, 2) == 0x3FF && SYS1(TWEAK_SYS_ABI_INFO, 3) == -TWEAK_ERR_INVAL);
-    CHECK(SYS0(48) == -TWEAK_ERR_NOSYS && SYS0(0xFFFFFFFFFFFFFFFFULL) == -TWEAK_ERR_NOSYS);
+    CHECK(SYS0(TWEAK_SYS_ABI) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 0) == 2 && SYS1(TWEAK_SYS_ABI_INFO, 1) >= 48);
+    CHECK((SYS1(TWEAK_SYS_ABI_INFO, 2) & 0x3FF) == 0x3FF && SYS1(TWEAK_SYS_ABI_INFO, 3) == -TWEAK_ERR_INVAL);
+    CHECK(SYS0(TWEAK_SYS_COUNT) == -TWEAK_ERR_NOSYS && SYS0(0xFFFFFFFFFFFFFFFFULL) == -TWEAK_ERR_NOSYS);
     CHECK(SYS1(TWEAK_SYS_HANDLE_INFO, 0) == -TWEAK_ERR_BADH && SYS1(TWEAK_SYS_HANDLE_INFO, -1) == -TWEAK_ERR_BADH);
     CHECK(SYS3(TWEAK_SYS_EXIT_INFO, 0x101, 0, 32) == -TWEAK_ERR_BADH);
     CHECK(tweak_syscall_supported(TWEAK_SYS_ABI_INFO) && !tweak_syscall_supported(TWEAK_SYS_COUNT));

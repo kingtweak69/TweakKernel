@@ -3,6 +3,7 @@
 #include "tweak/arch.h"
 #include "tweak/console.h"
 #include "tweak/heap.h"
+#include "tweak/io.h"
 #include "tweak/kproc.h"
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
@@ -23,6 +24,8 @@ extern const unsigned char user_m4_parent_elf[], user_m4_child_elf[], user_m4_mt
 extern const unsigned char user_m4_compat_elf[];
 extern const unsigned int user_m4_parent_elf_len, user_m4_child_elf_len, user_m4_mt_elf_len, user_m4_exc_elf_len;
 extern const unsigned int user_m4_compat_elf_len;
+extern const unsigned char user_m5_main_elf[];
+extern const unsigned int user_m5_main_elf_len;
 
 static int g_preempts;
 static int g_pf;
@@ -48,6 +51,9 @@ static int g_m3_done;
 static int g_m3_exited;
 static int g_m4_done;
 static int g_m4_exited;
+static int g_m5_done;
+static int g_m5_exited;
+static u64 g_m5_pages;
 static int g_orphan_ok;
 static u64 g_reuse_pid;
 static int g_reuse_slot = -1;
@@ -192,12 +198,38 @@ int accept_idle(void) {
             klog("m4: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M4_OK TweakKernel 0.5.0-m4\n");
+            g_m5_pages = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+            klog("m5: start free-pages=%u heap-pages=%u\n", (unsigned)pmm_free_pages(),
+                 (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            if (!proc_create("m5-main", user_m5_main_elf, user_m5_main_elf_len, 1, -1)) {
+                panic("M5 acceptance process creation failed");
+            }
+            return 1;
         } else {
             klog("m4: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
                  threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m4_pages);
         }
     }
-    if (!g_m4_done) {
+    if (g_m4_done && g_m5_exited && !g_m5_done) {
+        u32 procs = proc_records_live();
+        u32 threads = thread_records_live();
+        u32 objs = sync_live_events() + sync_live_semaphores() + sync_live_mutexes() + section_live_count() +
+                   port_live_count() + file_live_count() + completion_live_count() + namespace_live();
+        u64 spages = section_live_pages();
+        u64 now = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+        u64 slack = (heap_committed() >> 21) + 2;
+        int pages_ok = now <= g_m5_pages && g_m5_pages - now <= slack;
+        if (procs == 0 && threads == 0 && objs == 0 && spages == 0 && !g_leak && pages_ok) {
+            g_m5_done = 1;
+            klog("m5: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
+                 (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            klog("M5_OK TweakKernel 0.6.0-m5\n");
+        } else {
+            klog("m5: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
+                 threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m5_pages);
+        }
+    }
+    if (!g_m5_done) {
         klog("acceptance: incomplete, no runnable process\n");
     }
     return 0;
@@ -303,6 +335,9 @@ void accept_exit_call(const Process *p, u64 num, i64 status) {
     }
     if (status == 0 && !tweak_strcmp(p->name, "m4-parent")) {
         g_m4_exited = 1;
+    }
+    if (status == 0 && !tweak_strcmp(p->name, "m5-main")) {
+        g_m5_exited = 1;
     }
     if (status == 0 && tweak_strcmp(p->name, "tweak-init") == 0) {
         g_init_exit = 1;

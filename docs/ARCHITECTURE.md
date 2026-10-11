@@ -639,18 +639,76 @@ DPL3 code descriptor is the 64-bit index 7, so compatibility mode is
 unreachable from ring 3. 32-bit user mode is out of scope and is rejected,
 not deferred. Details and evidence are in docs/M4-REPORT.md §1a/§4a.
 
-### Concurrency (UP now, SMP later)
+### Concurrency and the M5 locking architecture
 
-Everything above relies on interrupts being masked in the kernel on one CPU.
-No locks are present and none are faked. SMP will need: a scheduler lock over
-the thread table and run state; a per-object dispatcher lock held across
-`signaled`/`consume`/queue changes (destroy outside it); a per-process
-handle-table lock; a per-address-space lock across region-table and
-page-table mutation, with TLB shootdown before frames are freed and before
-protection is reduced; an IPI to stop a target thread running elsewhere
-during `process_kill`/thread termination; per-CPU GS blocks (`g_arch_gs`),
-per-CPU FP owner and deferred-stack lists. User copies would also need
-fault-recoverable copy routines or an address-space lock held across them.
+The kernel still runs on one CPU with interrupts masked in kernel code
+(except across `arch_idle_wait`), so there is no contention yet and no lock
+is required for correctness today. M5 makes the concurrency model explicit
+and lays the groundwork so SMP can be added structure by structure in M6
+without redesigning it. `tweak_cpu_count()` returns 1 and no AP is started.
+
+**Real primitives.** `include/tweak/spinlock.h` provides a test-and-set
+`TweakSpinlock` (acquire/release barriers, `pause` spin) and atomic u32
+counter/CAS helpers, all built on the compiler's LOCK-prefixed atomics (no
+libatomic needed for aligned words; plain ops plus a barrier on UP). These
+are not placebo: the only one wired in so far guards genuinely shared state.
+
+**First use — the object reference count.** A `KObject`'s `refs` is the one
+field already shared across address spaces: a handle or a blocked wait in
+another process holds a counted reference. `kobj_ref` (bounded CAS loop),
+`kobj_unref` (atomic decrement, destroy on the 0 transition) and the
+`kobj_signal` pin are now atomic, so cross-process reference counting is
+already SMP-correct and the last-reference destroy still runs exactly once.
+Everything else below remains protected by "one CPU, interrupts masked"
+until its lock is introduced.
+
+**Ownership and the lock that will protect each structure.** Audit of the
+mutable shared state, the lock that will cover it under SMP, and its scope:
+
+| Structure | Lock (M6) | Scope |
+|---|---|---|
+| thread table, run state, `g_cur` | `LOCK_SCHED` (per run queue or global) | pick/adopt/block/unblock, state transitions |
+| a dispatcher object's wait queue + `signaled`/`consume` | `LOCK_DISPATCH` (per object) | `kobj_signal`, wait link/unlink, consume; held across the whole wait-all evaluation |
+| `KObject.refs` | lock-free (atomic) | reference count only |
+| process/thread records, PID/TID allocation | `LOCK_SCHED` | create/terminate/reap, `nthreads` |
+| a process handle table | `LOCK_HANDLES` (per process) | lookup/install/close/grow |
+| a process VM region table + its page tables | `LOCK_AS` (per address space) | reserve/commit/decommit/protect/map; TLB shootdown before freeing or reducing |
+| section pool, per-section view/W^X counters, `g_section_pages` | `LOCK_OBJPOOL` | create/destroy, map/unmap view accounting |
+| event/semaphore/mutex/file/completion/port pools | `LOCK_OBJPOOL` | slot allocation and free |
+| mutex owner + recursion + owned list | `LOCK_DISPATCH` (the mutex) + owner thread | acquire/release/abandon |
+| APC queue, suspend count | `LOCK_SCHED` (the target thread) | queue/deliver/flush, suspend/resume |
+| named namespace table | `LOCK_NAMESPACE` (global) | insert/lookup/forget |
+| completion queue ring | `LOCK_DISPATCH` (the queue) | post/dequeue |
+
+**Lock ordering (acquire in this order; release in reverse).** A deadlock-free
+hierarchy, outermost first:
+
+```
+LOCK_SCHED  >  LOCK_AS  >  LOCK_HANDLES  >  LOCK_OBJPOOL  >  LOCK_NAMESPACE  >  LOCK_DISPATCH
+```
+
+Rules that keep it acyclic: `destroy` runs with no dispatcher lock held (the
+last `kobj_unref` may free an object, which must not nest another object's
+lock); a wait-all takes each object's `LOCK_DISPATCH` in ascending object
+address and releases them together, so two wait-alls can never deadlock;
+cross-process handle duplication takes the source and target
+`LOCK_HANDLES` in ascending process-slot order; `process_kill` takes
+`LOCK_SCHED` first, then the target `LOCK_AS`, and performs the TLB shootdown
+before any frame is freed. Allocation that can block or call the PMM/heap is
+done outside `LOCK_OBJPOOL` wherever a slot can be reserved first.
+
+**What SMP still needs (M6).** Per-CPU state (`include/tweak/percpu.h`):
+each CPU gets its own GS block so SWAPGS reaches per-CPU data, its own TSS
+and double-fault/IST stacks, its own FP/TLS owner and deferred-kstack list,
+and either a per-CPU run queue or a shared one under `LOCK_SCHED`. AP
+bring-up (LAPIC discovery, the trampoline, `IA32_APIC_BASE`, per-CPU
+`arch_syscall_init`), cross-CPU thread stop for `process_kill`/terminate
+(an IPI), and TLB shootdown (an IPI with a generation count) are all M6.
+User copies will need either fault-recoverable copy routines or `LOCK_AS`
+held across them. Holding a spinlock across `sti; hlt` in the idle path is
+forbidden under SMP and will become a release/re-acquire then. None of this
+is faked in M5: the primitives exist, the one safe use is wired, and the
+rest is documented, not stubbed.
 
 ### Acceptance harness
 
