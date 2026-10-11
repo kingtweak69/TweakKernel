@@ -545,6 +545,7 @@ static void test_dup(void) {
         CHECK(sys6(TWEAK_SYS_HANDLE_DUP, (u64)ev, HANDLE_RIGHT_WAIT, (u64)qh, 0, 0, 0) > 0);
         filled++;
     }
+    CHECK(filled > 0);
     u32 refs = o->refs;
     CHECK(sys6(TWEAK_SYS_HANDLE_DUP, (u64)ev, HANDLE_RIGHT_WAIT, (u64)qh, 0, 0, 0) == -TWEAK_ERR_NOMEM &&
           o->refs == refs);
