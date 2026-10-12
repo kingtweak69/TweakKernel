@@ -3,6 +3,7 @@
 #include "tweak/arch.h"
 #include "tweak/frame.h"
 #include "tweak/handle.h"
+#include "tweak/io.h"
 #include "tweak/kobject.h"
 #include "tweak/port.h"
 #include "tweak/sched.h"
@@ -26,6 +27,12 @@
 #define THREAD_CAP 32
 #define PROC_THREAD_MAX 16
 #define KSTACK_BYTES 16384u
+#define THREAD_APC_MAX 32u
+
+typedef struct {
+    u64 routine;
+    u64 args[3];
+} ApcEntry;
 
 /* Disjoint identifier ranges that fit Windows' 32-bit DWORD ids:
  * PIDs 1..0x3FFFFFFF, TIDs 0x40000000..0x7FFFFFFF. Never reused in a boot. */
@@ -34,13 +41,15 @@
 #define TWEAK_TID_MAX 0x7FFFFFFFULL
 
 enum { PSTATE_FREE = 0, PSTATE_LIVE = 1, PSTATE_DYING = 2, PSTATE_DEAD = 3 };
-enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4 };
+enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4, WK_COMPLETION = 5 };
 
 typedef struct {
     u8 kind;
     u8 count;
     u8 has_timeout;
-    u8 pad;
+    u8 all; /* WK_OBJECTS: wait-all */
+    u8 alertable; /* a queued user APC ends the wait with WAIT_IO_COMPLETION */
+    u8 pad[3];
     int port;   /* WK_RECV: port slot */
     u32 len;    /* WK_RECV: receive capacity */
     u64 user;   /* WK_RECV: destination user address */
@@ -69,12 +78,13 @@ typedef struct Process {
     u32 exit_reason;
     u64 exit_detail;
     u64 exc_handler; /* process-wide user exception entry, or 0 */
+    u64 apc_dispatcher; /* process-wide user APC entry, or 0 */
     HandleTable handles;
     VmSpace vm;
 } Process;
 
-typedef struct Thread {
-    u8 fpu[ARCH_FPU_BYTES] TWEAK_ALIGN(16); /* FXSAVE image, first for alignment */
+typedef struct TWEAK_ALIGN(64) Thread {
+    u8 fpu[ARCH_FPU_BYTES] TWEAK_ALIGN(64); /* FXSAVE/XSAVE image, first and 64-aligned */
     KObject obj; /* signaled when DEAD */
     u64 tid;
     u8 state;
@@ -95,6 +105,13 @@ typedef struct Thread {
     u64 pending_user;
     u32 pending_len;
     u8 kbuf[PORT_MSG];
+    KMutex *owned; /* mutexes this thread owns (abandoned at termination) */
+    u32 suspend;   /* suspend count; > 0 never runs and never consumes */
+    u8 apc_head;
+    u8 apc_count;
+    u8 apc_deliver; /* build an APC frame at the next return to user mode */
+    u8 pad2;
+    ApcEntry apc[THREAD_APC_MAX]; /* user APC ring: plain values, no references */
 } Thread;
 
 /* Accessors. */
@@ -126,8 +143,15 @@ void proc_unmap_pages(Process *p, u64 base, u32 pages);
 /* Blocking. Each records the wait on the current thread and marks it
  * BLOCKED; the syscall layer must then return sched_block_switch(frame). */
 void wait_sleep(Thread *t, InterruptFrame *frame, u64 ticks);
-int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int *blocked);
+/* all = 0: wait-any (result is the index, + TWEAK_WAIT_ABANDONED when that
+ * acquisition was an abandoned mutex). all = 1: wait-all (result 0, or
+ * TWEAK_WAIT_ABANDONED + the lowest abandoned index); the same object may
+ * not appear twice (INVAL). Nothing is consumed unless the wait completes. */
+int wait_objects(Thread *t, InterruptFrame *frame, KObject **objs, u32 count, u64 timeout, int all, int alertable,
+                 int *blocked);
 int wait_recv(Thread *t, InterruptFrame *frame, int port, u64 user, u32 len);
+/* Blocks on a completion queue; dequeues one record to user at wake time. */
+int wait_completion(Thread *t, InterruptFrame *frame, KCompletion *c, u64 user);
 int wait_child(Thread *t, InterruptFrame *frame, Process *child, i64 handle);
 
 InterruptFrame *sched_switch(InterruptFrame *frame, int keep_ready);
@@ -140,6 +164,19 @@ InterruptFrame *sched_start(void);
 /* FS/GS base access that honours the live hardware copy. */
 void thread_sync_tls(Thread *t);
 void thread_set_tls(Thread *t, u32 which, u64 base);
+/* M5 thread control. All return 0 / a documented value or -TWEAK_ERR_*. */
+int thread_suspend(Thread *t, u32 *prev);
+int thread_resume(Thread *t, u32 *prev);
+/* Queues a user APC; wakes the target if it is in an alertable wait. */
+int thread_queue_apc(Thread *t, u64 routine, const u64 args[3]);
+/* Drops every queued APC of p's threads (dispatcher cleared). */
+void process_flush_apcs(Process *p);
+/* Builds the APC frame on the user stack if one is due. Returns 0, or -1
+ * when the record cannot be written (the caller terminates the process). */
+int thread_deliver_apc(Thread *t, InterruptFrame *f);
+/* Live FP image of t into t->fpu, and back to hardware after an edit. */
+void thread_sync_fpu(Thread *t);
+void thread_load_fpu(Thread *t);
 /* Forces the next same-frame syscall return through IRETQ (full restore). */
 void sched_force_iret(void);
 /* Releases one handle-table entry's reference (MAP entries own no object). */

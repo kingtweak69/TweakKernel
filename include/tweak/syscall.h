@@ -66,7 +66,31 @@
 #define TWEAK_SYS_EXC_HANDLER 45u
 #define TWEAK_SYS_EXC_RETURN 46u
 #define TWEAK_SYS_ABI_INFO 47u
-#define TWEAK_SYS_COUNT 48u
+/* M5 (append-only). */
+#define TWEAK_SYS_HANDLE_LIMIT 48u
+#define TWEAK_SYS_WAIT_MULTIPLE 49u
+#define TWEAK_SYS_MUTEX_CREATE 50u
+#define TWEAK_SYS_MUTEX_RELEASE 51u
+#define TWEAK_SYS_THREAD_SUSPEND 52u
+#define TWEAK_SYS_THREAD_RESUME 53u
+#define TWEAK_SYS_THREAD_TERMINATE 54u
+#define TWEAK_SYS_THREAD_GET_CONTEXT 55u
+#define TWEAK_SYS_THREAD_SET_CONTEXT 56u
+#define TWEAK_SYS_APC_DISPATCHER 57u
+#define TWEAK_SYS_APC_QUEUE 58u
+#define TWEAK_SYS_APC_RETURN 59u
+#define TWEAK_SYS_NS_CREATE 60u
+#define TWEAK_SYS_NS_OPEN 61u
+#define TWEAK_SYS_FILE_CREATE 62u
+#define TWEAK_SYS_FILE_READ 63u
+#define TWEAK_SYS_FILE_WRITE 64u
+#define TWEAK_SYS_FILE_QUERY 65u
+#define TWEAK_SYS_COMPLETION_CREATE 66u
+#define TWEAK_SYS_COMPLETION_POST 67u
+#define TWEAK_SYS_COMPLETION_GET 68u
+#define TWEAK_SYS_IO_SUBMIT 69u
+#define TWEAK_SYS_IO_CANCEL 70u
+#define TWEAK_SYS_COUNT 71u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -99,11 +123,30 @@
 #define TWEAK_FEATURE_VM (1u << 7)
 #define TWEAK_FEATURE_SECTION (1u << 8)
 #define TWEAK_FEATURE_EXCEPTION (1u << 9)
+#define TWEAK_FEATURE_HANDLE_GROWTH (1u << 10)
+#define TWEAK_FEATURE_WAIT_ALL (1u << 11)
+#define TWEAK_FEATURE_MUTEX (1u << 12)
+#define TWEAK_FEATURE_SUSPEND (1u << 13)
+#define TWEAK_FEATURE_CONTEXT (1u << 14)
+#define TWEAK_FEATURE_APC (1u << 15)
+#define TWEAK_FEATURE_NAMESPACE (1u << 16)
+#define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
+#define TWEAK_FEATURE_FILE (1u << 18)
+#define TWEAK_FEATURE_COMPLETION (1u << 19)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
+/* M5: added to the result when the acquisition was an abandoned mutex. */
+#define TWEAK_WAIT_ABANDONED 0x80
 #define TWEAK_WAIT_INFINITE (~0ULL)
 #define TWEAK_WAIT_MAX 8u
+
+/* WAIT_MULTIPLE flags. ALERTABLE also allows count 0 (an alertable sleep). */
+#define TWEAK_WAIT_ALL 1u
+#define TWEAK_WAIT_ALERTABLE 2u
+/* An alertable wait ended because a user APC is being delivered. */
+#define TWEAK_WAIT_IO_COMPLETION 0xC0
+#define TWEAK_MUTEX_OWNED 1u
 
 #define TWEAK_EVENT_MANUAL 1u
 #define TWEAK_EVENT_SIGNALED 2u
@@ -163,5 +206,103 @@ typedef struct {
     u64 reserved[2];
 } TweakExceptionRecord;
 _Static_assert(sizeof(TweakExceptionRecord) == 192, "TweakExceptionRecord v1 is 192 bytes");
+
+/* THREAD_CREATE flags (M5). */
+#define TWEAK_THREAD_SUSPENDED 1u
+#define TWEAK_SUSPEND_MAX 127u
+
+/* Thread context, version 1 (GET/SET_CONTEXT). flags selects the groups a
+ * SET applies; GET fills every group and reports them in flags. */
+#define TWEAK_CONTEXT_VERSION 1u
+#define TWEAK_CONTEXT_CONTROL 1u  /* rip, rsp, rflags */
+#define TWEAK_CONTEXT_INTEGER 2u  /* rax..r15 */
+#define TWEAK_CONTEXT_SEGMENTS 4u /* fs_base, gs_base */
+#define TWEAK_CONTEXT_FLOATING 8u /* fxsave (x87, MXCSR, XMM0-15) */
+#define TWEAK_CONTEXT_XSTATE 16u  /* ymm_hi (AVX upper halves), when enabled */
+#define TWEAK_CONTEXT_ALL 31u
+#define TWEAK_XSTATE_X87 1u
+#define TWEAK_XSTATE_SSE 2u
+#define TWEAK_XSTATE_AVX 4u
+typedef struct {
+    u32 size;
+    u32 version;
+    u32 flags;
+    u32 reserved0;
+    u64 rip, rsp, rflags;
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 fs_base, gs_base;
+    u64 xstate_mask; /* GET: TWEAK_XSTATE_* components present */
+    u64 reserved1[3];
+    u8 fxsave[512];  /* FXSAVE64 layout */
+    u8 ymm_hi[256];  /* YMM0..15 bits 255:128 */
+    u8 reserved2[48];
+} TweakThreadContext;
+_Static_assert(sizeof(TweakThreadContext) == 1024, "TweakThreadContext v1 is 1024 bytes");
+_Static_assert(__builtin_offsetof(TweakThreadContext, fxsave) == 208, "fxsave offset");
+
+/* User APC delivery record, version 1, written to the target's stack. */
+#define TWEAK_APC_VERSION 1u
+/* EXIT_INFO detail when a process dies because an APC frame could not be
+ * written to its thread's stack (reason FAULT). */
+#define TWEAK_APC_FAULT_DETAIL 0x100u
+typedef struct {
+    u32 size;
+    u32 version;
+    u64 routine;
+    u64 args[3];
+    u64 rip, rsp, rflags; /* context the APC interrupted */
+    u64 rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    u64 r8, r9, r10, r11, r12, r13, r14, r15;
+    u64 reserved[3];
+} TweakApcRecord;
+_Static_assert(sizeof(TweakApcRecord) == 208, "TweakApcRecord v1 is 208 bytes");
+
+/* SECTION_CREATE flags. IMAGE enforces W^X per page (for PE images with
+ * disjoint RX .text and RW .data in one section) instead of per object. */
+#define TWEAK_SECTION_IMAGE 1u
+
+/* NS_CREATE/NS_OPEN object classes (match the KOBJ_* kinds that are namable). */
+#define TWEAK_NS_EVENT 4u
+#define TWEAK_NS_SEMAPHORE 5u
+#define TWEAK_NS_SECTION 6u
+#define TWEAK_NS_MUTEX 7u
+/* NS_CREATE flag: open the existing object if the name is already taken
+ * (same class), instead of failing with STATE. */
+#define TWEAK_NS_OPEN_IF_EXISTS 1u
+#define TWEAK_NAME_MAX 64u
+
+/* File handle classes for IO_SUBMIT.op. */
+#define TWEAK_IO_READ 1u
+#define TWEAK_IO_WRITE 2u
+
+typedef struct {            /* FILE_QUERY, 16 bytes */
+    u64 size;
+    u64 capacity;
+} TweakFileInfo;
+_Static_assert(sizeof(TweakFileInfo) == 16, "TweakFileInfo v1 is 16 bytes");
+
+typedef struct {            /* COMPLETION_GET / POST record, 32 bytes */
+    u64 key;
+    i64 status;             /* >= 0 bytes, or negative TWEAK_ERR_* */
+    u64 info;               /* request id for an I/O completion */
+    u64 reserved;
+} TweakIoCompletion;
+_Static_assert(sizeof(TweakIoCompletion) == 32, "TweakIoCompletion v1 is 32 bytes");
+
+typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
+    u32 size;
+    u32 version;
+    u32 op;                 /* TWEAK_IO_READ or TWEAK_IO_WRITE */
+    u32 flags;
+    i64 file;
+    i64 completion;
+    u64 buffer;
+    u64 length;
+    u64 offset;
+    u64 key;
+} TweakIoRequest;
+_Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
+#define TWEAK_IO_REQUEST_VERSION 1u
 
 int tweak_syscall_supported(u64 id);

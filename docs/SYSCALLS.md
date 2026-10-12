@@ -348,3 +348,110 @@ the handler or an unwritable stack terminates the process.
   MANAGE. WAIT/CLOSE behaviour is unchanged.
 * **Blocked-wait ownership.** RECV and WAIT now hold their own reference to
   the port/process while blocked (previously implied by single threading).
+
+## M5 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`; the fixed-width structures below are all
+new (no M0–M4 layout changed). M5 appends calls 48–70; 0–47 keep their
+numbers and contracts. `ABI_INFO(1)` now returns 71 (the syscall count),
+and `ABI_INFO(2)` adds the feature bits `HANDLE_GROWTH (1<<10)`,
+`WAIT_ALL (1<<11)`, `MUTEX (1<<12)`, `SUSPEND (1<<13)`, `CONTEXT (1<<14)`,
+`APC (1<<15)`, `NAMESPACE (1<<16)`, `IMAGE_SECTION (1<<17)`,
+`FILE (1<<18)`, `COMPLETION (1<<19)`.
+
+### New handle types and rights
+
+Handle types: MUTEX 8, FILE 9, COMPLETION 10, DIRECTORY 11. New rights:
+SUSPEND 512, CONTEXT 1024, ALERT 2048 (`RIGHTS_ALL` is now `0xFFF`). MANAGE on
+a thread handle implies SUSPEND, CONTEXT and ALERT and can be narrowed to
+any of them; it never widens a handle that was already narrowed.
+
+### Handle ids and growth
+
+Process handle tables still start at 16 slots with the exact M1–M4 id layout
+`(generation << 8) | slot` for slots 1–255. HANDLE_LIMIT raises a process's
+own ceiling (up to 4096); the table then grows on the heap on demand. Ids
+for slots ≥ 256 additionally carry the high slot bits in id bits 32–39, so
+every old id keeps working and no id is ever reused across a close.
+
+### New results
+
+Waits add `TWEAK_WAIT_ABANDONED` (`0x80`, added to the index/0 result when a
+satisfied mutex was abandoned) and `TWEAK_WAIT_IO_COMPLETION` (`0xC0`, an
+alertable wait ended to deliver a user APC).
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 48 | `HANDLE_LIMIT` | new limit or 0 to query | previous limit |
+| 49 | `WAIT_MULTIPLE` | i64 handles, count 0..8, timeout, flags (1 ALL, 2 ALERTABLE) | index, 0 for wait-all, `0x102`, or `0xC0` |
+| 50 | `MUTEX_CREATE` | flags (1 = create owned) | mutex handle (WAIT, QUERY) |
+| 51 | `MUTEX_RELEASE` | mutex | previous recursion count; PERM if not the owner |
+| 52 | `THREAD_SUSPEND` | thread handle | previous suspend count |
+| 53 | `THREAD_RESUME` | thread handle | previous suspend count |
+| 54 | `THREAD_TERMINATE` | thread handle (MANAGE), status | 0, or does not return for self-last |
+| 55 | `THREAD_GET_CONTEXT` | thread (CONTEXT), buffer, size (≥ 1024) | 0; writes `TweakThreadContext` |
+| 56 | `THREAD_SET_CONTEXT` | thread (CONTEXT), buffer, size | 0; target must be suspended unless self |
+| 57 | `APC_DISPATCHER` | user entry or 0 | previous entry |
+| 58 | `APC_QUEUE` | thread (ALERT), routine, arg0, arg1, arg2 | 0 |
+| 59 | `APC_RETURN` | record pointer | resumes the interrupted context |
+| 60 | `NS_CREATE` | name, len, class, flags (1 OPEN_IF_EXISTS), a0, a1 | handle; STATE on collision |
+| 61 | `NS_OPEN` | name, len, class, rights | handle; BADH if absent/wrong class |
+| 62 | `FILE_CREATE` | initial size, capacity (≤ 1 MiB) | file handle (READ, WRITE, QUERY) |
+| 63 | `FILE_READ` | file (READ), buffer, len, offset | bytes read (0 at/after EOF) |
+| 64 | `FILE_WRITE` | file (WRITE), buffer, len, offset | bytes written; NOMEM past capacity |
+| 65 | `FILE_QUERY` | file (QUERY), buffer (≥ 16) | 0; writes `TweakFileInfo` |
+| 66 | `COMPLETION_CREATE` | – | completion handle (WAIT, SIGNAL, QUERY) |
+| 67 | `COMPLETION_POST` | completion (SIGNAL), key, status, info | 0; AGAIN when full |
+| 68 | `COMPLETION_GET` | completion (WAIT), buffer (≥ 32), timeout | 0 and dequeues; `0x102` on timeout |
+| 69 | `IO_SUBMIT` | `TweakIoRequest` pointer | request id; posts a completion |
+| 70 | `IO_CANCEL` | completion (SIGNAL), request id | STATE (synchronous backend: nothing to cancel) |
+
+Classes for NS_CREATE/NS_OPEN and IO_SUBMIT.op: event 4, semaphore 5,
+section 6, mutex 7; IO read 1, write 2.
+
+### Fixed-width structures (all little-endian, size-versioned)
+
+```c
+typedef struct { u32 size, version, flags, reserved0;   /* THREAD CONTEXT, 1024 bytes */
+    u64 rip, rsp, rflags;
+    u64 rax,rbx,rcx,rdx,rsi,rdi,rbp, r8,r9,r10,r11,r12,r13,r14,r15;
+    u64 fs_base, gs_base, xstate_mask, reserved1[3];
+    u8 fxsave[512];   /* FXSAVE64 layout: x87, MXCSR, XMM0-15 */
+    u8 ymm_hi[256];   /* YMM0-15 bits 255:128, present only when AVX is enabled */
+    u8 reserved2[48];
+} TweakThreadContext;                       /* groups: CONTROL 1, INTEGER 2, SEGMENTS 4, FLOATING 8, XSTATE 16 */
+
+typedef struct { u32 size, version; u64 routine, args[3];   /* APC RECORD, 208 bytes */
+    u64 rip, rsp, rflags; u64 rax..r15; u64 reserved[3]; } TweakApcRecord;
+
+typedef struct { u64 size, capacity; } TweakFileInfo;                 /* 16 bytes */
+typedef struct { u64 key; i64 status; u64 info, reserved; } TweakIoCompletion;  /* 32 bytes */
+typedef struct { u32 size, version, op, flags;                        /* IO REQUEST, 64 bytes */
+    i64 file, completion; u64 buffer, length, offset, key; } TweakIoRequest;
+```
+
+### Contracts (security-relevant)
+
+* **Context.** All user register state (EXC_RETURN, APC_RETURN,
+  SET_CONTEXT) flows through one validator: RIP nonzero canonical user, RSP
+  canonical user, CS/SS forced to user, RFLAGS reduced to the user-owned bits
+  with IF set (IOPL/NT/RF/VM/VIF/VIP cleared). FP images are rejected if they
+  carry MXCSR bits outside the CPU's mask (so FXRSTOR/XRSTOR cannot #GP in the
+  kernel); AVX state is refused unless AVX is enabled. A thread other than the
+  caller must be suspended before its context is set.
+* **APCs.** The kernel never runs the callback; it writes a record on the
+  thread's user stack and enters the process's dispatcher, exactly like
+  exception delivery. A queued APC wins over signaled objects in an alertable
+  wait and consumes nothing. An unwritable stack terminates the process.
+* **Mutexes.** Owned by a thread, recursive to a bounded count (STATE at the
+  ceiling, never a self-deadlock), released only by the owner (PERM
+  otherwise); a thread or process that dies owning one abandons it, reported
+  once to the next acquirer.
+* **Image sections.** `SECTION_CREATE` flag IMAGE makes W^X per page rather
+  than per object, so disjoint ranges may be RW and RX at once while no page
+  is ever both; ordinary sections keep the M4 object-level rule.
+* **Namespace.** Global, flat, case-sensitive; names 1–63 bytes of printable
+  ASCII; a name holds no reference and vanishes with the object, so a lookup
+  is never stale and an id is never resurrected.
