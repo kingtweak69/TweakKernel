@@ -202,7 +202,9 @@ for needle in \
     "via=ioapic" \
     "pci: ecam seg=0" \
     "nvme class=1.8.2 pcie msix" \
-    "functions via ecam"
+    "functions via ecam" \
+    "iommu: amd-vi" \
+    "iommu: self-test ok"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2

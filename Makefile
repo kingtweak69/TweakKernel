@@ -56,6 +56,8 @@ KERNEL_SRCS := \
 	kernel/platform/pc/pci.c \
 	kernel/platform/pc/pcidecode.c \
 	kernel/platform/pc/acpicheck.c \
+	kernel/platform/pc/iommu_pt.c \
+	kernel/platform/pc/iommu.c \
 	kernel/platform/pc/pit.c \
 	kernel/platform/pc/ps2.c \
 	kernel/arch/x86_64/cpu.c \
@@ -182,10 +184,10 @@ $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/bios/mbr.bi
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
 		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c \
-		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c
+		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c
 	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
 		kernel/core/pmm.c kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c \
-		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c \
+		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c \
 		kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c kernel/core/sched.c \
 		kernel/core/userva.c kernel/core/userelf.c
 
@@ -231,7 +233,7 @@ SAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sa
 HOST_MAIN_SRCS := tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c kernel/core/heap.c \
 	kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c \
 	kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c kernel/platform/pc/pcidecode.c \
-	kernel/platform/pc/acpicheck.c
+	kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c
 .PHONY: test-sanitize
 test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-host-tests $(HOST_MAIN_SRCS)

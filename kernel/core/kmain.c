@@ -19,6 +19,7 @@
 #include "kernel/platform/pc/apic.h"
 #include "tweak/acpi.h"
 #include "tweak/pci.h"
+#include "tweak/iommu.h"
 #include "tweak_build.h"
 
 static u64 g_heap_mapped;
@@ -183,6 +184,14 @@ void kmain(TweakHandoff *handoff) {
     }
 
     (void)pci_init();
+    if (iommu_init() == 0) {
+        int rc = iommu_self_test();
+        if (rc != 0) {
+            klog("iommu: self-test failed rc=%d\n", rc);
+            panic("iommu self-test failed");
+        }
+        klog("iommu: self-test ok (domain map, lookup, unmap, invalidate, completion wait)\n");
+    }
 
     fbdev_init(&handoff->fb);
     (void)ps2_init();

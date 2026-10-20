@@ -1,4 +1,6 @@
 #include "tweak/pci.h"
+#include "tweak/iommu.h"
+#include "tweak/vmm.h"
 #include "tweak/acpi.h"
 #include "tweak/bootinfo.h"
 #include "tweak/elf.h"
@@ -139,6 +141,42 @@ static void test_pmm_high(void) {
     }
     pmm_free(a);
     expect(pmm_high_free_pages() == 383 - 1, "pmm high balanced after frees");
+    /* Contiguous: the first 64-aligned free run is 4 GiB + 256 KiB (page 0
+     * holds the bitmap, so the run at 4 GiB is broken). */
+    u64 c = pmm_alloc_contig(64, 64);
+    expect(c == (4ULL << 30) + 0x40000, "pmm contig aligned run in high RAM");
+    u64 c2 = pmm_alloc_contig(64, 64);
+    expect(c2 && c2 != c && (c2 & (64 * 4096 - 1)) == 0, "pmm contig second run");
+    expect(pmm_alloc_contig(300, 1) < (4ULL << 30), "pmm contig too big for high falls back low");
+    for (u64 i = 0; i < 64; i++) {
+        pmm_free(c + i * 4096);
+        pmm_free(c2 + i * 4096);
+    }
+    expect(pmm_high_free_pages() == 383 - 1, "pmm contig balanced");
+
+    /* M7c: AMD-Vi page tables, built in the simulated high RAM. */
+    IoPt pt;
+    u64 free0 = pmm_free_pages();
+    expect(iopt_init(&pt) == 0 && pt.pages == 1, "iopt init");
+    expect(iopt_map(&pt, 0x10000, 0x123000, 1) == 0, "iopt map rw");
+    expect(iopt_map(&pt, 0x11000, 0x456000, 0) == 0, "iopt map ro");
+    expect(iopt_map(&pt, 0x10000, 0x789000, 1) == -1, "iopt no double map");
+    expect(iopt_map(&pt, 0x10001, 0x789000, 1) == -1, "iopt alignment");
+    expect(iopt_map(&pt, 1ULL << 48, 0x789000, 1) == -1, "iopt iova limit");
+    expect(iopt_map(&pt, 0x7FFFFFFFF000ULL, 0xABC000, 1) == 0, "iopt top of the 48-bit space");
+    expect(pt.pages == 1 + 3 + 3, "iopt shares the low walk, builds a second for the top");
+    u64 ph = 0;
+    int w = 0;
+    expect(iopt_lookup(&pt, 0x10010, &ph, &w) == 0 && ph == 0x123010 && w == 1, "iopt lookup rw + offset");
+    expect(iopt_lookup(&pt, 0x11000, &ph, &w) == 0 && ph == 0x456000 && w == 0, "iopt lookup ro");
+    expect(iopt_lookup(&pt, 0x12000, &ph, &w) != 0, "iopt lookup hole");
+    /* Entry encoding: leaf PR|FC|IR|IW, directory NextLevel = child level. */
+    u64 *root = (u64 *)(uptr)vmm_hhdm(pt.root);
+    expect(((root[0] >> 9) & 7) == 3 && (root[0] & 1) && (root[0] >> 61 & 3) == 3, "iopt pde next level 3, rw");
+    expect(iopt_unmap(&pt, 0x10000, &ph) == 0 && ph == 0x123000, "iopt unmap returns phys");
+    expect(iopt_unmap(&pt, 0x10000, &ph) != 0, "iopt unmap twice");
+    expect(iopt_lookup(&pt, 0x10000, &ph, &w) != 0, "iopt unmapped gone");
+    expect(iopt_destroy(&pt) == 7 && pmm_free_pages() == free0, "iopt destroy frees every table");
 }
 
 static void test_pci_acpi(void) {

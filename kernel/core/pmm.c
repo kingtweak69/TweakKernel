@@ -279,6 +279,48 @@ u64 pmm_alloc(void) {
     return p ? p : low_alloc();
 }
 
+/* A physically contiguous run of `pages` pages aligned to `align` pages
+ * (a power of two), from high memory first. Freed page by page. */
+u64 pmm_alloc_contig(u64 pages, u64 align) {
+    if (pages == 0 || align == 0 || (align & (align - 1))) {
+        return 0;
+    }
+    if (g_hi && g_hi_free >= pages) {
+        for (u64 i = 0; i + pages <= g_hi_pages; i += align) {
+            u64 n = 0;
+            while (n < pages && !hi_test(i + n)) {
+                n++;
+            }
+            if (n == pages) {
+                for (u64 k = 0; k < pages; k++) {
+                    hi_set(i + k);
+                }
+                g_hi_free -= pages;
+                return TWEAK_PMM_MAX_PHYS + i * TWEAK_PAGE_SIZE;
+            }
+            /* Skip past the used page that broke the run. */
+            i = ((i + n) / align) * align;
+        }
+    }
+    if (g_ready && g_free_pages >= pages) {
+        for (u64 i = 256; i + pages <= PMM_PAGES; i += align) {
+            u64 n = 0;
+            while (n < pages && !bit_test(i + n)) {
+                n++;
+            }
+            if (n == pages) {
+                for (u64 k = 0; k < pages; k++) {
+                    bit_set(i + k);
+                }
+                g_free_pages -= pages;
+                return i * TWEAK_PAGE_SIZE;
+            }
+            i = ((i + n) / align) * align;
+        }
+    }
+    return 0;
+}
+
 u64 pmm_alloc_low(void) {
     return low_alloc();
 }
