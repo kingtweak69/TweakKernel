@@ -67,6 +67,19 @@ case "$QEMU_BIN" in
 esac
 
 rm -f "$LOG" "$BUILD/debugcon.log" "$BUILD/m6-screen.ppm"
+# M7: an NVMe disk with a known first sector for the user-space driver to
+# read back, and an AMD IOMMU in front of every device.
+NVME_IMG="$BUILD/nvme.img"
+"$PYTHON_BIN" - "$NVME_IMG" <<'PY'
+import sys
+data = bytearray(16 << 20)
+sig = b"TWEAKNVME LBA0 " + bytes(range(256))
+data[:len(sig)] = sig
+data[512:512 + 12] = b"TWEAKNVME 1\0"
+data[4096 * 100:4096 * 100 + 16] = b"TWEAKNVME LBA800"
+open(sys.argv[1], "wb").write(data)
+PY
+IOMMU_ARGS="${QEMU_IOMMU:--device amd-iommu}"
 MON="$BUILD/qemu-monitor.sock"
 rm -f "$MON"
 # M6: type into the guest's PS/2 keyboard once it is listening, then keep a
@@ -79,6 +92,7 @@ set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
     -monitor unix:"$MON",server,nowait \
     -machine q35 \
+    $IOMMU_ARGS \
     -m "${QEMU_MEM:-6G}" \
     -smp 1 \
     -cpu "${QEMU_CPU:-qemu64}" \
@@ -90,6 +104,8 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     $FW_ARGS \
     -drive id=disk,if=none,format=raw,file="$IMG" \
     -device "$DISK_DEV" \
+    -drive id=nvm,if=none,format=raw,file="$NVME_IMG" \
+    -device nvme,serial=tweak0001,drive=nvm \
     -serial file:"$LOG" \
     -debugcon file:"$BUILD/debugcon.log"
 QEMU_RC=$?
@@ -183,7 +199,10 @@ for needle in \
     "apic: lapic id=" \
     "ioapic: id=" \
     "timer: source=lapic" \
-    "via=ioapic"
+    "via=ioapic" \
+    "pci: ecam seg=0" \
+    "nvme class=1.8.2 pcie msix" \
+    "functions via ecam"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2

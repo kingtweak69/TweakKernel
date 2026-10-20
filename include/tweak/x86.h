@@ -50,3 +50,13 @@ static inline void x86_wbinvd(void) {
 static inline void x86_mfence(void) {
     __asm__ volatile("mfence" ::: "memory");
 }
+
+static inline u32 x86_inl(u16 port) {
+    u32 v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static inline void x86_outl(u16 port, u32 v) {
+    __asm__ volatile("outl %0, %1" ::"a"(v), "Nd"(port));
+}

@@ -18,6 +18,7 @@
 #include "kernel/platform/pc/pit.h"
 #include "kernel/platform/pc/apic.h"
 #include "tweak/acpi.h"
+#include "tweak/pci.h"
 #include "tweak_build.h"
 
 static u64 g_heap_mapped;
@@ -180,6 +181,8 @@ void kmain(TweakHandoff *handoff) {
     } else {
         klog("timer: source=pit (no usable APIC)\n");
     }
+
+    (void)pci_init();
 
     fbdev_init(&handoff->fb);
     (void)ps2_init();

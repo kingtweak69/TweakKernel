@@ -1,3 +1,5 @@
+#include "tweak/pci.h"
+#include "tweak/acpi.h"
 #include "tweak/bootinfo.h"
 #include "tweak/elf.h"
 #include "tweak/heap.h"
@@ -137,6 +139,34 @@ static void test_pmm_high(void) {
     }
     pmm_free(a);
     expect(pmm_high_free_pages() == 383 - 1, "pmm high balanced after frees");
+}
+
+static void test_pci_acpi(void) {
+    PciBar b;
+    /* 32-bit memory BAR, 16 MiB, prefetchable. */
+    expect(pci_bar_decode(0x80000008u, 0, 0xFF000008u, 0, &b) == 1 && b.kind == PCI_BAR_MEM32 &&
+               b.base == 0x80000000u && b.size == (16u << 20) && b.prefetch,
+           "pci bar mem32 pref");
+    /* 64-bit BAR above 4 GiB, 16 KiB. */
+    expect(pci_bar_decode(0x00000004u, 0xC0u, 0xFFFFC004u, 0xFFFFFFFFu, &b) == 2 && b.kind == PCI_BAR_MEM64 &&
+               b.base == 0xC000000000ULL && b.size == 0x4000 && !b.prefetch,
+           "pci bar mem64 high");
+    /* 64-bit BAR of 8 GiB (size bits reach the upper half). */
+    expect(pci_bar_decode(0x0000000Cu, 0x4u, 0x0000000Cu, 0xFFFFFFFEu, &b) == 2 && b.size == (8ULL << 30),
+           "pci bar mem64 8GiB");
+    /* I/O BARs, with and without the upper 16 bits reading back. */
+    expect(pci_bar_decode(0x6041u, 0, 0xFFFFFFE1u, 0, &b) == 1 && b.kind == PCI_BAR_IO && b.base == 0x6040 &&
+               b.size == 0x20,
+           "pci bar io");
+    expect(pci_bar_decode(0x6001u, 0, 0x0000FFC1u, 0, &b) == 1 && b.size == 0x40, "pci bar io 16-bit readback");
+    expect(pci_bar_decode(0, 0, 0, 0, &b) == 0, "pci bar unimplemented");
+    u8 t[36] = {'A', 'P', 'I', 'C', 36};
+    u8 sum = 0;
+    for (int i = 0; i < 35; i++) sum = (u8)(sum + t[i]);
+    t[35] = (u8)(0x100 - sum);
+    expect(acpi_checksum_ok(t, 36), "acpi checksum ok");
+    t[10] ^= 1;
+    expect(!acpi_checksum_ok(t, 36), "acpi checksum bad");
 }
 
 static void test_heap(void) {
@@ -505,6 +535,7 @@ int main(int argc, char **argv) {
     test_memmap();
     test_pmm();
     test_pmm_high();
+    test_pci_acpi();
     test_heap();
     test_elf(elf);
     test_m1(elf);

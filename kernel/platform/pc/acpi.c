@@ -22,15 +22,6 @@ typedef struct TWEAK_PACKED {
 static const AcpiHeader *g_tables[MAX_TABLES];
 static u32 g_count;
 
-int acpi_checksum_ok(const void *p, u32 len) {
-    const u8 *b = (const u8 *)p;
-    u8 sum = 0;
-    for (u32 i = 0; i < len; i++) {
-        sum = (u8)(sum + b[i]);
-    }
-    return sum == 0;
-}
-
 /* A kernel pointer to len bytes at phys: the HHDM when it maps them, else a
  * fresh MMIO-window mapping (write-back: firmware tables are memory). */
 static const void *phys_view(u64 phys, u64 len) {
