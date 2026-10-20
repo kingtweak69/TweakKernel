@@ -79,7 +79,7 @@ linker/               kernel ELF and EFI ELF scripts
 scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
 user/                 embedded ring-3 acceptance programs and the native ABI stubs
-docs/                 architecture, syscalls, acceptance, M0-M4 reports
+docs/                 architecture, syscalls, acceptance, reports, driver and Linux-runtime design
 ```
 
 The bitmap font in `kernel/font/font8x8_basic.h` is public domain
@@ -93,3 +93,8 @@ M0–M4 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`,
 [M5](docs/M5-REPORT.md), [M6](docs/M6-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
 design, [docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M5 is not tagged.
+
+Direction after M6: [docs/DRIVERS.md](docs/DRIVERS.md) (user-space drivers,
+PCIe, IOMMU, the GPU plan) and [docs/LINUX-COMPAT.md](docs/LINUX-COMPAT.md)
+(what the kernel must provide for the Linux compatibility runtime, and the
+rule that dual-boot gaming is never broken).
