@@ -1,11 +1,12 @@
 #!/bin/sh
-# Boot the TweakKernel disk image under QEMU and require the M0-M4 serial proof.
+# Boot the TweakKernel disk image under QEMU and require the M0-M6 serial proof.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
 LOG="$BUILD/serial.log"
-TIMEOUT="${QEMU_TIMEOUT:-45}"
+TIMEOUT="${QEMU_TIMEOUT:-60}"
+PYTHON_BIN="${PYTHON:-python3}"
 
 if [ ! -f "$IMG" ]; then
     echo "missing $IMG; run make first" >&2
@@ -55,9 +56,18 @@ case "$QEMU_BIN" in
         ;;
 esac
 
-rm -f "$LOG" "$BUILD/debugcon.log"
+rm -f "$LOG" "$BUILD/debugcon.log" "$BUILD/m6-screen.ppm"
+MON="$BUILD/qemu-monitor.sock"
+rm -f "$MON"
+# M6: type into the guest's PS/2 keyboard once it is listening, then keep a
+# picture of the screen for the record.
+$PYTHON_BIN "$ROOT/scripts/qemu_monitor.py" "$MON" "$LOG" \
+    "m6: keyboard ready" "keys:a,b" \
+    "M6_OK" "screendump:$BUILD/m6-screen.ppm" &
+MON_PID=$!
 set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
+    -monitor unix:"$MON",server,nowait \
     -machine q35 \
     -m 512M \
     -smp 1 \
@@ -76,6 +86,7 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -debugcon file:"$BUILD/debugcon.log"
 QEMU_RC=$?
 set -e
+wait "$MON_PID" 2>/dev/null || true
 
 if [ ! -f "$LOG" ]; then
     echo "QEMU produced no serial log (status $QEMU_RC)" >&2
@@ -85,7 +96,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.6.0-m5" \
+    "TweakKernel 0.7.0-m6" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -151,14 +162,20 @@ for needle in \
     "m5: file" \
     "m5: completion" \
     "m5: accounting procs=0 threads=0 objects=0 section-pages=0" \
-    "M5_OK TweakKernel 0.6.0-m5"
+    "M5_OK TweakKernel 0.6.0-m5" \
+    "ps2: keyboard on irq1" \
+    "m6: terminal channel and tsh" \
+    "m6: framebuffer" \
+    "m6: keyboard scancodes" \
+    "m6: accounting procs=0 threads=0 objects=0 devices=released" \
+    "M6_OK TweakKernel 0.7.0-m6"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m6: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -261,6 +278,20 @@ if [ -n "$m5_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+m6_line=$(first_line "M6_OK TweakKernel 0.7.0-m6")
+if [ -n "$m6_line" ]; then
+    prev=0
+    for earlier in "M5_OK TweakKernel 0.6.0-m5" "m6: terminal channel and tsh" "m6: framebuffer" \
+        "m6: keyboard ready" "m6: keyboard scancodes" "m6: done" "status=0 name=m6-main" "m6: accounting"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m6_line" ] || [ "$n" -lt "$prev" ]; then
+            echo "M6_OK is not after (in order): $earlier" >&2
+            fail=1
+        fi
+        [ -n "$n" ] && prev=$n
+    done
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -270,5 +301,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M5 acceptance passed (QEMU status $QEMU_RC)"
+echo "M6 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

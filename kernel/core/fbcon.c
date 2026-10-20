@@ -15,7 +15,9 @@ static u32 encode(u32 rgb) {
     u32 r = (rgb >> 16) & 0xFF;
     u32 g = (rgb >> 8) & 0xFF;
     u32 b = rgb & 0xFF;
-    if (g_fb.format == TWEAK_FB_BGR) {
+    /* GOP formats name the byte order in memory: RGB means byte 0 is red,
+     * so the little-endian u32 is 0x00BBGGRR; BGR is 0x00RRGGBB. */
+    if (g_fb.format == TWEAK_FB_RGB) {
         return (b << 16) | (g << 8) | r;
     }
     return rgb;

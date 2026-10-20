@@ -2,6 +2,7 @@
 
 #include "tweak/arch.h"
 #include "tweak/console.h"
+#include "tweak/dev.h"
 #include "tweak/heap.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -26,6 +27,8 @@ extern const unsigned int user_m4_parent_elf_len, user_m4_child_elf_len, user_m4
 extern const unsigned int user_m4_compat_elf_len;
 extern const unsigned char user_m5_main_elf[];
 extern const unsigned int user_m5_main_elf_len;
+extern const unsigned char user_m6_main_elf[], user_tsh_elf[];
+extern const unsigned int user_m6_main_elf_len, user_tsh_elf_len;
 
 static int g_preempts;
 static int g_pf;
@@ -54,6 +57,9 @@ static int g_m4_exited;
 static int g_m5_done;
 static int g_m5_exited;
 static u64 g_m5_pages;
+static int g_m6_done;
+static int g_m6_exited;
+static u64 g_m6_pages;
 static int g_orphan_ok;
 static u64 g_reuse_pid;
 static int g_reuse_slot = -1;
@@ -89,6 +95,7 @@ int accept_image(const char *name, const u8 **elf, u32 *len) {
         {"m4-mt", user_m4_mt_elf, user_m4_mt_elf_len},
         {"m4-exc", user_m4_exc_elf, user_m4_exc_elf_len},
         {"m4-compat", user_m4_compat_elf, user_m4_compat_elf_len},
+        {"tsh", user_tsh_elf, user_tsh_elf_len},
     };
     for (u32 i = 0; i < sizeof(images) / sizeof(images[0]); i++) {
         if (!tweak_strcmp(name, images[i].name)) {
@@ -224,12 +231,38 @@ int accept_idle(void) {
             klog("m5: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M5_OK TweakKernel 0.6.0-m5\n");
+            g_m6_pages = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+            klog("m6: start free-pages=%u heap-pages=%u\n", (unsigned)pmm_free_pages(),
+                 (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            if (!proc_create("m6-main", user_m6_main_elf, user_m6_main_elf_len, 1, -1)) {
+                panic("M6 acceptance process creation failed");
+            }
+            return 1;
         } else {
             klog("m5: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
                  threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m5_pages);
         }
     }
-    if (!g_m5_done) {
+    if (g_m5_done && g_m6_exited && !g_m6_done) {
+        u32 procs = proc_records_live();
+        u32 threads = thread_records_live();
+        u32 objs = sync_live_events() + sync_live_semaphores() + sync_live_mutexes() + section_live_count() +
+                   port_live_count() + file_live_count() + completion_live_count() + namespace_live() +
+                   term_live_count() + (u32)fbdev_owned() + (u32)input_owned();
+        u64 now = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+        u64 slack = (heap_committed() >> 21) + 2;
+        int pages_ok = now <= g_m6_pages && g_m6_pages - now <= slack;
+        if (procs == 0 && threads == 0 && objs == 0 && !g_leak && pages_ok) {
+            g_m6_done = 1;
+            klog("m6: accounting procs=0 threads=0 objects=0 devices=released free-pages=%u heap-pages=%u\n",
+                 (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            klog("M6_OK TweakKernel 0.7.0-m6\n");
+        } else {
+            klog("m6: FAIL accounting procs=%u threads=%u objects=%u leak=%d pages=%u/%u\n", procs, threads, objs,
+                 g_leak, (unsigned)now, (unsigned)g_m6_pages);
+        }
+    }
+    if (!g_m6_done) {
         klog("acceptance: incomplete, no runnable process\n");
     }
     return 0;
@@ -338,6 +371,9 @@ void accept_exit_call(const Process *p, u64 num, i64 status) {
     }
     if (status == 0 && !tweak_strcmp(p->name, "m5-main")) {
         g_m5_exited = 1;
+    }
+    if (status == 0 && !tweak_strcmp(p->name, "m6-main")) {
+        g_m6_exited = 1;
     }
     if (status == 0 && tweak_strcmp(p->name, "tweak-init") == 0) {
         g_init_exit = 1;

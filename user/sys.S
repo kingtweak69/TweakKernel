@@ -185,6 +185,16 @@ TWEAKSYS tweak_completion_post, 67
 TWEAKSYS tweak_completion_get, 68
 TWEAKSYS tweak_io_submit, 69
 TWEAKSYS tweak_io_cancel, 70
+TWEAKSYS tweak_fb_acquire, 71
+TWEAKSYS tweak_input_open, 72
+TWEAKSYS tweak_input_read, 73
+TWEAKSYS tweak_term_create, 74
+TWEAKSYS tweak_term_read, 75
+TWEAKSYS tweak_term_write, 76
+TWEAKSYS tweak_term_control, 77
+TWEAKSYS tweak_term_query, 78
+TWEAKSYS tweak_spawn_ex, 79
+TWEAKSYS tweak_inherit_ex, 80
 
 .global tweak_thread_exit
 tweak_thread_exit:
