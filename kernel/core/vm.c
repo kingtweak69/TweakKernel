@@ -565,7 +565,23 @@ static void drop_device(VmSpace *vm, int i) {
     kobj_unref(r.dev);
 }
 
+static int in_hole(u64 off, const u64 *holes, u32 nholes) {
+    for (u32 h = 0; h < nholes; h++) {
+        u64 lo = holes[2 * h] & ~(PAGE - 1);
+        u64 hi = (holes[2 * h] + holes[2 * h + 1] + PAGE - 1) & ~(PAGE - 1);
+        if (off >= lo && off < hi) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64 *out) {
+    return vm_map_device_ex(vm, dev, phys, bytes, cache, 0, 0, out);
+}
+
+int vm_map_device_ex(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, const u64 *holes, u32 nholes,
+                     u64 *out) {
     if (!dev || bytes == 0 || (phys & (PAGE - 1)) || bytes > TWEAK_VM_RESERVE_MAX ||
         (cache & ~TWEAK_VMM_CACHE_MASK) || cache == TWEAK_VMM_CACHE_MASK) {
         return -TWEAK_ERR_INVAL;
@@ -582,6 +598,9 @@ int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64
     u64 flags = TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX | cache;
     u64 n = size / PAGE;
     for (u64 i = 0; i < n; i++) {
+        if (in_hole(i * PAGE, holes, nholes)) {
+            continue; /* left unmapped: touching it faults */
+        }
         arch_user_charge(vm->pages);
         int bad = arch_user_map4k(vm->root, at + i * PAGE, phys + i * PAGE, flags);
         arch_user_charge(0);

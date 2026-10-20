@@ -58,6 +58,8 @@ KERNEL_SRCS := \
 	kernel/platform/pc/acpicheck.c \
 	kernel/platform/pc/iommu_pt.c \
 	kernel/platform/pc/iommu.c \
+	kernel/platform/pc/delay.c \
+	kernel/core/device.c \
 	kernel/platform/pc/pit.c \
 	kernel/platform/pc/ps2.c \
 	kernel/arch/x86_64/cpu.c \
@@ -120,7 +122,7 @@ USER_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone \
 USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
 	-T $(ROOT)/user/user.ld
 
-$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h user/m6lib.h | $(BUILD)
+$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h user/m6lib.h user/m7lib.h | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
@@ -128,13 +130,14 @@ M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3r
 M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf m4compat.elf)
 M5_IMAGES := $(addprefix $(BUILD)/user/,m5main.elf)
 M6_IMAGES := $(addprefix $(BUILD)/user/,m6main.elf tsh.elf)
+M7_IMAGES := $(addprefix $(BUILD)/user/,m7main.elf)
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
-		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES) scripts/embed_user.py
+		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES) $(M7_IMAGES) scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
 		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
-		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES)
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES) $(M7_IMAGES)
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)

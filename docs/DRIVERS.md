@@ -41,6 +41,11 @@ memory write plus a doorbell, not a syscall round trip.
 
 ## Kernel work, in order
 
+**Status (M7, `docs/M7-REPORT.md`):** steps 1–4 are done and proven under
+QEMU by a ring-3 NVMe driver, except where noted: SMP and interrupt
+remapping are not done, x2APIC is used only when firmware enabled it, and
+claiming is not yet namespace-gated. Steps 5–7 are next.
+
 Each step is testable in QEMU (which emulates PCIe, an AMD IOMMU, MSI-X,
 NVMe and virtio-gpu) before any real hardware.
 

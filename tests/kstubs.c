@@ -156,3 +156,12 @@ void klog(const char *fmt, ...) {
 int sim_frame_used(u64 phys) {
     return phys / 4096 < SIM_PAGES && g_used[phys / 4096];
 }
+
+/* M7 device handles live in kernel/core/device.c (kernel-only). */
+#include "tweak/device.h"
+#include "tweak/syscall.h"
+i64 device_syscall(struct Process *p, u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
+    (void)p; (void)num; (void)a0; (void)a1; (void)a2; (void)a3;
+    return -TWEAK_ERR_STATE;
+}
+u32 device_live_count(void) { return 0; }

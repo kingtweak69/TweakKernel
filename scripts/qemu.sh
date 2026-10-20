@@ -204,14 +204,25 @@ for needle in \
     "nvme class=1.8.2 pcie msix" \
     "functions via ecam" \
     "iommu: amd-vi" \
-    "iommu: self-test ok"
+    "iommu: self-test ok" \
+    "TweakKernel 0.8.0-m7" \
+    "m7: claimed the nvme controller" \
+    "m7: config space filtered" \
+    "m7: msi-x vectors bound to events" \
+    "m7: controller enabled, admin queues in DMA memory" \
+    "m7: nvme read through iommu ok" \
+    "m7: iommu blocked device dma to unmapped, read-only and freed memory" \
+    "m7: released" \
+    "device: released " \
+    "m7: accounting procs=0 threads=0 objects=0 devices=0" \
+    "M7_OK TweakKernel 0.8.0-m7"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m6: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m6: FAIL" "$LOG" || grep -q "m7: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -337,5 +348,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M6 acceptance passed (QEMU status $QEMU_RC)"
+echo "M7 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

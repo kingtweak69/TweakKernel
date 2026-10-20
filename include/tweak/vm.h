@@ -84,6 +84,10 @@ int vm_unmap_section(VmSpace *vm, u64 base);
  * address; takes a reference on dev for the region's lifetime. */
 /* cache: 0 (write-back), TWEAK_VMM_WC or TWEAK_VMM_UC. */
 int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64 *out);
+/* M7: the same with holes, nholes (offset, length) pairs relative to phys,
+ * rounded out to pages, whose pages are left unmapped (MSI-X tables). */
+int vm_map_device_ex(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, const u64 *holes, u32 nholes,
+                     u64 *out);
 /* Unmaps every section view without freeing section frames and empties the
  * table. Private frames are left to arch_user_as_destroy. */
 void vm_teardown(VmSpace *vm);

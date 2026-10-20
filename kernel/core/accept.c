@@ -3,6 +3,7 @@
 #include "tweak/arch.h"
 #include "tweak/console.h"
 #include "tweak/dev.h"
+#include "tweak/device.h"
 #include "tweak/heap.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -29,6 +30,8 @@ extern const unsigned char user_m5_main_elf[];
 extern const unsigned int user_m5_main_elf_len;
 extern const unsigned char user_m6_main_elf[], user_tsh_elf[];
 extern const unsigned int user_m6_main_elf_len, user_tsh_elf_len;
+extern const unsigned char user_m7_main_elf[];
+extern const unsigned int user_m7_main_elf_len;
 
 static int g_preempts;
 static int g_pf;
@@ -58,6 +61,9 @@ static int g_m5_done;
 static int g_m5_exited;
 static u64 g_m5_pages;
 static int g_m6_done;
+static int g_m7_done;
+static int g_m7_exited;
+static u64 g_m7_pages;
 static int g_m6_exited;
 static u64 g_m6_pages;
 static int g_orphan_ok;
@@ -293,12 +299,41 @@ int accept_idle(void) {
             klog("m6: accounting procs=0 threads=0 objects=0 devices=released free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M6_OK TweakKernel 0.7.0-m6\n");
+            g_m7_pages = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+            klog("m7: start free-pages=%u heap-pages=%u\n", (unsigned)pmm_free_pages(),
+                 (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            if (!proc_create("m7-main", user_m7_main_elf, user_m7_main_elf_len, 1, -1)) {
+                panic("M7 acceptance process creation failed");
+            }
+            return 1;
         } else {
             klog("m6: FAIL accounting procs=%u threads=%u objects=%u leak=%d pages=%u/%u\n", procs, threads, objs,
                  g_leak, (unsigned)now, (unsigned)g_m6_pages);
         }
     }
-    if (!g_m6_done) {
+    if (g_m6_done && g_m7_exited && !g_m7_done) {
+        u32 procs = proc_records_live();
+        u32 threads = thread_records_live();
+        u32 objs = sync_live_events() + sync_live_semaphores() + sync_live_mutexes() + section_live_count() +
+                   port_live_count() + file_live_count() + completion_live_count() + namespace_live() +
+                   term_live_count() + (u32)fbdev_owned() + (u32)input_owned();
+        u32 devs = device_live_count();
+        u64 now = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+        /* Register windows mapped for the first time (MSI-X table) keep
+         * their kernel page tables: allow a few pages for them. */
+        u64 slack = (heap_committed() >> 21) + 6;
+        int pages_ok = now <= g_m7_pages && g_m7_pages - now <= slack;
+        if (procs == 0 && threads == 0 && objs == 0 && devs == 0 && !g_leak && pages_ok) {
+            g_m7_done = 1;
+            klog("m7: accounting procs=0 threads=0 objects=0 devices=0 vectors=0 dma=0 free-pages=%u heap-pages=%u\n",
+                 (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            klog("M7_OK TweakKernel 0.8.0-m7\n");
+        } else {
+            klog("m7: FAIL accounting procs=%u threads=%u objects=%u devices=%u leak=%d pages=%u/%u\n", procs,
+                 threads, objs, devs, g_leak, (unsigned)now, (unsigned)g_m7_pages);
+        }
+    }
+    if (!g_m7_done) {
         klog("acceptance: incomplete, no runnable process\n");
     }
     return 0;
@@ -410,6 +445,9 @@ void accept_exit_call(const Process *p, u64 num, i64 status) {
     }
     if (status == 0 && !tweak_strcmp(p->name, "m6-main")) {
         g_m6_exited = 1;
+    }
+    if (status == 0 && !tweak_strcmp(p->name, "m7-main")) {
+        g_m7_exited = 1;
     }
     if (status == 0 && tweak_strcmp(p->name, "tweak-init") == 0) {
         g_init_exit = 1;

@@ -17,6 +17,8 @@
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
 #include "kernel/platform/pc/apic.h"
+#include "kernel/platform/pc/delay.h"
+#include "tweak/device.h"
 #include "tweak/acpi.h"
 #include "tweak/pci.h"
 #include "tweak/iommu.h"
@@ -171,6 +173,7 @@ void kmain(TweakHandoff *handoff) {
         panic("timer did not tick");
     }
     klog("timer: self-test ok ticks=%u source=pit\n", (unsigned)timer_ticks());
+    tsc_calibrate();
 
     /* M7: ACPI tables, then move interrupts to the APICs when they exist. */
     if (acpi_init(handoff->rsdp_phys) == 0 && apic_init() == 0 && apic_switch(100) == 0) {
@@ -192,6 +195,7 @@ void kmain(TweakHandoff *handoff) {
         }
         klog("iommu: self-test ok (domain map, lookup, unmap, invalidate, completion wait)\n");
     }
+    device_init();
 
     fbdev_init(&handoff->fb);
     (void)ps2_init();

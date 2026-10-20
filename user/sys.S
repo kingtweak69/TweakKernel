@@ -195,6 +195,14 @@ TWEAKSYS tweak_term_control, 77
 TWEAKSYS tweak_term_query, 78
 TWEAKSYS tweak_spawn_ex, 79
 TWEAKSYS tweak_inherit_ex, 80
+TWEAKSYS tweak_device_list, 81
+TWEAKSYS tweak_device_claim, 82
+TWEAKSYS tweak_device_config, 83
+TWEAKSYS tweak_device_map_region, 84
+TWEAKSYS tweak_device_irq, 85
+TWEAKSYS tweak_dma_alloc, 86
+TWEAKSYS tweak_dma_free, 87
+TWEAKSYS tweak_device_reset, 88
 
 .global tweak_thread_exit
 tweak_thread_exit:

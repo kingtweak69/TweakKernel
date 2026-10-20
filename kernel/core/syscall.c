@@ -2,6 +2,7 @@
 #include "tweak/arch.h"
 #include "tweak/console.h"
 #include "tweak/dev.h"
+#include "tweak/device.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
@@ -1869,6 +1870,16 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_INHERIT_EX:
         ret = sys_inherit_ex(p, a0);
+        break;
+    case TWEAK_SYS_DEVICE_LIST:
+    case TWEAK_SYS_DEVICE_CLAIM:
+    case TWEAK_SYS_DEVICE_CONFIG:
+    case TWEAK_SYS_DEVICE_MAP_REGION:
+    case TWEAK_SYS_DEVICE_IRQ:
+    case TWEAK_SYS_DMA_ALLOC:
+    case TWEAK_SYS_DMA_FREE:
+    case TWEAK_SYS_DEVICE_RESET:
+        ret = device_syscall(p, num, a0, a1, a2, a3);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

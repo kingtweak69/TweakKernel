@@ -517,3 +517,71 @@ typedef struct { u16 cols, rows; u32 mode, events, in_used, out_used,
   creating anything; each is duplicated into the child with the rights the
   parent holds. All or nothing. `INHERIT_EX` is `BADH` past the count or
   once the child closed that handle.
+
+## M7 additive extension (still ABI 2): device handles
+
+Drivers are ordinary processes (see `DRIVERS.md`). A driver claims one PCI
+function and gets exactly that function's resources: its register windows,
+its interrupts, and DMA memory that the IOMMU lets that device (and nothing
+else) reach. New handle type `HANDLE_DEVICE` (15).
+
+| # | Call | Arguments | Result |
+|---|---|---|---|
+| 81 | `DEVICE_LIST` | `TweakDeviceInfo *out, max` | number of functions (fills up to `max`) |
+| 82 | `DEVICE_CLAIM` | `address` (`seg << 16 \| bus << 8 \| dev << 3 \| fn`) | device handle (READ, WRITE, MANAGE, QUERY) |
+| 83 | `DEVICE_CONFIG` | `h, offset, width \| TWEAK_CONFIG_WRITE (0x100), value` | value read, or 0 for a write |
+| 84 | `DEVICE_MAP_REGION` | `h, bar, flags (TWEAK_MAP_WC = 1), TweakRegionInfo *out` | 0 |
+| 85 | `DEVICE_IRQ` | `h, index, event handle (0 = unbind)` | the CPU vector used |
+| 86 | `DMA_ALLOC` | `h, bytes, flags (TWEAK_DMA_DEVICE_READONLY = 1), TweakDmaInfo *out` | 0 |
+| 87 | `DMA_FREE` | `h, iova` | 0 |
+| 88 | `DEVICE_RESET` | `h` | 0, or `NOSYS` without function-level reset |
+
+```c
+typedef struct { u64 size; u32 index; u32 flags; } TweakDeviceBar;   /* flags: 1 mem32, 2 mem64, 3 io; 0x10 prefetchable */
+typedef struct {
+    u32 address; u16 vendor, device;
+    u8 class_code, subclass, prog_if, revision;
+    u16 msix_count; u8 msi, claimed;      /* claimed: owned, or never claimable */
+    u32 bar_count, config_size;
+    TweakDeviceBar bar[6];
+} TweakDeviceInfo;                                                     /* 120 bytes */
+typedef struct { u64 va, size; } TweakRegionInfo;                      /* 16 bytes */
+typedef struct { u64 va, iova, size; } TweakDmaInfo;                   /* 24 bytes */
+```
+
+### Contracts
+
+* **Claiming.** Exclusive (`STATE` while owned). Only endpoints: bridges,
+  host bridges and the IOMMU are never claimable (`STATE`). Refused (`STATE`)
+  when the machine has no IOMMU, because a claimed device could otherwise
+  DMA anywhere. Claiming moves the function into a new IOMMU domain, masks
+  its MSI-X entries, and enables memory decoding and bus mastering with
+  INTx off.
+* **Config space.** Reads anywhere inside the function's config space (4 KiB
+  with ECAM, 256 bytes otherwise), widths 1/2/4, naturally aligned
+  (`INVAL`). Writes are `PERM` for the standard header from 0x10 (BARs,
+  ROM, interrupt line/pin) and for the MSI and MSI-X capabilities. The
+  command register keeps only I/O, memory, bus master, parity, SERR and
+  INTx-disable; status bits are write-1-to-clear.
+* **Register windows.** Memory BARs of at least a page; uncached, or
+  write-combining for prefetchable BARs (`INVAL` otherwise). A device region
+  as in M6: read/write, no-exec, removed with `SECTION_UNMAP(va)`. The pages
+  holding the MSI-X table and PBA are left unmapped (touching them faults):
+  only the kernel programs interrupt messages.
+* **Interrupts.** `index` is an MSI-X entry (or 0 for MSI). The event needs
+  `SIGNAL`; the device holds a reference to it while bound. Each interrupt
+  sets the event (auto-reset events wake one waiter). Rebinding replaces the
+  old binding. Needs an APIC (`INVAL` otherwise). No INTx.
+* **DMA.** Zeroed, pinned memory (a section, so at most 4 MiB), mapped in
+  the caller read/write and in the device's domain at `iova` (from 256 MiB
+  up, with an unmapped guard page after each buffer), device-writable unless
+  `TWEAK_DMA_DEVICE_READONLY`. At most 16 per device. `DMA_FREE` revokes the
+  device's access (IOTLB invalidated before it returns); the caller's view
+  stays until `SECTION_UNMAP`.
+* **Reset.** Function-level reset when the function supports it; the
+  standard header is restored and bound interrupts reprogrammed.
+* **Release.** The device lives while its handle or a register-window
+  mapping does. On release the kernel masks its interrupts and frees their
+  vectors, stops bus mastering, resets it (FLR when supported), blocks it in
+  the IOMMU, and only then unpins its DMA memory.
+

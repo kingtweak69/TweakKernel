@@ -508,7 +508,7 @@ static void test_abi(void) {
     i64 f = SYS1(TWEAK_SYS_ABI_INFO, TWEAK_ABI_INFO_FEATURES);
     CHECK(f > 0 && (f & TWEAK_FEATURE_FB) && (f & TWEAK_FEATURE_INPUT) && (f & TWEAK_FEATURE_TERM) &&
           (f & TWEAK_FEATURE_SPAWN_EX));
-    CHECK(SYS1(TWEAK_SYS_ABI_INFO, TWEAK_ABI_INFO_SYSCALLS) == TWEAK_SYS_COUNT && TWEAK_SYS_COUNT == 81);
+    CHECK(SYS1(TWEAK_SYS_ABI_INFO, TWEAK_ABI_INFO_SYSCALLS) == TWEAK_SYS_COUNT && TWEAK_SYS_COUNT >= 81);
     CHECK(tweak_syscall_supported(TWEAK_SYS_INHERIT_EX) && !tweak_syscall_supported(TWEAK_SYS_COUNT));
     reset_world("abi");
 }

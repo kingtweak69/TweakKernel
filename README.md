@@ -1,6 +1,14 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 5 (`0.6.0-m5` on
+Freestanding x86_64 kernel for TweakOS. **Milestone 7 (`0.8.0-m7`)** adds
+the platform layer drivers need ([docs/M7-REPORT.md](docs/M7-REPORT.md)):
+RAM above 4 GiB, PAT and write-combining, the LAPIC/IOAPIC with an APIC
+timer, ACPI tables, PCIe enumeration through ECAM, the AMD IOMMU with every
+device blocked until claimed, and device handles (syscalls 81–88) through
+which a ring-3 driver maps registers, takes MSI-X interrupts and does DMA
+that the IOMMU confines. The acceptance run ends with a user-space NVMe
+driver reading a disk under QEMU. Milestone 6 (`0.7.0-m6`) ran TweakShell
+on the framebuffer. Milestone 5 (`0.6.0-m5` on
 `develop/m5`) turns the M4 process/thread/object substrate into a fuller
 runtime: growable per-process handle tables, `WAIT_ALL`, mutexes with
 abandonment, user APCs with alertable waits, thread suspend/resume and
@@ -34,7 +42,7 @@ are required only to boot (QEMU's built-in SeaBIOS for the BIOS path).
 
 ```sh
 make          # build/disk.img: boots from UEFI and from a legacy BIOS (see below)
-make test     # host unit tests (M0-M6 production-code harnesses)
+make test     # host unit tests (M0-M7 production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU (OVMF) and require the serial proof
 TWEAK_FIRMWARE=bios make qemu   # the same, through legacy BIOS (SeaBIOS)

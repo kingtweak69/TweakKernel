@@ -45,7 +45,8 @@ enum {
     KOBJ_FB = 11,
     KOBJ_INPUT = 12,
     KOBJ_TERM = 13,
-    KOBJ_TYPES = 14
+    KOBJ_DEVICE = 14,
+    KOBJ_TYPES = 15
 };
 
 #define KOBJ_REF_MAX 1024u

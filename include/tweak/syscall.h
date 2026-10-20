@@ -101,7 +101,18 @@
 #define TWEAK_SYS_TERM_QUERY 78u
 #define TWEAK_SYS_SPAWN_EX 79u
 #define TWEAK_SYS_INHERIT_EX 80u
-#define TWEAK_SYS_COUNT 81u
+/* M7: device handles (docs/DRIVERS.md). A driver claims one PCI function,
+ * maps its register windows, binds its MSI/MSI-X vectors to events and
+ * allocates DMA memory that only that device can reach (IOMMU). */
+#define TWEAK_SYS_DEVICE_LIST 81u
+#define TWEAK_SYS_DEVICE_CLAIM 82u
+#define TWEAK_SYS_DEVICE_CONFIG 83u
+#define TWEAK_SYS_DEVICE_MAP_REGION 84u
+#define TWEAK_SYS_DEVICE_IRQ 85u
+#define TWEAK_SYS_DMA_ALLOC 86u
+#define TWEAK_SYS_DMA_FREE 87u
+#define TWEAK_SYS_DEVICE_RESET 88u
+#define TWEAK_SYS_COUNT 89u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -371,3 +382,62 @@ _Static_assert(sizeof(TweakTermInfo) == 32, "TweakTermInfo v1 is 32 bytes");
 #define TWEAK_SPAWN_HANDLES 4u
 
 int tweak_syscall_supported(u64 id);
+
+/* ---- M7 device ABI ---- */
+
+/* TweakDeviceBar.flags */
+#define TWEAK_BAR_MEM32 1u
+#define TWEAK_BAR_MEM64 2u
+#define TWEAK_BAR_IO 3u
+#define TWEAK_BAR_KIND_MASK 0xFu
+#define TWEAK_BAR_PREFETCH 0x10u
+
+typedef struct {
+    u64 size;
+    u32 index;
+    u32 flags;
+} TweakDeviceBar;
+
+typedef struct {
+    u32 address; /* segment << 16 | bus << 8 | device << 3 | function */
+    u16 vendor;
+    u16 device;
+    u8 class_code;
+    u8 subclass;
+    u8 prog_if;
+    u8 revision;
+    u16 msix_count;
+    u8 msi;
+    u8 claimed;
+    u32 bar_count;
+    u32 config_size;
+    TweakDeviceBar bar[6];
+} TweakDeviceInfo;
+
+/* DEVICE_CONFIG(handle, offset, width | TWEAK_CONFIG_WRITE, value): width
+ * 1, 2 or 4, naturally aligned. Reads return the value. Writes are refused
+ * for the BARs, expansion ROM, interrupt line/pin and the MSI/MSI-X
+ * capabilities (the kernel owns those); the command register keeps only
+ * I/O, memory, bus master, SERR, parity and INTx-disable bits. */
+#define TWEAK_CONFIG_WRITE 0x100u
+
+/* DEVICE_MAP_REGION(handle, bar index, flags, TweakRegionInfo *): uncached
+ * unless TWEAK_MAP_WC (prefetchable BARs only). Pages holding the MSI-X
+ * table or PBA are left unmapped. */
+#define TWEAK_MAP_WC 1u
+typedef struct {
+    u64 va;
+    u64 size;
+} TweakRegionInfo;
+
+/* DMA_ALLOC(handle, bytes, flags, TweakDmaInfo *): zeroed, pinned memory
+ * mapped read/write in the caller and at iova in the device's IOMMU domain
+ * (read-only for the device with TWEAK_DMA_DEVICE_READONLY). At most 4 MiB
+ * per buffer. DMA_FREE(handle, iova) revokes the device's access; the
+ * caller's view stays until it unmaps it (SECTION_UNMAP). */
+#define TWEAK_DMA_DEVICE_READONLY 1u
+typedef struct {
+    u64 va;
+    u64 iova;
+    u64 size;
+} TweakDmaInfo;
