@@ -22,13 +22,23 @@
 #define TWEAK_VMM_PS (1ULL << 7)
 #define TWEAK_VMM_NX (1ULL << 63)
 
-/* User canonical half. Not an alias of the physical identity map. */
+/* User canonical half. Not an alias of the physical identity map.
+ *
+ * M6 widened the image window from 4 MiB to about 219 MiB so real programs
+ * (TweakShell) fit: images load from TWEAK_USER_IMAGE up to the floor of
+ * their stack, which ends at TWEAK_USER_STACK_TOP. A program sizes its
+ * stack with PT_GNU_STACK (TWEAK_USER_STACK_PAGES when absent, at most
+ * TWEAK_USER_STACK_MAX_PAGES). The legacy MAP/ANON window moved up to sit
+ * directly above the stack; it keeps its 2 MiB size and its M1-M3 rules.
+ * Everything from TWEAK_VM_DEFAULT up is VM_RESERVE territory (vm.h).
+ */
 #define TWEAK_USER_LIMIT 0x0000800000000000ULL
 #define TWEAK_USER_IMAGE 0x0000000000400000ULL
-#define TWEAK_USER_STACK_TOP 0x0000000000800000ULL
+#define TWEAK_USER_STACK_TOP 0x000000000E000000ULL
 #define TWEAK_USER_STACK_PAGES 16u
-#define TWEAK_USER_MAP_BASE 0x0000000000A00000ULL
-#define TWEAK_USER_MAP_LIMIT 0x0000000000C00000ULL
+#define TWEAK_USER_STACK_MAX_PAGES 2048u /* 8 MiB */
+#define TWEAK_USER_MAP_BASE 0x000000000E000000ULL
+#define TWEAK_USER_MAP_LIMIT 0x000000000E200000ULL
 
 /* Selectors. STAR[63:48] is 0x28, so SYSRET uses SS 0x30 and CS 0x38. */
 #define TWEAK_KERNEL_CS 0x08u

@@ -6,6 +6,8 @@
 #define RW (TWEAK_PROT_READ | TWEAK_PROT_WRITE)
 #define RX (TWEAK_PROT_READ | TWEAK_PROT_EXEC)
 #define RO TWEAK_PROT_READ
+/* The legacy MAP/ANON window base (include/tweak/layout.h; moved in M6). */
+#define LEGACY_MAP_BASE 0x0E000000UL
 #define CHECK(c) do { if (!(c)) m4_fail(__LINE__); } while (0)
 
 /* GCC may lower loops to these even when freestanding. */

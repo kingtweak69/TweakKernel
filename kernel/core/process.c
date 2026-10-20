@@ -730,7 +730,7 @@ void proc_unmap_pages(Process *p, u64 base, u32 pages) {
     }
 }
 
-static int load_image(Process *p, const void *image, u64 size) {
+static int load_image(Process *p, const void *image, u64 size, u32 *stack_pages) {
     UserElf elf;
     if (userelf_validate(image, size, &elf) != 0) {
         klog("userelf: %s\n", elf.error ? elf.error : "invalid");
@@ -759,6 +759,7 @@ static int load_image(Process *p, const void *image, u64 size) {
         }
     }
     p->entry = elf.entry;
+    *stack_pages = elf.stack_pages;
     return 0;
 }
 
@@ -790,8 +791,10 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     p->cr3 = arch_user_pml4_new();
     arch_user_charge(0);
     Thread *t = 0;
-    int ok = p->cr3 && vm_init(&p->vm, p->cr3, &p->pages) == 0 && load_image(p, image, size) == 0;
-    u64 stack_lo = TWEAK_USER_STACK_TOP - ((u64)TWEAK_USER_STACK_PAGES * TWEAK_PAGE_SIZE);
+    u32 stack_pages = TWEAK_USER_STACK_PAGES;
+    int ok = p->cr3 && vm_init(&p->vm, p->cr3, &p->pages) == 0 &&
+             load_image(p, image, size, &stack_pages) == 0;
+    u64 stack_lo = TWEAK_USER_STACK_TOP - ((u64)stack_pages * TWEAK_PAGE_SIZE);
     for (u64 va = stack_lo; ok && va < TWEAK_USER_STACK_TOP; va += TWEAK_PAGE_SIZE) {
         ok = proc_map_page(p, va, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX) != 0;
     }

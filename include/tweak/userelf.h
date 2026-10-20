@@ -12,6 +12,9 @@ typedef struct {
     u64 filesz[USER_ELF_SEGMENTS];
     u64 offset[USER_ELF_SEGMENTS];
     u32 flags[USER_ELF_SEGMENTS];
+    /* Initial stack in pages: PT_GNU_STACK's p_memsz rounded up to whole
+     * pages, or TWEAK_USER_STACK_PAGES when the image does not say. */
+    u32 stack_pages;
     const char *error;
 } UserElf;
 

@@ -356,6 +356,38 @@ static void test_m1(const char *kernel_elf) {
     elf_hdr(good, TWEAK_ET_EXEC, 0x401000, 1);
     elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects entry outside");
+    /* M6: PT_GNU_STACK sizes the stack and moves the image window's floor. */
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == TWEAK_USER_STACK_PAGES,
+           "user elf default stack");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    elf_phdr(good, 1, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, (1ULL << 20) + 1);
+    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == 257, "user elf stack rounds up");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
+    elf_phdr(good, 0, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, 4096);
+    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == TWEAK_USER_STACK_PAGES,
+           "user elf stack has a floor");
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    elf_phdr(good, 1, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0,
+             (u64)TWEAK_USER_STACK_MAX_PAGES * 4096 + 4096);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects huge stack");
+    /* A large image that ends right at its stack's floor fits; one page more
+     * collides with the stack. */
+    u64 floor8 = TWEAK_USER_STACK_TOP - (8ULL << 20);
+    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 3);
+    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
+    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W, 0x401000, floor8 - 0x401000);
+    elf_phdr(good, 2, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, 8ULL << 20);
+    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == 2048,
+           "user elf fills the window to its stack");
+    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W, 0x401000, floor8 - 0x401000 + 0x1000);
+    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects segment over its stack");
+    expect(TWEAK_USER_STACK_TOP <= TWEAK_USER_MAP_BASE && TWEAK_USER_MAP_LIMIT <= 0x10000000ULL,
+           "layout: stack, legacy window, then VM territory");
     good[0] = 0;
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects bad magic");
 
