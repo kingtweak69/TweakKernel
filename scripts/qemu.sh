@@ -34,6 +34,13 @@ pick_fw() {
     return 1
 }
 
+# TWEAK_FIRMWARE=bios boots the same image through QEMU's SeaBIOS (legacy
+# BIOS, as on Contabo VPSes) instead of OVMF.
+FIRMWARE="${TWEAK_FIRMWARE:-uefi}"
+if [ "$FIRMWARE" = bios ]; then
+    FW_ARGS=""
+    DISK_DEV="ide-hd,drive=disk,bootindex=0"
+else
 CODE=${OVMF_CODE:-$(pick_fw \
     /usr/share/OVMF/OVMF_CODE_4M.fd \
     /usr/share/ovmf/OVMF_CODE_4M.fd \
@@ -49,6 +56,9 @@ if [ -z "$CODE" ] || [ -z "$VARS_SRC" ]; then
     exit 1
 fi
 cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+    FW_ARGS="-drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=$BUILD/OVMF_VARS.fd -device qemu-xhci,id=xhci"
+    DISK_DEV="usb-storage,drive=disk,bootindex=0"
+fi
 
 case "$QEMU_BIN" in
     /opt/tweak-sys/*)
@@ -77,11 +87,9 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -display none \
     -vga std \
     -nic none \
-    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-    -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
-    -device qemu-xhci,id=xhci \
+    $FW_ARGS \
     -drive id=disk,if=none,format=raw,file="$IMG" \
-    -device usb-storage,drive=disk,bootindex=0 \
+    -device "$DISK_DEV" \
     -serial file:"$LOG" \
     -debugcon file:"$BUILD/debugcon.log"
 QEMU_RC=$?

@@ -29,13 +29,15 @@ The frozen M0 tag is `v0.1.0-m0` (`83e42f2`). The frozen M1 tag is
 
 Host tools: a C11 compiler, binutils (`ld`, `objcopy` with either the
 `efi-app-x86_64` alias or the underlying `pei-x86-64` target), Python 3, and
-GNU make. QEMU and OVMF are required only to boot.
+GNU make. 32-bit (`-m32`) compiler support for the BIOS loader. QEMU and OVMF
+are required only to boot (QEMU's built-in SeaBIOS for the BIOS path).
 
 ```sh
-make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
+make          # build/disk.img: boots from UEFI and from a legacy BIOS (see below)
 make test     # host unit tests (M0-M6 production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
-make qemu     # boot under QEMU and require the serial proof
+make qemu     # boot under QEMU (OVMF) and require the serial proof
+TWEAK_FIRMWARE=bios make qemu   # the same, through legacy BIOS (SeaBIOS)
 make check    # test, then qemu
 make shell TWEAKSHELL_ELF=…/tweakshell   # build/shell/disk.img: boots into TweakShell
 make shell-qemu TWEAKSHELL_ELF=…         # boot it, type a few commands, save screenshots
@@ -51,6 +53,26 @@ reached after roughly 13-18 s under TCG on the development host).
 
 On a Debian-like machine the packages are `build-essential`, `qemu-system-x86`,
 `ovmf`, and `python3`.
+
+## Firmware: UEFI and legacy BIOS
+
+One image boots both ways. `TweakHandoff` is the kernel's only boot
+contract, so the kernel does not know or care which loader ran.
+
+- **UEFI** (`boot/uefi`): `EFI/BOOT/BOOTX64.EFI` on the GPT's FAT16 ESP
+  reads `EFI/TWEAK/KERNEL.ELF`.
+- **Legacy BIOS** (`boot/bios`), for machines and VMs without UEFI
+  (Contabo VPSes boot SeaBIOS): stage 1 is the protective MBR's boot code;
+  it loads stage 2 from a GPT BIOS boot partition, which also holds the
+  raw kernel ELF. Stage 2 enables A20, reads the E820 map, sets the
+  largest 32-bit VESA linear-framebuffer mode up to 1920x1200, copies the
+  kernel above 1 MiB (unreal mode), then in 32-bit C loads the ELF, builds
+  the same page tables, finds the RSDP by scanning the EBDA and BIOS area,
+  fills `TweakHandoff` and enters long mode. The disk is read through BIOS
+  INT 13h, so any disk the BIOS can boot from works (IDE, AHCI, virtio).
+
+Without a 32-bit VESA mode the BIOS path boots serial-only (`fb` absent),
+as UEFI does without GOP.
 
 ## What boots
 
@@ -70,6 +92,7 @@ or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ```text
 boot/uefi/            UEFI application (PE32+), ELF load, page tables, handoff
+boot/bios/            legacy BIOS loader: MBR stage 1, stage 2 (real mode + 32-bit C)
 kernel/core/          architecture-neutral kernel
 kernel/arch/x86_64/   paging, GDT, IDT, context switch, early entry
 kernel/platform/pc/   8259 PIC, PIT, COM1, PS/2 keyboard

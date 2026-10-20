@@ -136,7 +136,7 @@ $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) linker/kernel.ld
 	$(LD) -nostdlib -static -z max-page-size=0x1000 -T $(ROOT)/linker/kernel.ld -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/boot/%.o: %.c
+$(BUILD)/boot/%.o: %.c $(BUILD)/tweak_build.h $(wildcard $(ROOT)/include/tweak/*.h) $(wildcard $(ROOT)/boot/uefi/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(BOOT_CFLAGS) -c $< -o $@
 
@@ -146,8 +146,33 @@ $(BUILD)/boot.so: $(BOOT_OBJS) linker/elf_x86_64_efi.lds
 $(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
 	sh $(ROOT)/scripts/elf2efi.sh $(OBJCOPY) $< $@
 
-$(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
-	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
+# Legacy BIOS boot (boot/bios): stage 1 in the protective MBR, stage 2 in a
+# BIOS boot partition. 32-bit code; flat binaries.
+BIOS_CFLAGS := -m32 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+	-mgeneral-regs-only -fno-builtin -fno-asynchronous-unwind-tables -Os \
+	-Wall -Wextra -Werror -I$(ROOT)/include -I$(BUILD) -I$(ROOT)
+BIOS_LDFLAGS := -m elf_i386 -z noexecstack --no-warn-rwx-segments
+
+$(BUILD)/bios/%.o: boot/bios/%.S
+	@mkdir -p $(dir $@)
+	$(CC) -m32 -c $< -o $@
+
+$(BUILD)/bios/stage2.o: boot/bios/stage2.c $(wildcard include/tweak/*.h) $(BUILD)/tweak_build.h
+	@mkdir -p $(dir $@)
+	$(CC) $(BIOS_CFLAGS) -c $< -o $@
+
+$(BUILD)/bios/mbr.bin: $(BUILD)/bios/mbr.o
+	$(LD) $(BIOS_LDFLAGS) -Ttext=0x7C00 -e _start -o $(BUILD)/bios/mbr.elf $<
+	$(OBJCOPY) -O binary -j .text $(BUILD)/bios/mbr.elf $@
+
+$(BUILD)/bios/stage2.bin: $(BUILD)/bios/entry.o $(BUILD)/bios/stage2.o boot/bios/bios.ld
+	$(LD) $(BIOS_LDFLAGS) --defsym=ORIGIN_ADDR=0x8000 -T $(ROOT)/boot/bios/bios.ld \
+		-o $(BUILD)/bios/stage2.elf $(BUILD)/bios/entry.o $(BUILD)/bios/stage2.o
+	$(OBJCOPY) -O binary $(BUILD)/bios/stage2.elf $@
+
+$(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/bios/mbr.bin $(BUILD)/bios/stage2.bin scripts/mkimage.py
+	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
+		$(BUILD)/bios/mbr.bin $(BUILD)/bios/stage2.bin
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \

@@ -13,9 +13,17 @@ TIMEOUT="${QEMU_TIMEOUT:-90}"
 DISPLAY_MODE="${QEMU_DISPLAY:-none}"
 QEMU_BIN="${QEMU:-$(command -v qemu-system-x86_64)}"
 pick() { for f in "$@"; do [ -f "$f" ] && { echo "$f"; return 0; }; done; return 1; }
-CODE=${OVMF_CODE:-$(pick /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/ovmf/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd)}
-VARS_SRC=${OVMF_VARS:-$(pick /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/ovmf/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd)}
-cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+# TWEAK_FIRMWARE=bios: legacy BIOS (SeaBIOS) instead of OVMF.
+if [ "${TWEAK_FIRMWARE:-uefi}" = bios ]; then
+    FW_ARGS=""
+    DISK_DEV="ide-hd,drive=disk,bootindex=0"
+else
+    CODE=${OVMF_CODE:-$(pick /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/ovmf/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd)}
+    VARS_SRC=${OVMF_VARS:-$(pick /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/ovmf/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd)}
+    cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+    FW_ARGS="-drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=$BUILD/OVMF_VARS.fd -device qemu-xhci,id=xhci"
+    DISK_DEV="usb-storage,drive=disk,bootindex=0"
+fi
 rm -f "$LOG" "$MON" "$BUILD"/screen-*.ppm "$BUILD"/screen-*.png
 
 if [ "$DISPLAY_MODE" = none ]; then
@@ -49,11 +57,9 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -machine q35 -m 1G -smp 1 -cpu qemu64 -no-reboot -no-shutdown \
     -display "$DISPLAY_MODE" -vga std -nic none \
     -monitor unix:"$MON",server,nowait \
-    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-    -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
-    -device qemu-xhci,id=xhci \
+    $FW_ARGS \
     -drive id=disk,if=none,format=raw,file="$IMG" \
-    -device usb-storage,drive=disk,bootindex=0 \
+    -device "$DISK_DEV" \
     -serial file:"$LOG" &
 QEMU_PID=$!
 if [ "$DISPLAY_MODE" = none ]; then
