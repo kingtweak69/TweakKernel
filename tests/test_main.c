@@ -85,6 +85,60 @@ static void test_pmm(void) {
     }
 }
 
+static void test_pmm_high(void) {
+    /* Low: 4 MiB at 2 MiB. High: 2 MiB at 4 GiB (the stub's buffer) with a
+     * 1 MiB hole in the middle reserved by the memory map. */
+    PhysRegion regs[3];
+    regs[0] = (PhysRegion){0x200000, 0x400000, TWEAK_MEM_USABLE, 7};
+    regs[1] = (PhysRegion){4ULL << 30, 0x80000, TWEAK_MEM_USABLE, 7};
+    regs[2] = (PhysRegion){(4ULL << 30) + 0x100000, 0x100000, TWEAK_MEM_USABLE, 7};
+    pmm_init(regs, 3);
+    u64 low_free = pmm_free_pages();
+    expect(pmm_init_high(regs, 3, 8ULL << 30) == 0, "pmm high init");
+    /* 512 KiB + 1 MiB usable, minus one page for the bitmap. */
+    expect(pmm_high_usable_pages() == 128 + 256, "pmm high usable");
+    expect(pmm_high_free_pages() == 128 + 256 - 1, "pmm high bitmap page reserved");
+    expect(pmm_free_pages() == low_free + 383, "pmm free counts both");
+    expect(pmm_high_self_test() == 0, "pmm high self-test");
+    u64 a = pmm_alloc();
+    expect(a >= (4ULL << 30), "pmm prefers high pages");
+    expect(a != (4ULL << 30), "pmm never hands out the bitmap page");
+    u64 l = pmm_alloc_low();
+    expect(l && l < (4ULL << 30), "pmm_alloc_low stays low");
+    pmm_free(l);
+    pmm_reserve((4ULL << 30) + 0x100000, 0x1000);
+    u64 n = 0;
+    u64 seen_hole = 0;
+    u64 got[400];
+    for (;;) {
+        u64 p = pmm_alloc();
+        if (p < (4ULL << 30)) {
+            if (p) {
+                pmm_free(p);
+            }
+            break;
+        }
+        if (p >= (4ULL << 30) + 0x80000 && p < (4ULL << 30) + 0x100000) {
+            seen_hole = 1;
+        }
+        if (p == (4ULL << 30) + 0x100000) {
+            seen_hole = 1;
+        }
+        got[n++] = p;
+    }
+    expect(n == 383 - 1 - 1, "pmm high exhausts after every free page (minus a and the reserve)");
+    expect(!seen_hole, "pmm high skips the hole and the reserved page");
+    expect(pmm_high_free_pages() == 0, "pmm high empty");
+    u64 fallback = pmm_alloc();
+    expect(fallback && fallback < (4ULL << 30), "pmm falls back to low when high is empty");
+    pmm_free(fallback);
+    for (u64 i = 0; i < n; i++) {
+        pmm_free(got[i]);
+    }
+    pmm_free(a);
+    expect(pmm_high_free_pages() == 383 - 1, "pmm high balanced after frees");
+}
+
 static void test_heap(void) {
     static u8 arena[1024 * 1024];
     heap_init(arena, sizeof(arena), sizeof(arena), 0);
@@ -212,6 +266,7 @@ static void test_m1(const char *kernel_elf) {
     expect(user_pte_chain_ok(parent, parent, parent, code, 1) != 0, "user chain write code");
     expect(user_pte_chain_ok(parent & ~TWEAK_VMM_USER, parent, parent, data, 0) != 0, "user chain parent kernel");
     expect(user_pte_chain_ok(parent, parent, parent | TWEAK_VMM_PS, data, 0) != 0, "user chain huge page");
+    expect(user_pte_chain_ok(parent, parent, parent, data | (1ULL << 7), 1) == 0, "user chain PAT leaf (WC)");
     expect(user_pte_chain_ok(parent, parent, parent & ~TWEAK_VMM_WRITE, data, 1) != 0, "user chain parent not writable");
 
     expect(user_resume_sysret_ok(0x400000, 0x202, TWEAK_USER_CS) == 1, "sysret canonical");
@@ -449,6 +504,7 @@ int main(int argc, char **argv) {
     test_va();
     test_memmap();
     test_pmm();
+    test_pmm_high();
     test_heap();
     test_elf(elf);
     test_m1(elf);

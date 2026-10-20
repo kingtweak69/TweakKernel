@@ -79,9 +79,9 @@ set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
     -monitor unix:"$MON",server,nowait \
     -machine q35 \
-    -m 512M \
+    -m "${QEMU_MEM:-6G}" \
     -smp 1 \
-    -cpu qemu64 \
+    -cpu "${QEMU_CPU:-qemu64}" \
     -no-reboot \
     -no-shutdown \
     -display none \
@@ -176,7 +176,14 @@ for needle in \
     "m6: framebuffer" \
     "m6: keyboard scancodes" \
     "m6: accounting procs=0 threads=0 objects=0 devices=released" \
-    "M6_OK TweakKernel 0.7.0-m6"
+    "M6_OK TweakKernel 0.7.0-m6" \
+    "pat: wb wt uc- uc wc wt uc- uc" \
+    "pmm: above-4g" \
+    "acpi: rev=" \
+    "apic: lapic id=" \
+    "ioapic: id=" \
+    "timer: source=lapic" \
+    "via=ioapic"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2

@@ -54,7 +54,7 @@ fi
 
 set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
-    -machine q35 -m 1G -smp 1 -cpu qemu64 -no-reboot -no-shutdown \
+    -machine q35 -m "${QEMU_MEM:-6G}" -smp 1 -cpu qemu64 -no-reboot -no-shutdown \
     -display "$DISPLAY_MODE" -vga std -nic none \
     -monitor unix:"$MON",server,nowait \
     $FW_ARGS \

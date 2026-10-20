@@ -82,7 +82,8 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
 int vm_unmap_section(VmSpace *vm, u64 base);
 /* Maps [phys, phys+bytes) of device memory read/write, no-exec, at a free
  * address; takes a reference on dev for the region's lifetime. */
-int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 *out);
+/* cache: 0 (write-back), TWEAK_VMM_WC or TWEAK_VMM_UC. */
+int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64 *out);
 /* Unmaps every section view without freeing section frames and empties the
  * table. Private frames are left to arch_user_as_destroy. */
 void vm_teardown(VmSpace *vm);

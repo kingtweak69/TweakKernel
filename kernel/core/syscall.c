@@ -1254,7 +1254,7 @@ static i64 sys_fb_acquire(Process *p, u64 infop) {
     }
     u64 off = fb->info.base & (TWEAK_PAGE_SIZE - 1);
     u64 va = 0;
-    int rc = vm_map_device(&p->vm, &fb->obj, fb->info.base - off, off + fb->info.size, &va);
+    int rc = vm_map_device(&p->vm, &fb->obj, fb->info.base - off, off + fb->info.size, TWEAK_VMM_WC, &va);
     if (rc) {
         kobj_unref(&fb->obj);
         return rc;

@@ -118,6 +118,36 @@ int main(void) {
     CHECK(copy_to_user(root, va, "bad", 3) != 0 && buf[0] == 'Q');
     CHECK(arch_user_as_destroy(root) == 6 && live == 1);
     free(buf);
+
+    /* M7 cache modes: WC -> PAT bit (7) in a 4 KiB leaf, UC -> PCD|PWT, never
+     * both; a WC device leaf unmaps (bit 7 is PAT there, not PS) and is not
+     * freed by address-space teardown (it owns no frame). */
+    {
+        u64 r = arch_user_pml4_new(), dev = pmm_alloc(), dev2 = pmm_alloc();
+        CHECK(arch_user_map4k(r, 0x600000, dev, flags | TWEAK_VMM_WC) == 0);
+        u64 e = *leaf(r, 0x600000);
+        CHECK((e & (1ULL << 7)) && !(e & (1ULL << 3)) && !(e & (1ULL << 4)) && !(e & TWEAK_VMM_CACHE_MASK));
+        CHECK(arch_user_map4k(r, 0x601000, dev2, flags | TWEAK_VMM_UC) == 0);
+        e = *leaf(r, 0x601000);
+        CHECK(!(e & (1ULL << 7)) && (e & (1ULL << 3)) && (e & (1ULL << 4)));
+        CHECK(arch_user_map4k(r, 0x602000, dev2, flags | TWEAK_VMM_CACHE_MASK) != 0);
+        CHECK(arch_user_map4k(r, 0x603000, dev2, TWEAK_VMM_NX | TWEAK_VMM_WC) != 0);
+        CHECK(arch_user_accessible(r, 0x600000, 8192, 1) == 0);
+        u64 got = 0;
+        CHECK(arch_user_unmap4k(r, 0x600000, &got) == 0 && got == dev);
+        CHECK(arch_user_map4k(r, 0x600000, dev, flags | TWEAK_VMM_WC) == 0);
+        /* Teardown frees the 4 table pages and the root, not dev or dev2. */
+        CHECK(arch_user_as_destroy(r) == 4 && used[dev / 4096] && used[dev2 / 4096]);
+        pmm_free(dev);
+        pmm_free(dev2);
+        CHECK(live == 1);
+        u64 k = pmm_alloc();
+        CHECK(arch_map4k(TWEAK_MMIO_BASE, k, TWEAK_VMM_WRITE | TWEAK_VMM_UC) == 0);
+        u64 kf = 0;
+        CHECK(arch_translate(TWEAK_MMIO_BASE, 0, &kf) == 0 && (kf & (1ULL << 4)) && (kf & (1ULL << 3)));
+        CHECK(arch_unmap4k(TWEAK_MMIO_BASE) == 0);
+        pmm_free(k);
+    }
     printf("M3 paging/copy: %d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

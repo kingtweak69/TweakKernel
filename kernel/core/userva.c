@@ -68,7 +68,9 @@ int user_pte_chain_ok(u64 pml4e, u64 pdpte, u64 pde, u64 pte, int write) {
         if ((levels[i] & TWEAK_VMM_PRESENT) == 0 || (levels[i] & TWEAK_VMM_USER) == 0) {
             return -1;
         }
-        if (levels[i] & TWEAK_VMM_PS) {
+        /* Bit 7 is PS above the leaf (huge pages are never user maps) but
+         * the PAT bit in a 4 KiB leaf (M7: write-combining device maps). */
+        if (i < 3 && (levels[i] & TWEAK_VMM_PS)) {
             return -1;
         }
         if (write && (levels[i] & TWEAK_VMM_WRITE) == 0) {

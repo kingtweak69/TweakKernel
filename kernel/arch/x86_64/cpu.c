@@ -158,3 +158,34 @@ void arch_cpu_describe(char vendor[13], u32 *family, u32 *model) {
     *family = base_family + ((base_family == 0xF) ? ext_family : 0);
     *model = base_model + ((base_family == 0x6 || base_family == 0xF) ? (ext_model << 4) : 0);
 }
+
+/* PAT entries: 0 WB, 1 WT, 2 UC-, 3 UC, 4 WC, 5 WT, 6 UC-, 7 UC (layout.h). */
+#define PAT_VALUE 0x0007040100070406ULL
+#define MSR_PAT 0x277u
+
+int arch_pat_init(void) {
+    u32 a, b, c, d;
+    cpuid(0x80000000u, &a, &b, &c, &d);
+    if (a >= 0x80000008u) {
+        cpuid(0x80000008u, &a, &b, &c, &d);
+        u32 bits = a & 0xFF;
+        if (bits >= 32 && bits <= 52) {
+            arch_paging_set_phys_limit(1ULL << bits);
+        }
+    }
+    cpuid(1, &a, &b, &c, &d);
+    if ((d & (1u << 16)) == 0) {
+        return -1;
+    }
+    u64 flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    /* SDM 11.12.4: flush before changing memory types under live mappings. */
+    __asm__ volatile("wbinvd" ::: "memory");
+    wrmsr(MSR_PAT, PAT_VALUE);
+    __asm__ volatile("wbinvd" ::: "memory");
+    arch_load_cr3(arch_read_cr3());
+    if (flags & 0x200) {
+        __asm__ volatile("sti");
+    }
+    return rdmsr(MSR_PAT) == PAT_VALUE ? 0 : -1;
+}

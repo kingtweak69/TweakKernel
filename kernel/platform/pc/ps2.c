@@ -68,7 +68,7 @@ static void ps2_irq(u8 vector) {
             input_push(code);
         }
     }
-    pic_eoi(1);
+    pc_irq_eoi(1);
 }
 
 int ps2_init(void) {
@@ -98,8 +98,7 @@ int ps2_init(void) {
         return -1;
     }
     flush();
-    u8 mask = arch_inb(0x21);
-    arch_outb(0x21, (u8)(mask & ~0x02));
-    klog("ps2: keyboard on irq1 cfg=%x\n", (unsigned)cfg);
+    pc_irq_unmask(1);
+    klog("ps2: keyboard on irq1 cfg=%x via=%s\n", (unsigned)cfg, pc_irq_controller());
     return 0;
 }

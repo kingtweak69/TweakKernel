@@ -23,6 +23,33 @@ u64 arch_kernel_cr3(void) {
     return g_pml4_phys;
 }
 static int g_nxe;
+/* 1 << MAXPHYADDR once cpu.c has read CPUID; 52 bits until then. */
+static u64 g_phys_limit = 1ULL << 52;
+
+void arch_paging_set_phys_limit(u64 limit) {
+    g_phys_limit = limit;
+}
+
+u64 arch_phys_limit(void) {
+    return g_phys_limit;
+}
+
+#define PTE_PWT (1ULL << 3)
+#define PTE_PCD (1ULL << 4)
+#define PTE_PAT_4K (1ULL << 7)
+#define PTE_PAT_2M (1ULL << 12)
+
+/* Abstract cache mode -> PAT index bits (layout.h has the PAT programming).
+ * WC is index 4 (PAT), UC index 3 (PCD|PWT), WB index 0. */
+static u64 hw_cache(u64 flags, int large) {
+    if (flags & TWEAK_VMM_WC) {
+        return large ? PTE_PAT_2M : PTE_PAT_4K;
+    }
+    if (flags & TWEAK_VMM_UC) {
+        return PTE_PCD | PTE_PWT;
+    }
+    return 0;
+}
 
 static u64 *phys_ptr(u64 phys) {
     return arch_page_pointer(phys, g_use_hhdm);
@@ -61,6 +88,14 @@ static int next_table(u64 *entry, u64 **out) {
 void arch_paging_init(u64 pml4_phys) {
     g_pml4_phys = pml4_phys & ~0xFFFULL;
     g_pml4 = phys_ptr(g_pml4_phys);
+}
+
+int arch_kernel_slot(u64 virt) {
+    u64 *pdpt = 0;
+    if (g_pml4 == 0 || virt < 0xFFFF800000000000ULL) {
+        return -1;
+    }
+    return next_table(&g_pml4[(virt >> 39) & 0x1FF], &pdpt);
 }
 
 void arch_paging_use_hhdm(void) {
@@ -142,7 +177,8 @@ int arch_map2m(u64 virt, u64 phys, u64 flags) {
     if ((pd[i2] & TWEAK_VMM_PRESENT) && (pd[i2] & TWEAK_VMM_PS) == 0) {
         return -1;
     }
-    pd[i2] = (phys & ~((1ULL << 21) - 1)) | (leaf_flags(flags) & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT | TWEAK_VMM_PS;
+    pd[i2] = (phys & ~((1ULL << 21) - 1)) | (leaf_flags(flags) & ~(TWEAK_VMM_PS | TWEAK_VMM_CACHE_MASK)) |
+             hw_cache(flags, 1) | TWEAK_VMM_PRESENT | TWEAK_VMM_PS;
     invlpg(virt);
     return 0;
 }
@@ -167,7 +203,8 @@ int arch_map4k(u64 virt, u64 phys, u64 flags) {
     if (next_table(&pd[i2], &pt) != 0) {
         return -1;
     }
-    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (leaf_flags(flags) & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
+    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (leaf_flags(flags) & ~(TWEAK_VMM_PS | TWEAK_VMM_CACHE_MASK)) |
+             hw_cache(flags, 0) | TWEAK_VMM_PRESENT;
     invlpg(virt);
     return 0;
 }
@@ -274,8 +311,19 @@ static int user_next(u64 *entry, u64 **out, u64 flags) {
 }
 
 /* Accepted user-half leaf permissions: USER with optional WRITE (then NX
- * is required), or exactly NX for a committed but inaccessible page. */
+ * is required), or exactly NX for a committed but inaccessible page. M7: an
+ * accessible leaf may also carry one cache mode (WC or UC) for device maps. */
 static int user_leaf_flags_ok(u64 flags) {
+    u64 cache = flags & TWEAK_VMM_CACHE_MASK;
+    if (cache == TWEAK_VMM_CACHE_MASK) {
+        return 0;
+    }
+    if (cache) {
+        flags &= ~TWEAK_VMM_CACHE_MASK;
+        if (flags == TWEAK_VMM_NX) {
+            return 0;
+        }
+    }
     if (flags == TWEAK_VMM_NX) {
         return 1;
     }
@@ -305,7 +353,7 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     if (((virt | phys | pml4_phys) & 0xFFF) != 0 || !g_use_hhdm || !pml4_phys || !phys) {
         return -1;
     }
-    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= TWEAK_PMM_MAX_PHYS || !user_leaf_flags_ok(flags)) {
+    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= g_phys_limit || !user_leaf_flags_ok(flags)) {
         return -1;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -326,7 +374,8 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
         return -1;
     }
     if (pt[i1] & TWEAK_VMM_PRESENT) return -1;
-    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
+    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~(TWEAK_VMM_PS | TWEAK_VMM_CACHE_MASK)) | hw_cache(flags, 0) |
+             TWEAK_VMM_PRESENT;
     invlpg(virt);
     return 0;
 }
@@ -356,7 +405,8 @@ int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {
     }
     u64 *pt = phys_ptr(e2 & 0x000FFFFFFFFFF000ULL);
     u64 e1 = pt[i1];
-    if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
+    /* Bit 7 of a 4 KiB leaf is PAT (WC device maps), not PS. */
+    if ((e1 & TWEAK_VMM_PRESENT) == 0) {
         return -1;
     }
     u64 phys = e1 & 0x000FFFFFFFFFF000ULL;
@@ -459,7 +509,11 @@ u32 arch_user_as_destroy(u64 pml4_phys) {
                 u64 *pt = phys_ptr(e2 & 0x000FFFFFFFFFF000ULL);
                 for (int i1 = 0; i1 < 512; i1++) {
                     u64 e1 = pt[i1];
-                    if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
+                    /* Leaves with a cache mode (PAT, PCD or PWT) map device
+                     * memory and own no frame; vm_teardown normally removed
+                     * them already. */
+                    if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & (PTE_PAT_4K | PTE_PCD | PTE_PWT))) {
+                        pt[i1] = 0;
                         continue;
                     }
                     freed += free_owned(e1);

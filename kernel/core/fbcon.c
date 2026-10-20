@@ -4,6 +4,7 @@
 
 static FbInfo g_fb;
 static int g_fb_ok;
+static int g_mapped;
 static u32 g_cols;
 static u32 g_rows;
 static u32 g_cx;
@@ -91,7 +92,22 @@ int fbcon_init(const FbInfo *fb) {
     return 0;
 }
 
+/* M7: draw through a write-combining mapping of the framebuffer. */
+void fbcon_use_mapping(u64 virt) {
+    if (g_fb_ok && virt) {
+        g_pix = (volatile u32 *)(uptr)virt;
+        g_mapped = 1;
+    }
+}
+
+int fbcon_mapped(void) {
+    return g_mapped;
+}
+
 void fbcon_use_hhdm(u64 hhdm_base) {
+    if (g_mapped) {
+        return; /* already on its own mapping */
+    }
     if (!g_fb_ok || hhdm_base == 0) {
         return;
     }

@@ -51,6 +51,8 @@ KERNEL_SRCS := \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
+	kernel/platform/pc/apic.c \
+	kernel/platform/pc/acpi.c \
 	kernel/platform/pc/pit.c \
 	kernel/platform/pc/ps2.c \
 	kernel/arch/x86_64/cpu.c \

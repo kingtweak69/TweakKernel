@@ -2,6 +2,7 @@
 #include "tweak/layout.h"
 #include "tweak/panic.h"
 #include "tweak/string.h"
+#include "tweak/vmm.h"
 
 #define PMM_PAGES (TWEAK_PMM_MAX_PHYS / TWEAK_PAGE_SIZE)
 #define PMM_BITMAP_BYTES (PMM_PAGES / 8)
@@ -11,6 +12,8 @@ static u64 g_free_pages;
 static u64 g_usable_pages;
 static u64 g_hint;
 static int g_ready;
+
+static void hi_reserve(u64 base, u64 end);
 
 static int bit_test(u64 page) {
     return (g_bitmap[page / 8] >> (page % 8)) & 1;
@@ -67,6 +70,9 @@ void pmm_reserve(u64 base, u64 length) {
     if (!g_ready || length == 0) {
         return;
     }
+    if (base + length > TWEAK_PMM_MAX_PHYS && base + length > base) {
+        hi_reserve(base, (base + length + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1));
+    }
     u64 start = base & ~(TWEAK_PAGE_SIZE - 1);
     u64 end = base + length;
     if (end < base) {
@@ -81,7 +87,7 @@ void pmm_reserve(u64 base, u64 length) {
     }
 }
 
-u64 pmm_alloc(void) {
+static u64 low_alloc(void) {
     if (!g_ready || g_free_pages == 0) {
         return 0;
     }
@@ -97,7 +103,14 @@ u64 pmm_alloc(void) {
     return 0;
 }
 
+static void hi_free(u64 phys);
+static u64 hi_alloc(void);
+
 void pmm_free(u64 phys) {
+    if (phys >= TWEAK_PMM_MAX_PHYS && (phys & (TWEAK_PAGE_SIZE - 1)) == 0) {
+        hi_free(phys);
+        return;
+    }
     if ((phys & (TWEAK_PAGE_SIZE - 1)) != 0 || phys == 0 || phys >= TWEAK_PMM_MAX_PHYS) {
         panic("pmm_free: bad address");
     }
@@ -112,12 +125,201 @@ void pmm_free(u64 phys) {
     }
 }
 
+/* ---------------------------------------------------------------- above 4 GiB
+ *
+ * RAM above TWEAK_PMM_MAX_PHYS has its own bitmap (1 = used), sized at boot
+ * from the memory map and carved out of the first high region big enough to
+ * hold it. It is read and written through the HHDM, so it exists only once
+ * vmm_init has mapped high RAM. Allocation prefers high pages: low memory
+ * stays free for anything that needs 32-bit physical addresses. */
+
+static u64 *g_hi;
+static u64 g_hi_pages;
+static u64 g_hi_free;
+static u64 g_hi_usable;
+static u64 g_hi_hint;
+
+static int hi_test(u64 i) {
+    return (int)((g_hi[i / 64] >> (i % 64)) & 1);
+}
+
+static void hi_set(u64 i) {
+    g_hi[i / 64] |= 1ULL << (i % 64);
+}
+
+static void hi_clear(u64 i) {
+    g_hi[i / 64] &= ~(1ULL << (i % 64));
+}
+
+static void hi_reserve(u64 base, u64 end) {
+    if (!g_hi || end <= TWEAK_PMM_MAX_PHYS) {
+        return;
+    }
+    if (base < TWEAK_PMM_MAX_PHYS) {
+        base = TWEAK_PMM_MAX_PHYS;
+    }
+    u64 limit = TWEAK_PMM_MAX_PHYS + g_hi_pages * TWEAK_PAGE_SIZE;
+    if (end > limit) {
+        end = limit;
+    }
+    for (u64 a = base & ~(TWEAK_PAGE_SIZE - 1); a < end; a += TWEAK_PAGE_SIZE) {
+        u64 i = (a - TWEAK_PMM_MAX_PHYS) / TWEAK_PAGE_SIZE;
+        if (!hi_test(i)) {
+            hi_set(i);
+            g_hi_free--;
+        }
+    }
+}
+
+int pmm_init_high(const PhysRegion *regions, u32 count, u64 mapped_end) {
+    u64 top = TWEAK_PMM_MAX_PHYS;
+    for (u32 i = 0; i < count; i++) {
+        u64 end = regions[i].base + regions[i].length;
+        if (regions[i].kind == TWEAK_MEM_USABLE && end > top) {
+            top = end;
+        }
+    }
+    if (top > mapped_end) {
+        top = mapped_end;
+    }
+    top &= ~(TWEAK_PAGE_SIZE - 1);
+    if (top <= TWEAK_PMM_MAX_PHYS) {
+        return 0;
+    }
+    u64 pages = (top - TWEAK_PMM_MAX_PHYS) / TWEAK_PAGE_SIZE;
+    u64 words = (pages + 63) / 64;
+    u64 bytes = (words * 8 + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);
+    u64 home = 0;
+    for (u32 i = 0; i < count && !home; i++) {
+        const PhysRegion *r = &regions[i];
+        u64 b = (r->base + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);
+        u64 e = (r->base + r->length) & ~(TWEAK_PAGE_SIZE - 1);
+        if (r->kind == TWEAK_MEM_USABLE && b >= TWEAK_PMM_MAX_PHYS && e <= top && e > b && e - b >= bytes) {
+            home = b;
+        }
+    }
+    if (!home) {
+        return -1;
+    }
+    g_hi = (u64 *)(uptr)vmm_hhdm(home);
+    g_hi_pages = pages;
+    for (u64 w = 0; w < words; w++) {
+        g_hi[w] = ~0ULL;
+    }
+    g_hi_free = 0;
+    g_hi_usable = 0;
+    for (u32 i = 0; i < count; i++) {
+        const PhysRegion *r = &regions[i];
+        if (r->kind != TWEAK_MEM_USABLE) {
+            continue;
+        }
+        u64 b = (r->base + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);
+        u64 e = (r->base + r->length) & ~(TWEAK_PAGE_SIZE - 1);
+        if (b < TWEAK_PMM_MAX_PHYS) {
+            b = TWEAK_PMM_MAX_PHYS;
+        }
+        if (e > top) {
+            e = top;
+        }
+        for (u64 a = b; a < e; a += TWEAK_PAGE_SIZE) {
+            u64 idx = (a - TWEAK_PMM_MAX_PHYS) / TWEAK_PAGE_SIZE;
+            if (hi_test(idx)) {
+                hi_clear(idx);
+                g_hi_free++;
+                g_hi_usable++;
+            }
+        }
+    }
+    g_hi_hint = 0;
+    hi_reserve(home, home + bytes);
+    return 0;
+}
+
+static u64 hi_alloc(void) {
+    if (!g_hi || g_hi_free == 0) {
+        return 0;
+    }
+    u64 words = (g_hi_pages + 63) / 64;
+    for (u64 n = 0; n <= words; n++) {
+        u64 w = (g_hi_hint / 64 + n) % words;
+        u64 v = g_hi[w];
+        if (v == ~0ULL) {
+            continue;
+        }
+        u64 bit = (u64)__builtin_ctzll(~v);
+        u64 i = w * 64 + bit;
+        if (i >= g_hi_pages) {
+            continue;
+        }
+        hi_set(i);
+        g_hi_free--;
+        g_hi_hint = i + 1 < g_hi_pages ? i + 1 : 0;
+        return TWEAK_PMM_MAX_PHYS + i * TWEAK_PAGE_SIZE;
+    }
+    return 0;
+}
+
+static void hi_free(u64 phys) {
+    if (!g_hi || phys >= TWEAK_PMM_MAX_PHYS + g_hi_pages * TWEAK_PAGE_SIZE) {
+        panic("pmm_free: bad address");
+    }
+    u64 i = (phys - TWEAK_PMM_MAX_PHYS) / TWEAK_PAGE_SIZE;
+    if (!hi_test(i)) {
+        panic("pmm_free: double free");
+    }
+    hi_clear(i);
+    g_hi_free++;
+    if (i < g_hi_hint) {
+        g_hi_hint = i;
+    }
+}
+
+u64 pmm_alloc(void) {
+    u64 p = hi_alloc();
+    return p ? p : low_alloc();
+}
+
+u64 pmm_alloc_low(void) {
+    return low_alloc();
+}
+
+u64 pmm_high_free_pages(void) {
+    return g_hi_free;
+}
+
+u64 pmm_high_usable_pages(void) {
+    return g_hi_usable;
+}
+
 u64 pmm_free_pages(void) {
-    return g_free_pages;
+    return g_free_pages + g_hi_free;
 }
 
 u64 pmm_usable_pages(void) {
-    return g_usable_pages;
+    return g_usable_pages + g_hi_usable;
+}
+
+int pmm_high_self_test(void) {
+    if (!g_hi) {
+        return 1; /* no RAM above 4 GiB: nothing to test */
+    }
+    u64 before = g_hi_free;
+    u64 a = hi_alloc();
+    if (a < TWEAK_PMM_MAX_PHYS) {
+        return -1;
+    }
+    volatile u64 *p = (volatile u64 *)(uptr)vmm_hhdm(a);
+    p[0] = 0x4849474852414D21ULL;
+    p[511] = a;
+    if (p[0] != 0x4849474852414D21ULL || p[511] != a) {
+        return -2;
+    }
+    pmm_free(a);
+    if (g_hi_free != before || hi_alloc() != a) {
+        return -3;
+    }
+    pmm_free(a);
+    return 0;
 }
 
 int pmm_self_test(void) {

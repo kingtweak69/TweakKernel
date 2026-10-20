@@ -565,8 +565,9 @@ static void drop_device(VmSpace *vm, int i) {
     kobj_unref(r.dev);
 }
 
-int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 *out) {
-    if (!dev || bytes == 0 || (phys & (PAGE - 1)) || bytes > TWEAK_VM_RESERVE_MAX) {
+int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64 *out) {
+    if (!dev || bytes == 0 || (phys & (PAGE - 1)) || bytes > TWEAK_VM_RESERVE_MAX ||
+        (cache & ~TWEAK_VMM_CACHE_MASK) || cache == TWEAK_VMM_CACHE_MASK) {
         return -TWEAK_ERR_INVAL;
     }
     u64 size = (bytes + PAGE - 1) & ~(PAGE - 1);
@@ -578,7 +579,7 @@ int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 *out) {
     if (kobj_ref(dev)) {
         return -TWEAK_ERR_NOMEM;
     }
-    u64 flags = TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX;
+    u64 flags = TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX | cache;
     u64 n = size / PAGE;
     for (u64 i = 0; i < n; i++) {
         arch_user_charge(vm->pages);
