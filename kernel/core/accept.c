@@ -73,8 +73,35 @@ static u64 g_m4_pages;
 
 static void check_m2(void);
 
+#ifdef TWEAK_BOOT_SHELL
+/* Shell boot (make shell): no acceptance chain. TweakShell runs on the
+ * framebuffer and is started again if it exits. The image is linked in by
+ * kernel/core/shell_image.S. */
+extern const unsigned char tweak_shell_elf[], tweak_shell_elf_end[];
+static u32 g_shell_starts;
+
+static int shell_start(void) {
+    u32 len = (u32)(tweak_shell_elf_end - tweak_shell_elf);
+    if (g_shell_starts >= 8) {
+        klog("shell: TweakShell keeps exiting; giving up\n");
+        return -1;
+    }
+    g_shell_starts++;
+    if (!proc_create("tweakshell", tweak_shell_elf, len, 0, -1)) {
+        klog("shell: cannot start TweakShell (%u bytes)\n", (unsigned)len);
+        return -1;
+    }
+    klog("shell: TweakShell started (%u bytes, start %u)\n", (unsigned)len, (unsigned)g_shell_starts);
+    return 0;
+}
+#endif
+
 int accept_verbose(void) {
+#ifdef TWEAK_BOOT_SHELL
+    return 0;
+#else
     return !g_m3_done;
+#endif
 }
 
 int accept_image(const char *name, const u8 **elf, u32 *len) {
@@ -108,6 +135,9 @@ int accept_image(const char *name, const u8 **elf, u32 *len) {
 }
 
 int accept_boot(void) {
+#ifdef TWEAK_BOOT_SHELL
+    return shell_start();
+#endif
     if (!proc_create("tweak-init", user_init_elf, user_init_elf_len, 0, -1) ||
         !proc_create("m1-worker", user_worker_elf, user_worker_elf_len, 0, -1) ||
         !proc_create("m1-fault", user_fault_elf, user_fault_elf_len, 0, -1) ||
@@ -173,6 +203,12 @@ static int all_empty(void) {
 }
 
 int accept_idle(void) {
+#ifdef TWEAK_BOOT_SHELL
+    if (proc_records_live() == 0 && thread_records_live() == 0) {
+        return shell_start() == 0;
+    }
+    return 0;
+#endif
     g_new_work = 0;
     accept_check();
     if (g_new_work) {

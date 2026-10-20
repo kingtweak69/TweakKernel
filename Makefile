@@ -72,6 +72,15 @@ KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
 	$(BUILD)/kernel/user_blobs.o
 BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
 
+# make shell (see the end of this file).
+ifeq ($(SHELL_MODE),1)
+KERNEL_CFLAGS += -DTWEAK_BOOT_SHELL
+KERNEL_OBJS += $(BUILD)/kernel/shell_image.o
+$(BUILD)/kernel/shell_image.o: kernel/core/shell_image.S $(TWEAKSHELL_ELF)
+	@mkdir -p $(dir $@)
+	$(CC) $(KERNEL_CFLAGS) '-DTWEAKSHELL_ELF="$(TWEAKSHELL_ELF)"' -c $< -o $@
+endif
+
 .PHONY: all test qemu check clean
 
 all: $(BUILD)/disk.img
@@ -82,7 +91,7 @@ $(BUILD)/tweak_build.h: | $(BUILD)
 	printf '#define TWEAK_BUILD_ID "%s"\n#define TWEAK_BUILD_DATE "%s"\n' "$$id" "$$date" > $@
 
 $(BUILD)/isr.S $(BUILD)/isr_table.h: scripts/gen_isr.py | $(BUILD)
-	$(PYTHON) $(ROOT)/scripts/gen_isr.py
+	$(PYTHON) $(ROOT)/scripts/gen_isr.py $(BUILD)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -230,3 +239,18 @@ test-sanitize: test-sanitize-m6
 test-sanitize-m6: $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m6-host $(M6_HOST_SRCS)
 	$(BUILD)/san-m6-host
+
+# ---- TweakShell boot image ---------------------------------------------------
+#   make shell TWEAKSHELL_ELF=/path/to/tweakshell   (the tweakshell-tweakkernel
+#   release binary) builds build/shell/disk.img: the same kernel with no
+#   acceptance chain, booting straight into TweakShell on the framebuffer.
+#   make shell-qemu boots it, types a few commands and saves a screenshot.
+
+.PHONY: shell shell-qemu
+shell:
+	@if [ -z "$(TWEAKSHELL_ELF)" ] || [ ! -f "$(TWEAKSHELL_ELF)" ]; then \
+		echo "set TWEAKSHELL_ELF to the tweakshell-tweakkernel binary" >&2; exit 1; fi
+	$(MAKE) BUILD=$(ROOT)/build/shell SHELL_MODE=1 TWEAKSHELL_ELF=$(abspath $(TWEAKSHELL_ELF)) $(ROOT)/build/shell/disk.img
+
+shell-qemu: shell
+	sh $(ROOT)/scripts/qemu-shell.sh

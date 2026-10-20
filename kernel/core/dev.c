@@ -166,6 +166,11 @@ static void ring_drop(KTermRing *r, u32 n) {
     if (n > r->used) {
         n = r->used;
     }
+    /* Delivered bytes may be a password typed into a hidden prompt: don't
+     * leave them lying in kernel memory. */
+    for (u32 i = 0; i < n; i++) {
+        r->buf[(r->head + i) % r->cap] = 0;
+    }
     r->head = (r->head + n) % r->cap;
     r->used -= n;
 }
@@ -324,8 +329,7 @@ i64 term_control(KTermEnd *e, u64 op, u64 arg) {
         switch (op) {
         case TWEAK_TERM_INTERRUPT:
             /* Typed-ahead input is discarded, as a TTY does on ^C. */
-            c->in.head = 0;
-            c->in.used = 0;
+            ring_drop(&c->in, c->in.used);
             c->events |= TWEAK_TERM_EV_INTERRUPT;
             break;
         case TWEAK_TERM_SUSPEND:

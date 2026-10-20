@@ -33,10 +33,12 @@ GNU make. QEMU and OVMF are required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-make test     # host unit tests (M0-M5 production-code harnesses)
+make test     # host unit tests (M0-M6 production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU and require the serial proof
 make check    # test, then qemu
+make shell TWEAKSHELL_ELF=…/tweakshell   # build/shell/disk.img: boots into TweakShell
+make shell-qemu TWEAKSHELL_ELF=…         # boot it, type a few commands, save screenshots
 make clean
 ```
 
@@ -60,7 +62,8 @@ Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
 `task: worker ran`, `M0_OK`, the M1 ring-3 markers, `M2_OK`,
 `M3_OK TweakKernel 0.4.0-m3`, `M4_OK TweakKernel 0.5.0-m4`, every M5 stage
-marker and `M5_OK TweakKernel 0.6.0-m5`, and that does not contain `PANIC:`
+marker and `M5_OK TweakKernel 0.6.0-m5`, every M6 stage marker and
+`M6_OK TweakKernel 0.7.0-m6`, and that does not contain `PANIC:`
 or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ## Layout
@@ -69,7 +72,7 @@ or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 boot/uefi/            UEFI application (PE32+), ELF load, page tables, handoff
 kernel/core/          architecture-neutral kernel
 kernel/arch/x86_64/   paging, GDT, IDT, context switch, early entry
-kernel/platform/pc/   8259 PIC, PIT, COM1
+kernel/platform/pc/   8259 PIC, PIT, COM1, PS/2 keyboard
 kernel/platform/uefi/ UEFI memory-type normalizer
 include/tweak/        kernel-facing headers
 linker/               kernel ELF and EFI ELF scripts
@@ -87,6 +90,6 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 M0–M4 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`,
 `v0.5.0-m4`). Reports: [M0](docs/M0-REPORT.md), [M1](docs/M1-REPORT.md),
 [M2](docs/M2-REPORT.md), [M3](docs/M3-REPORT.md), [M4](docs/M4-REPORT.md),
-[M5](docs/M5-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
+[M5](docs/M5-REPORT.md), [M6](docs/M6-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
 design, [docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M5 is not tagged.

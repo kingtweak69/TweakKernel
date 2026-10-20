@@ -308,6 +308,9 @@ static void test_term(void) {
     CHECK(wait1(client, 0) == 0 && wait1(host, 0) == TWEAK_WAIT_TIMEOUT);
     memset(buf, 0, 16);
     CHECK(SYS3(TWEAK_SYS_TERM_READ, client, buf, 64) == 3 && memcmp(buf, "ls\n", 3) == 0);
+    /* Delivered bytes are wiped from the kernel ring. */
+    KTerm *core = term_end_of(obj_of(p, host))->core;
+    CHECK(core->in.buf[0] == 0 && core->in.buf[1] == 0 && core->in.buf[2] == 0);
     CHECK(wait1(client, 0) == TWEAK_WAIT_TIMEOUT);
 
     /* Client -> host fills OUT; writes go partial, then AGAIN. */

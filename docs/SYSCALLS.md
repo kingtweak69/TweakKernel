@@ -455,3 +455,65 @@ typedef struct { u32 size, version, op, flags;                        /* IO REQU
 * **Namespace.** Global, flat, case-sensitive; names 1–63 bytes of printable
   ASCII; a name holds no reference and vanishes with the object, so a lookup
   is never stale and an id is never resurrected.
+
+## M6 additive extension (still ABI 2)
+
+What a full-screen terminal emulator needs: the screen, the keyboard, a
+terminal channel to the program it runs, and a way to hand that channel to
+the program. `ABI_INFO(SYSCALLS)` is 81; features add `FB` (bit 20),
+`INPUT` (21), `TERM` (22) and `SPAWN_EX` (23). Handle types: `FB` 12,
+`INPUT` 13, `TERM` 14. `VM_QUERY` reports a mapped framebuffer as type
+`DEVICE` (4).
+
+| # | Name | Arguments | Result |
+| --- | --- | --- | --- |
+| 71 | `FB_ACQUIRE` | `TweakFbInfo *out` | FB handle (QUERY, MANAGE) |
+| 72 | `INPUT_OPEN` | | INPUT handle (READ, WAIT, QUERY) |
+| 73 | `INPUT_READ` | handle, buf, len | bytes, or AGAIN when empty |
+| 74 | `TERM_CREATE` | `i64 out[2]` | 0; `out` = {host, client} |
+| 75 | `TERM_READ` | handle, buf, len | bytes; 0 = EOF (client); AGAIN; STATE = peer gone |
+| 76 | `TERM_WRITE` | handle, buf, len | bytes (may be partial); AGAIN when full; STATE = peer gone |
+| 77 | `TERM_CONTROL` | handle, op, arg | 0, or the events for `TAKE_EVENTS` |
+| 78 | `TERM_QUERY` | handle, `TweakTermInfo *` | 0 |
+| 79 | `SPAWN_EX` | name, len, `const i64 *handles`, count ≤ 4 | PROC handle |
+| 80 | `INHERIT_EX` | index | the child's copy of `handles[index]`, or BADH |
+
+```c
+typedef struct { u64 va, size; u32 width, height, stride, format; } TweakFbInfo;  /* 32 bytes */
+typedef struct { u16 cols, rows; u32 mode, events, in_used, out_used,
+                 peer_open, side, reserved; } TweakTermInfo;                    /* 32 bytes */
+```
+
+`format` is the UEFI GOP pixel format: 0 = bytes R,G,B,x (a `u32` pixel is
+`0x00BBGGRR`), 1 = bytes B,G,R,x (`0x00RRGGBB`). `stride` is in pixels.
+
+### Contracts
+
+* **Framebuffer.** One owner at a time (`STATE` otherwise, and when there is
+  no linear framebuffer). The mapping is a device region: read/write,
+  no-exec, never a `VM_*` target; `SECTION_UNMAP(base)` removes it. The
+  frames belong to the display and are never freed. The mapping and the
+  handle each hold a reference, so ownership ends when both are gone
+  (process exit does both). While owned, the kernel console draws nothing
+  (serial keeps logging); on release it clears the screen and resumes.
+* **Keyboard.** One opener at a time; opening flushes keys nobody was
+  listening for. Bytes are raw PS/2 scancode set 1 (controller translation
+  on), queued by IRQ1 into a 512-byte ring; overflow drops the newest bytes.
+  Signaled while bytes are queued. Decoding is the reader's job.
+* **Terminal channel.** IN (host to client) holds 4 KiB, OUT (client to
+  host) 16 KiB; one call moves at most 4 KiB. Nothing blocks: `AGAIN` means
+  wait on the handle. An end is signaled when it can read, when its peer has
+  closed, when its last write returned `AGAIN` and room has appeared (until a
+  write succeeds), and — client end — while control events or an EOF are
+  pending. Delivered bytes are wiped from kernel memory (they may be a
+  password). Host controls: `INTERRUPT` (1; also discards queued IN),
+  `SUSPEND` (2), `EOF` (3; the client's next read of an empty IN returns 0
+  once), `RESIZE` (4; `arg = cols | rows << 16`, both nonzero). Client
+  controls: `SET_MODE` (16; `HIDDEN_INPUT` = 1 says input is not being
+  echoed), `TAKE_EVENTS` (17; returns and clears `INTERRUPT` 1, `SUSPEND` 2,
+  `RESIZE` 4). The other side's controls are `PERM`. There is no line
+  discipline: echo and line editing are the client program's.
+* **SPAWN_EX.** Validates every handle (any type but legacy MAP) before
+  creating anything; each is duplicated into the child with the rights the
+  parent holds. All or nothing. `INHERIT_EX` is `BADH` past the count or
+  once the child closed that handle.

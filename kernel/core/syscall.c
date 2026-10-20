@@ -1363,7 +1363,9 @@ static i64 sys_term_read(Process *p, i64 id, u64 user, u64 len) {
     if (n < 0 || len == 0) {
         return n;
     }
-    if (n > 0 && copy_to_user(p->cr3, user, g_xfer, (u64)n) != 0) {
+    int bad = n > 0 && copy_to_user(p->cr3, user, g_xfer, (u64)n) != 0;
+    tweak_memset(g_xfer, 0, (u64)n); /* may hold hidden input */
+    if (bad) {
         return -TWEAK_ERR_FAULT;
     }
     term_consume(t, (u32)n);
@@ -1382,7 +1384,9 @@ static i64 sys_term_write(Process *p, i64 id, u64 user, u64 len) {
     if (len && copy_from_user(p->cr3, g_xfer, user, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    return term_write(term_of(&e), g_xfer, (u32)len);
+    i64 n = term_write(term_of(&e), g_xfer, (u32)len);
+    tweak_memset(g_xfer, 0, len); /* may hold a secret */
+    return n;
 }
 
 static i64 sys_term_control(Process *p, i64 id, u64 op, u64 arg) {
