@@ -500,6 +500,11 @@ int proc_handle_close(Process *p, i64 id) {
     if (p->inherit_id == id) {
         p->inherit_id = 0;
     }
+    for (u32 i = 0; i < p->inherit_count; i++) {
+        if (p->inherit_ex[i] == id) {
+            p->inherit_ex[i] = 0;
+        }
+    }
     handle_release(p, &ent);
     return 0;
 }
@@ -519,6 +524,9 @@ static void close_all_handles(Process *p) {
         handle_release(p, &ent);
     }
     p->inherit_id = 0;
+    for (u32 i = 0; i < p->inherit_count; i++) {
+        p->inherit_ex[i] = 0;
+    }
     handle_table_free(&p->handles);
 }
 

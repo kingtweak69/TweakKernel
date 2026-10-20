@@ -42,7 +42,10 @@ enum {
     KOBJ_FILE = 8,
     KOBJ_COMPLETION = 9,
     KOBJ_DIRECTORY = 10,
-    KOBJ_TYPES = 11
+    KOBJ_FB = 11,
+    KOBJ_INPUT = 12,
+    KOBJ_TERM = 13,
+    KOBJ_TYPES = 14
 };
 
 #define KOBJ_REF_MAX 1024u

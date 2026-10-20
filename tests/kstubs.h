@@ -15,4 +15,5 @@ extern int sim_quiet;
 extern u64 sim_xfeatures; /* simulated enabled XSAVE components (TWEAK_XSTATE_*) */
 extern jmp_buf *sim_halt_jmp;
 extern long sim_idle_spins;
+extern int sim_fbcon_suspended;
 int sim_frame_used(u64 phys);

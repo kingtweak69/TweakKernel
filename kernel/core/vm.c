@@ -151,8 +151,8 @@ int vm_init(VmSpace *vm, u64 root, u32 *pages) {
     tweak_memset(vm, 0, sizeof(*vm));
     vm->root = root;
     vm->pages = pages;
-    VmRegion image = {TWEAK_USER_IMAGE, TWEAK_USER_STACK_TOP - TWEAK_USER_IMAGE, VR_FIXED, 0, 0, 0};
-    VmRegion legacy = {TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT - TWEAK_USER_MAP_BASE, VR_FIXED, 0, 0, 0};
+    VmRegion image = {TWEAK_USER_IMAGE, TWEAK_USER_STACK_TOP - TWEAK_USER_IMAGE, VR_FIXED, 0, 0, 0, 0};
+    VmRegion legacy = {TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT - TWEAK_USER_MAP_BASE, VR_FIXED, 0, 0, 0, 0};
     return insert(vm, &image) < 0 || insert(vm, &legacy) < 0 ? -1 : 0;
 }
 
@@ -204,7 +204,7 @@ int vm_reserve(VmSpace *vm, u64 base, u64 size, u32 prot, u32 flags, u64 *out) {
     if (rc) {
         return rc;
     }
-    VmRegion nr = {at, size, VR_PRIVATE, prot, 0, 0};
+    VmRegion nr = {at, size, VR_PRIVATE, prot, 0, 0, 0};
     if (insert(vm, &nr) < 0) {
         return -TWEAK_ERR_NOMEM;
     }
@@ -358,9 +358,10 @@ int vm_query(VmSpace *vm, u64 addr, void *info48) {
     const VmRegion *r = &vm->r[i];
     info->region_base = r->base;
     info->region_size = r->size;
-    info->type = r->kind == VR_FIXED ? TWEAK_VM_TYPE_FIXED
-                 : r->kind == VR_VIEW ? TWEAK_VM_TYPE_SECTION
-                                      : TWEAK_VM_TYPE_PRIVATE;
+    info->type = r->kind == VR_FIXED    ? TWEAK_VM_TYPE_FIXED
+                 : r->kind == VR_VIEW   ? TWEAK_VM_TYPE_SECTION
+                 : r->kind == VR_DEVICE ? TWEAK_VM_TYPE_DEVICE
+                                        : TWEAK_VM_TYPE_PRIVATE;
     u64 leaf = 0;
     int present = arch_user_probe(vm->root, page, &leaf, 0) == 0;
     info->state = present ? TWEAK_VM_STATE_COMMITTED : TWEAK_VM_STATE_RESERVED;
@@ -521,7 +522,7 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
             return -TWEAK_ERR_NOMEM;
         }
     }
-    VmRegion nr = {at, size, VR_VIEW, prot, s, offset};
+    VmRegion nr = {at, size, VR_VIEW, prot, s, offset, 0};
     if (insert(vm, &nr) < 0) {
         unmap_view(vm, at, n);
         kobj_unref(&s->obj);
@@ -557,10 +558,56 @@ static void drop_view(VmSpace *vm, int i) {
     kobj_unref(&s->obj);
 }
 
+static void drop_device(VmSpace *vm, int i) {
+    VmRegion r = vm->r[i];
+    unmap_view(vm, r.base, (u32)(r.size / PAGE));
+    remove_at(vm, i);
+    kobj_unref(r.dev);
+}
+
+int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 *out) {
+    if (!dev || bytes == 0 || (phys & (PAGE - 1)) || bytes > TWEAK_VM_RESERVE_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 size = (bytes + PAGE - 1) & ~(PAGE - 1);
+    u64 at = 0;
+    int rc = place(vm, 0, size, &at);
+    if (rc) {
+        return rc;
+    }
+    if (kobj_ref(dev)) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    u64 flags = TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX;
+    u64 n = size / PAGE;
+    for (u64 i = 0; i < n; i++) {
+        arch_user_charge(vm->pages);
+        int bad = arch_user_map4k(vm->root, at + i * PAGE, phys + i * PAGE, flags);
+        arch_user_charge(0);
+        if (bad) {
+            unmap_view(vm, at, (u32)i);
+            kobj_unref(dev);
+            return -TWEAK_ERR_NOMEM;
+        }
+    }
+    VmRegion nr = {at, size, VR_DEVICE, TWEAK_PROT_READ | TWEAK_PROT_WRITE, 0, 0, dev};
+    if (insert(vm, &nr) < 0) {
+        unmap_view(vm, at, (u32)n);
+        kobj_unref(dev);
+        return -TWEAK_ERR_NOMEM;
+    }
+    *out = at;
+    return 0;
+}
+
 int vm_unmap_section(VmSpace *vm, u64 base) {
     int i = find(vm, base);
     if (i < 0 || vm->r[i].base != base) {
         return -TWEAK_ERR_FAULT;
+    }
+    if (vm->r[i].kind == VR_DEVICE) {
+        drop_device(vm, i);
+        return 0;
     }
     if (vm->r[i].kind != VR_VIEW) {
         return -TWEAK_ERR_INVAL;
@@ -573,6 +620,8 @@ void vm_teardown(VmSpace *vm) {
     for (int i = (int)vm->count - 1; i >= 0; i--) {
         if (vm->r[i].kind == VR_VIEW) {
             drop_view(vm, i);
+        } else if (vm->r[i].kind == VR_DEVICE) {
+            drop_device(vm, i);
         }
     }
     vm->count = 0;

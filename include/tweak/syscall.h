@@ -90,7 +90,18 @@
 #define TWEAK_SYS_COMPLETION_GET 68u
 #define TWEAK_SYS_IO_SUBMIT 69u
 #define TWEAK_SYS_IO_CANCEL 70u
-#define TWEAK_SYS_COUNT 71u
+/* M6: devices, terminal channels, spawning with handles. */
+#define TWEAK_SYS_FB_ACQUIRE 71u
+#define TWEAK_SYS_INPUT_OPEN 72u
+#define TWEAK_SYS_INPUT_READ 73u
+#define TWEAK_SYS_TERM_CREATE 74u
+#define TWEAK_SYS_TERM_READ 75u
+#define TWEAK_SYS_TERM_WRITE 76u
+#define TWEAK_SYS_TERM_CONTROL 77u
+#define TWEAK_SYS_TERM_QUERY 78u
+#define TWEAK_SYS_SPAWN_EX 79u
+#define TWEAK_SYS_INHERIT_EX 80u
+#define TWEAK_SYS_COUNT 81u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -133,6 +144,10 @@
 #define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
 #define TWEAK_FEATURE_FILE (1u << 18)
 #define TWEAK_FEATURE_COMPLETION (1u << 19)
+#define TWEAK_FEATURE_FB (1u << 20)
+#define TWEAK_FEATURE_INPUT (1u << 21)
+#define TWEAK_FEATURE_TERM (1u << 22)
+#define TWEAK_FEATURE_SPAWN_EX (1u << 23)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -178,6 +193,7 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 #define TWEAK_VM_TYPE_FIXED 1u
 #define TWEAK_VM_TYPE_PRIVATE 2u
 #define TWEAK_VM_TYPE_SECTION 3u
+#define TWEAK_VM_TYPE_DEVICE 4u
 typedef struct {
     u64 base;
     u64 size;
@@ -304,5 +320,54 @@ typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
 } TweakIoRequest;
 _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_IO_REQUEST_VERSION 1u
+
+/* ---- M6 ---- */
+
+/* FB_ACQUIRE result, 32 bytes. format is the UEFI GOP pixel format, 4 bytes
+ * per pixel: 0 = bytes R,G,B,x (a u32 pixel is 0x00BBGGRR), 1 = bytes B,G,R,x
+ * (a u32 pixel is 0x00RRGGBB). */
+typedef struct {
+    u64 va;     /* first pixel in the caller's address space */
+    u64 size;   /* mapped bytes from va */
+    u32 width;
+    u32 height;
+    u32 stride; /* pixels per scanline */
+    u32 format;
+} TweakFbInfo;
+_Static_assert(sizeof(TweakFbInfo) == 32, "TweakFbInfo v1 is 32 bytes");
+
+/* TERM_CREATE writes {host, client}. */
+#define TWEAK_TERM_HOST 0u
+#define TWEAK_TERM_CLIENT 1u
+/* TERM_CONTROL ops. Host end: */
+#define TWEAK_TERM_INTERRUPT 1u /* flushes IN, raises EV_INTERRUPT */
+#define TWEAK_TERM_SUSPEND 2u   /* raises EV_SUSPEND */
+#define TWEAK_TERM_EOF 3u       /* the client's next read of an empty IN returns 0 */
+#define TWEAK_TERM_RESIZE 4u    /* arg = cols | rows << 16; raises EV_RESIZE */
+/* Client end: */
+#define TWEAK_TERM_SET_MODE 16u    /* arg = TWEAK_TERM_MODE_* */
+#define TWEAK_TERM_TAKE_EVENTS 17u /* returns and clears pending events */
+#define TWEAK_TERM_MODE_HIDDEN_INPUT 1u /* input is not echoed (a password prompt) */
+#define TWEAK_TERM_MODE_MASK 1u
+#define TWEAK_TERM_EV_INTERRUPT 1u
+#define TWEAK_TERM_EV_SUSPEND 2u
+#define TWEAK_TERM_EV_RESIZE 4u
+
+typedef struct { /* TERM_QUERY, 32 bytes */
+    u16 cols;
+    u16 rows;
+    u32 mode;
+    u32 events;
+    u32 in_used;  /* bytes queued host -> client */
+    u32 out_used; /* bytes queued client -> host */
+    u32 peer_open;
+    u32 side; /* TWEAK_TERM_HOST or TWEAK_TERM_CLIENT */
+    u32 reserved;
+} TweakTermInfo;
+_Static_assert(sizeof(TweakTermInfo) == 32, "TweakTermInfo v1 is 32 bytes");
+
+/* SPAWN_EX passes up to this many handles; the child reads them with
+ * INHERIT_EX(index). */
+#define TWEAK_SPAWN_HANDLES 4u
 
 int tweak_syscall_supported(u64 id);

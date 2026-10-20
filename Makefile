@@ -44,6 +44,7 @@ KERNEL_SRCS := \
 	kernel/core/kobject.c \
 	kernel/core/namespace.c \
 	kernel/core/io.c \
+	kernel/core/dev.c \
 	kernel/core/vm.c \
 	kernel/core/syscall.c \
 	kernel/core/accept.c \
@@ -51,6 +52,7 @@ KERNEL_SRCS := \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
 	kernel/platform/pc/pit.c \
+	kernel/platform/pc/ps2.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
 	kernel/arch/x86_64/paging.c \
@@ -171,7 +173,7 @@ test-m3: $(BUILD)/m3-core-tests $(BUILD)/m3-paging-tests
 test: test-m3
 
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/dev.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -199,7 +201,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(BUILD)/san-m4-host
 
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/dev.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -214,3 +216,16 @@ test-sanitize: test-sanitize-m5
 test-sanitize-m5: $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m5-host $(M5_HOST_SRCS)
 	$(BUILD)/san-m5-host
+
+M6_HOST_SRCS := $(subst tests/test_m5.c,tests/test_m6.c,$(M5_HOST_SRCS))
+$(BUILD)/m6-host-tests: $(M6_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M6_HOST_SRCS)
+.PHONY: test-m6
+test-m6: $(BUILD)/m6-host-tests
+	$(BUILD)/m6-host-tests
+test: test-m6
+test-sanitize: test-sanitize-m6
+.PHONY: test-sanitize-m6
+test-sanitize-m6: $(BUILD)/user_blobs.c
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m6-host $(M6_HOST_SRCS)
+	$(BUILD)/san-m6-host

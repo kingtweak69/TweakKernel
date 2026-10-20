@@ -9,6 +9,7 @@ static u32 g_rows;
 static u32 g_cx;
 static u32 g_cy;
 static volatile u32 *g_pix;
+static int g_suspended;
 
 static u32 encode(u32 rgb) {
     u32 r = (rgb >> 16) & 0xFF;
@@ -95,8 +96,17 @@ void fbcon_use_hhdm(u64 hhdm_base) {
     g_pix = (volatile u32 *)(uptr)(hhdm_base + g_fb.base);
 }
 
+void fbcon_suspend(int on) {
+    g_suspended = on;
+    if (!on && g_fb_ok) {
+        fill_rect(0, 0, g_fb.width, g_fb.height, encode(0x10110E));
+        g_cx = 0;
+        g_cy = 0;
+    }
+}
+
 void fbcon_putc(char c) {
-    if (!g_fb_ok) {
+    if (!g_fb_ok || g_suspended) {
         return;
     }
     u32 fg = encode(0xE6C36A);

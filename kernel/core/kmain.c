@@ -12,6 +12,8 @@
 #include "tweak/version.h"
 #include "tweak/vmm.h"
 #include "kernel/core/fbcon.h"
+#include "kernel/platform/pc/ps2.h"
+#include "tweak/dev.h"
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
 #include "tweak_build.h"
@@ -135,6 +137,9 @@ void kmain(TweakHandoff *handoff) {
         panic("timer did not tick");
     }
     klog("timer: self-test ok ticks=%u source=pit\n", (unsigned)timer_ticks());
+
+    fbdev_init(&handoff->fb);
+    (void)ps2_init();
 
     task_init();
     task_spawn("m0-worker", m0_worker);

@@ -16,7 +16,10 @@
 #define HANDLE_FILE 9u
 #define HANDLE_COMPLETION 10u
 #define HANDLE_DIRECTORY 11u
-#define HANDLE_TYPE_MAX 11u
+#define HANDLE_FB 12u
+#define HANDLE_INPUT 13u
+#define HANDLE_TERM 14u
+#define HANDLE_TYPE_MAX 14u
 /* HANDLE_SLOTS is the M1-M4 table size. It stays the default per-process
  * limit and the inline capacity, so every existing program sees exactly the
  * M4 ids and the M4 exhaustion point. M5: a process may raise its own limit
