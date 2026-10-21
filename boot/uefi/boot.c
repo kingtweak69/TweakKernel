@@ -193,6 +193,12 @@ static int kernel_beside_loader(void *device_path, CHAR16 *out, UINTN cap) {
         if (type == 4 && sub == 4) {           /* MEDIA_FILEPATH_DP */
             const CHAR16 *text = (const CHAR16 *)(node + 4);
             UINTN chars = (len - 4) / 2;
+            /* GRUB splits the path into nodes ("\EFI\X", "Y.EFI") with the
+             * separator between them implied: put it back. */
+            if (n > 0 && out[n - 1] != u'\\' && chars > 0 && text[0] != u'\\' && text[0] != u'/') {
+                if (n + 1 >= cap) return 0;
+                out[n++] = u'\\';
+            }
             for (UINTN i = 0; i < chars && text[i] != 0; i++) {
                 if (n + 1 >= cap) return 0;
                 /* GRUB's chainloader passes "/EFI/X/Y.EFI": accept '/' too. */
@@ -216,6 +222,65 @@ static int kernel_beside_loader(void *device_path, CHAR16 *out, UINTN cap) {
     return 1;
 }
 
+/* "kernel=PATH" from the load options GRUB's chainloader passes (UTF-16,
+ * arguments after the image name, '/' or '\\' separators). */
+static int kernel_from_options(const void *options, UINT32 size, CHAR16 *out, UINTN cap) {
+    static const CHAR16 key[] = u"kernel=";
+    const UINTN keylen = sizeof key / sizeof key[0] - 1;
+    const CHAR16 *text = (const CHAR16 *)options;
+    const UINTN chars = options ? size / 2 : 0;
+    for (UINTN i = 0; i + keylen <= chars; i++) {
+        if (i > 0 && text[i - 1] != u' ') continue;
+        UINTN k = 0;
+        while (k < keylen && text[i + k] == key[k]) k++;
+        if (k != keylen) continue;
+        UINTN n = 0;
+        for (UINTN j = i + keylen; j < chars && text[j] != 0 && text[j] != u' '; j++) {
+            if (n + 1 >= cap) return 0;
+            out[n++] = text[j] == u'/' ? u'\\' : text[j];
+        }
+        out[n] = 0;
+        return n > 0;
+    }
+    return 0;
+}
+
+static void blog_path(const CHAR16 *path) {
+    char narrow[260];
+    UINTN i = 0;
+    for (; i + 1 < sizeof narrow && path[i] != 0; i++) {
+        narrow[i] = path[i] < 128 ? (char)path[i] : '?';
+    }
+    narrow[i] = 0;
+    blog(narrow);
+}
+
+/* The loaded image's device path, node by node, for when the kernel beside
+ * the loader cannot be found: "tweakboot: image path 01/04 04/04:\\EFI\\X". */
+static void blog_file_path(const void *device_path) {
+    static const char digits[] = "0123456789abcdef";
+    const UINT8 *node = (const UINT8 *)device_path;
+    blog("tweakboot: image path");
+    for (int guard = 0; node != 0 && guard < 16; guard++) {
+        const UINTN len = (UINTN)node[2] | ((UINTN)node[3] << 8);
+        if (node[0] == 0x7F || len < 4) break;
+        char tag[7] = {' ', digits[node[0] >> 4], digits[node[0] & 0xF], '/',
+                       digits[node[1] >> 4], digits[node[1] & 0xF], 0};
+        blog(tag);
+        if (node[0] == 4 && node[1] == 4) {
+            CHAR16 text[128];
+            UINTN n = 0;
+            const CHAR16 *src = (const CHAR16 *)(node + 4);
+            for (; n + 1 < 128 && n < (len - 4) / 2 && src[n] != 0; n++) text[n] = src[n];
+            text[n] = 0;
+            blog(":");
+            blog_path(text);
+        }
+        node += len;
+    }
+    blog(node == 0 ? " (none)\n" : "\n");
+}
+
 static void *read_kernel(UINTN *size_out) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
     EFI_STATUS st = g_bs->HandleProtocol(g_image, (EFI_GUID *)&g_loaded_guid, (void **)&loaded);
@@ -232,30 +297,43 @@ static void *read_kernel(UINTN *size_out) {
     if (EFI_ERROR(st) || root == 0) {
         fail("open volume");
     }
-    /* KERNEL.ELF next to this loader (so several TweakKernel builds can sit
-     * in different EFI directories), else the classic \\EFI\\TWEAK path. */
+    /* Which KERNEL.ELF: the path GRUB passes as "kernel=..." (the installer
+     * writes one into every entry), else the one next to this loader (so
+     * several TweakKernel builds can sit in different EFI directories), else
+     * the classic \\EFI\\TWEAK path. */
     EFI_FILE_PROTOCOL *file = 0;
-    CHAR16 beside[260];
+    CHAR16 path[260];
+    const char *source = 0;
     st = 1;
-    if (kernel_beside_loader(loaded->FilePath, beside, 260)) {
-        st = root->Open(root, &file, beside, EFI_FILE_MODE_READ, 0);
-    }
-    if (!EFI_ERROR(st) && file != 0) {
-        blog("tweakboot: kernel ");
-        char narrow[260];
-        UINTN i = 0;
-        for (; i + 1 < sizeof narrow && beside[i] != 0; i++) {
-            narrow[i] = beside[i] < 128 ? (char)beside[i] : '?';
+    if (kernel_from_options(loaded->LoadOptions, loaded->LoadOptionsSize, path, 260)) {
+        source = "(from the boot entry)";
+        st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+        if (EFI_ERROR(st) || file == 0) {
+            blog("tweakboot: kernel ");
+            blog_path(path);
+            blog(" from the boot entry cannot be opened\n");
+            fail("open KERNEL.ELF");
         }
-        narrow[i] = 0;
-        blog(narrow);
-        blog("\n");
-    } else {
-        CHAR16 path[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
+    }
+    if (source == 0 && kernel_beside_loader(loaded->FilePath, path, 260)) {
+        st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+        source = !EFI_ERROR(st) && file != 0 ? "(beside the loader)" : 0;
+    }
+    if (source == 0) {
+        static const CHAR16 classic[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
+        for (UINTN i = 0; i < sizeof classic / sizeof classic[0]; i++) {
+            path[i] = classic[i];
+        }
         file = 0;
         st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
-        blog("tweakboot: kernel \\EFI\\TWEAK\\KERNEL.ELF (none beside the loader)\n");
+        source = "(none beside the loader)";
+        blog_file_path(loaded->FilePath);
     }
+    blog("tweakboot: kernel ");
+    blog_path(path);
+    blog(" ");
+    blog(source);
+    blog("\n");
     if (EFI_ERROR(st) || file == 0) {
         fail("open KERNEL.ELF");
     }
@@ -534,6 +612,28 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         halt();
     }
     hexbytes("tweakboot: at 0x200000 after copy (expect f3 0f 1e fa):", loaded.phys_lo, 8);
+    /* Every kernel this loader goes with starts with endbr64 (boot.S); one
+     * that does not is a stale KERNEL.ELF from an older build, which would
+     * hang with no squares of its own. Stop here, while the screen still
+     * works, instead of jumping into it. */
+    {
+        static const UINT8 endbr[4] = {0xF3, 0x0F, 0x1E, 0xFA};
+        UINT64 ephys = ~0ULL;
+        for (UINT32 i = 0; i < loaded.segment_count; i++) {
+            const LoadedSegment *sg = &loaded.segments[i];
+            if (loaded.entry >= sg->vaddr && loaded.entry < sg->vaddr + sg->memsz) {
+                ephys = sg->paddr + (loaded.entry - sg->vaddr);
+            }
+        }
+        const volatile UINT8 *p = (const volatile UINT8 *)(UINTN)ephys;
+        int ok = ephys != ~0ULL && ephys < TWEAK_IDENT_LIMIT;
+        for (int i = 0; ok && i < 4; i++) {
+            ok = p[i] == endbr[i];
+        }
+        if (!ok) {
+            fail("KERNEL.ELF is older than this loader (no endbr64 at its entry); rebuild and reinstall it");
+        }
+    }
     blog("tweakboot: kernel entry ");
     hex64(loaded.entry);
     blog(" phys ");

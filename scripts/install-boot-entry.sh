@@ -8,7 +8,7 @@
 #
 # Installs whichever of the two builds exist. Each gets its own folder on
 # the EFI system partition (EFI/TWEAK, EFI/TWEAKHW) holding TWEAKBOOT.EFI
-# and KERNEL.ELF; the loader reads the kernel from its own folder. One
+# and KERNEL.ELF; each entry tells the loader which KERNEL.ELF to read. One
 # /etc/grub.d/42_tweakkernel chainloads them. The default entry is unchanged.
 #
 # The acceptance build is only installed when its M7 NVMe test is pinned to
@@ -33,7 +33,7 @@ menuentry '$1' --class tweakos {
     insmod fat
     insmod chain
     search --no-floppy --fs-uuid --set=root $uuid
-    chainloader /EFI/$2/TWEAKBOOT.EFI
+    chainloader /EFI/$2/TWEAKBOOT.EFI kernel=/EFI/$2/KERNEL.ELF
 }"
 }
 put() { # build-dir folder
