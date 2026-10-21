@@ -20,6 +20,7 @@ typedef UINT64 EFI_PHYSICAL_ADDRESS;
 #define EFI_BUFFER_TOO_SMALL 0x8000000000000005ULL
 
 #define AllocateAnyPages 0u
+#define AllocateMaxAddress 1u
 #define AllocateAddress 2u
 #define EfiLoaderData 2u
 #define EFI_FILE_MODE_READ 1ULL

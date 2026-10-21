@@ -50,6 +50,7 @@ KERNEL_SRCS := \
 	kernel/core/accept.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
+	kernel/core/earlymark.c \
 	kernel/platform/pc/pic.c \
 	kernel/platform/pc/apic.c \
 	kernel/platform/pc/acpi.c \

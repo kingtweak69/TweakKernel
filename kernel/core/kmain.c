@@ -12,6 +12,7 @@
 #include "tweak/version.h"
 #include "tweak/vmm.h"
 #include "kernel/core/fbcon.h"
+#include "kernel/core/earlymark.h"
 #include "kernel/platform/pc/ps2.h"
 #include "tweak/dev.h"
 #include "kernel/platform/pc/pic.h"
@@ -86,6 +87,7 @@ static void print_handoff(const TweakHandoff *h) {
 }
 
 void kmain(TweakHandoff *handoff) {
+    early_mark(handoff, 4); /* green: C code runs */
     FbInfo fb = {0};
     /* Any address: the loader identity-maps a framebuffer above 4 GiB too
      * (laptops with resizable BAR put it hundreds of GiB up), and the
@@ -94,6 +96,11 @@ void kmain(TweakHandoff *handoff) {
         fb = handoff->fb;
     }
     console_init(handoff ? &fb : 0);
+    /* Console setup clears the screen: redraw the whole row so a photo
+     * shows every step up to here, ending with blue (console set up). */
+    for (u32 step = 1; step <= 5; step++) {
+        early_mark(handoff, step);
+    }
     if (handoff == 0 || handoff->magic != TWEAK_HANDOFF_MAGIC ||
         handoff->version != TWEAK_HANDOFF_VERSION) {
         panic("bad TweakHandoff");

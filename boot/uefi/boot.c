@@ -21,7 +21,18 @@ static UINT8 inb(UINT16 port) {
     return value;
 }
 
+/* A laptop usually has no COM1. A missing port reads 0xFF, but a chipset
+ * UART that is present and switched off can report "never ready" forever,
+ * so the port is used only when its scratch register answers. */
+static int g_serial;
+
 static void serial_init(void) {
+    outb(0x3F8 + 7, 0x5A);
+    if (inb(0x3F8 + 7) != 0x5A || inb(0x3F8 + 5) == 0xFF) {
+        g_serial = 0;
+        return;
+    }
+    g_serial = 1;
     outb(0x3F8 + 1, 0x00);
     outb(0x3F8 + 3, 0x80);
     outb(0x3F8 + 0, 0x03);
@@ -32,10 +43,18 @@ static void serial_init(void) {
 }
 
 static void serial_putc(char c) {
-    for (UINT32 i = 0; i < 100000 && (inb(0x3F8 + 5) & 0x20) == 0; i++) {
+    if (!g_serial) {
+        return;
+    }
+    UINT32 i = 0;
+    while (i < 100000 && (inb(0x3F8 + 5) & 0x20) == 0) {
+        i++;
+    }
+    if (i == 100000) {
+        g_serial = 0; /* never became ready: stop waiting on it */
+        return;
     }
     outb(0x3F8, (UINT8)c);
-    outb(0xE9, (UINT8)c);
 }
 
 static void serial_write(const char *s) {
@@ -95,9 +114,33 @@ static void hex64(UINT64 value) {
     blog(out);
 }
 
+/* Progress squares for machines with no serial port: one color per boot
+ * step, left to right across the middle of the screen. Shares its layout
+ * with kernel/core/earlymark.c (steps 1-2 here, 3-5 in the kernel). */
+static void mark(const FbInfo *fb, UINT32 step) {
+    static const UINT32 rgb[] = {0xFF0000, 0xFF8000};
+    if (!fb->base || fb->format > TWEAK_FB_BGR || step < 1 || step > 2) {
+        return;
+    }
+    UINT32 c = rgb[step - 1];
+    if (fb->format == TWEAK_FB_RGB) {
+        c = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    }
+    volatile UINT32 *px = (volatile UINT32 *)(UINTN)fb->base;
+    UINT32 x0 = 24 + (step - 1) * 120, y0 = fb->height / 2;
+    for (UINT32 y = y0; y < y0 + 96 && y < fb->height; y++) {
+        for (UINT32 x = x0; x < x0 + 96 && x < fb->width; x++) {
+            px[(UINT64)y * fb->pixels_per_scanline + x] = c;
+        }
+    }
+}
+
 static void *alloc_pages(UINTN pages, UINT32 type) {
-    EFI_PHYSICAL_ADDRESS addr = 0;
-    EFI_STATUS st = g_bs->AllocatePages(AllocateAnyPages, type, pages, &addr);
+    /* Below 4 GiB: the page tables, handoff and memory map must sit inside
+     * the identity map the kernel starts on. AllocateAnyPages may return
+     * memory above 4 GiB on real machines (QEMU's firmware never does). */
+    EFI_PHYSICAL_ADDRESS addr = TWEAK_IDENT_LIMIT - 1;
+    EFI_STATUS st = g_bs->AllocatePages(AllocateMaxAddress, type, pages, &addr);
     if (EFI_ERROR(st) || addr == 0) {
         return 0;
     }
@@ -260,6 +303,20 @@ static void map_identity_4g(BootPt *pt) {
     }
 }
 
+/* Identity-maps [lo, hi) with 2 MiB pages when it lies above the 4 GiB
+ * identity map (the loader image or its stack on some firmware). */
+static void map_high_identity(BootPt *pt, UINT64 lo, UINT64 hi) {
+    if (hi <= TWEAK_IDENT_LIMIT) {
+        return;
+    }
+    if (lo < TWEAK_IDENT_LIMIT) {
+        lo = TWEAK_IDENT_LIMIT;
+    }
+    for (UINT64 a = lo & ~((2ULL << 20) - 1); a < hi; a += 2ULL << 20) {
+        map2m(pt, a, a, 2ULL);
+    }
+}
+
 static void map_kernel(BootPt *pt, const ElfLoaded *loaded) {
     for (UINT32 i = 0; i < loaded->segment_count; i++) {
         const LoadedSegment *seg = &loaded->segments[i];
@@ -396,6 +453,19 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     pt.pml4 = pt_new(&pt);
     map_identity_4g(&pt);
     map_kernel(&pt, &loaded);
+    /* This loader keeps running for a few instructions after the switch to
+     * these tables: its code and stack must stay mapped wherever the
+     * firmware put them. */
+    {
+        EFI_LOADED_IMAGE_PROTOCOL *self = 0;
+        if (!EFI_ERROR(g_bs->HandleProtocol(g_image, (EFI_GUID *)&g_loaded_guid, (void **)&self)) && self) {
+            UINT64 base = (UINT64)(UINTN)self->ImageBase;
+            map_high_identity(&pt, base, base + self->ImageSize);
+        }
+        UINT64 sp;
+        __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+        map_high_identity(&pt, sp > (1ULL << 20) ? sp - (1ULL << 20) : 0, sp + (64ULL << 10));
+    }
 
     FbInfo fb = read_fb();
     if (fb.base >= TWEAK_IDENT_LIMIT && fb.size) {
@@ -457,9 +527,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     }
     blog("tweakboot: exiting boot services\n");
     exit_boot_services(handoff, map, 16 * 4096);
+    mark(&handoff->fb, 1); /* red: firmware left, still on its page tables */
     blog("tweakboot: jump\n");
     __asm__ volatile("cli" ::: "memory");
     load_cr3(handoff->pml4_phys);
+    mark(&handoff->fb, 2); /* orange: on TweakKernel's page tables */
     void (*entry)(TweakHandoff *) = (void (*)(TweakHandoff *))handoff->kernel_entry;
     entry(handoff);
     fail("kernel returned");
