@@ -1,19 +1,15 @@
 # TweakKernel
 
-Freestanding x86_64 kernel for TweakOS. Milestone 5 (`0.6.0-m5` on
-`develop/m5`) turns the M4 process/thread/object substrate into a fuller
-runtime: growable per-process handle tables, `WAIT_ALL`, mutexes with
-abandonment, user APCs with alertable waits, thread suspend/resume and
+Freestanding x86_64 kernel for TweakOS. Its process/thread/object
+substrate is growing into a fuller runtime: growable per-process handle
+tables, `WAIT_ALL`, mutexes with abandonment, user APCs with alertable waits, thread suspend/resume and
 get/set context, a named object namespace, image sections with per-page
 W^X for PE mapping, a file object model with a RAM backend, I/O completion
 queues with an async submit path, XSAVE/AVX extended state (with an FXSAVE
 fallback), and real SMP primitives with a documented locking architecture.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
-themselves provide Windows application compatibility. M0–M4 acceptance runs
-before M5 acceptance. M4 is frozen at annotated tag `v0.5.0-m4`
-(`378bc5480f87e000111afc7da61fdec81a8d9110`); M3 at `v0.4.0-m3`
-(`60596d2`).
+themselves provide Windows application compatibility.
 
 This is not a Linux fork. It does not use the Linux boot protocol, Multiboot,
 glibc, or a POSIX syscall surface. The handoff structure is `TweakHandoff`.
@@ -21,9 +17,6 @@ The syscall table is documented in [docs/SYSCALLS.md](docs/SYSCALLS.md).
 Future TweakDesktop, TweakShell, and TweakPkg are expected to sit on Tweak-native
 handles, not on Linux ABIs. POSIX, if it ever exists, would be a personality
 on top of that.
-
-The frozen M0 tag is `v0.1.0-m0` (`83e42f2`). The frozen M1 tag is
-`v0.2.0-m1` (`9dac452`). This branch does not move either tag.
 
 ## Build
 
@@ -33,7 +26,7 @@ GNU make. QEMU and OVMF are required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-make test     # host unit tests (M0-M5 production-code harnesses)
+make test     # host unit tests (production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU and require the serial proof
 make check    # test, then qemu
@@ -44,8 +37,7 @@ make clean
 `/opt/tweak-sys/usr/bin/qemu-system-x86_64`. Firmware is the first of
 `OVMF_CODE_4M.fd` / `OVMF_VARS_4M.fd` under `/usr/share/OVMF`,
 `/usr/share/ovmf`, or `/opt/tweak-sys/usr/share/OVMF`. Override with `QEMU`,
-`OVMF_CODE`, `OVMF_VARS`, and `QEMU_TIMEOUT` (seconds, default 45; M4_OK is
-reached after roughly 13-18 s under TCG on the development host).
+`OVMF_CODE`, `OVMF_VARS`, and `QEMU_TIMEOUT` (seconds, default 45).
 
 On a Debian-like machine the packages are `build-essential`, `qemu-system-x86`,
 `ovmf`, and `python3`.
@@ -58,10 +50,8 @@ storage so OVMF can treat it as a removable ESP. Serial is COM1
 
 Acceptance is a serial log that contains the boot jump, the version banner,
 the UEFI memory map, the physical / virtual / heap / IDT / timer self-tests,
-`task: worker ran`, `M0_OK`, the M1 ring-3 markers, `M2_OK`,
-`M3_OK TweakKernel 0.4.0-m3`, `M4_OK TweakKernel 0.5.0-m4`, every M5 stage
-marker and `M5_OK TweakKernel 0.6.0-m5`, and that does not contain `PANIC:`
-or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
+`task: worker ran`, the ring-3 markers, every stage's `_OK` marker, and
+that does not contain `PANIC:` or any failure text. See [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ## Layout
 
@@ -76,7 +66,7 @@ linker/               kernel ELF and EFI ELF scripts
 scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
 user/                 embedded ring-3 acceptance programs and the native ABI stubs
-docs/                 architecture, syscalls, acceptance, M0-M4 reports
+docs/                 architecture, syscalls, acceptance, reports
 ```
 
 The bitmap font in `kernel/font/font8x8_basic.h` is public domain
@@ -84,9 +74,7 @@ The bitmap font in `kernel/font/font8x8_basic.h` is public domain
 
 ## Status
 
-M0–M4 are frozen (tags `v0.1.0-m0`, `v0.2.0-m1`, `v0.3.0-m2`, `v0.4.0-m3`,
-`v0.5.0-m4`). Reports: [M0](docs/M0-REPORT.md), [M1](docs/M1-REPORT.md),
-[M2](docs/M2-REPORT.md), [M3](docs/M3-REPORT.md), [M4](docs/M4-REPORT.md),
-[M5](docs/M5-REPORT.md). [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
+Under active development. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the
 design, [docs/SYSCALLS.md](docs/SYSCALLS.md) the native ABI, and
-[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. M5 is not tagged.
+[docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) the pass bar. Detailed reports are
+in `docs/`.
