@@ -135,6 +135,25 @@ static void mark(const FbInfo *fb, UINT32 step) {
     }
 }
 
+/* Prints n bytes at a physical address (identity-mapped by the firmware). */
+static void hexbytes(const char *label, UINT64 phys, UINT32 n) {
+    static const char digits[] = "0123456789abcdef";
+    const volatile UINT8 *p = (const volatile UINT8 *)(UINTN)phys;
+    char out[3 * 16 + 1];
+    if (n > 16) {
+        n = 16;
+    }
+    for (UINT32 i = 0; i < n; i++) {
+        out[3 * i] = ' ';
+        out[3 * i + 1] = digits[p[i] >> 4];
+        out[3 * i + 2] = digits[p[i] & 0xF];
+    }
+    out[3 * n] = 0;
+    blog(label);
+    blog(out);
+    blog("\n");
+}
+
 static void *alloc_pages(UINTN pages, UINT32 type) {
     /* Below 4 GiB: the page tables, handoff and memory map must sit inside
      * the identity map the kernel starts on. AllocateAnyPages may return
@@ -501,6 +520,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
         blog("\n");
         halt();
     }
+    hexbytes("tweakboot: at 0x200000 after copy (expect f3 0f 1e fa):", loaded.phys_lo, 8);
     blog("tweakboot: kernel entry ");
     hex64(loaded.entry);
     blog(" phys ");
@@ -611,6 +631,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
             fail("firmware left 5-level paging on (LA57); TweakKernel uses 4-level tables");
         }
     }
+    hexbytes("tweakboot: at 0x200000 before exit:", loaded.phys_lo, 8);
     blog("tweakboot: exiting boot services\n");
     exit_boot_services(handoff, map, 16 * 4096);
     mark(&handoff->fb, 1); /* red: firmware left, still on its page tables */
