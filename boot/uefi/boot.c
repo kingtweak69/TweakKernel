@@ -417,6 +417,19 @@ static void load_cr3(UINT64 pml4) {
     __asm__ volatile("mov %0, %%cr3" ::"r"(pml4) : "memory");
 }
 
+static UINT64 read_cr0(void) { UINT64 v; __asm__ volatile("mov %%cr0, %0" : "=r"(v)); return v; }
+static UINT64 read_cr3(void) { UINT64 v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
+static UINT64 read_cr4(void) { UINT64 v; __asm__ volatile("mov %%cr4, %0" : "=r"(v)); return v; }
+static UINT64 read_msr(UINT32 msr)
+{
+    UINT32 lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((UINT64)hi << 32) | lo;
+}
+
+#define CR4_CET (1ULL << 23)
+#define CR4_LA57 (1ULL << 12)
+
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     g_image = image;
     g_st = system;
@@ -525,11 +538,43 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     if (add_reserve(handoff, (UINT64)(UINTN)map, 16 * 4096, TWEAK_RESERVE_HANDOFF) != 0) {
         fail("reserve memory map");
     }
+    /* CPU state the firmware hands over, for machines with no serial port:
+     * QEMU's firmware and a laptop's can differ here (CET, LA57, ...). */
+    {
+        UINT64 sp;
+        __asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+        blog("tweakboot: cr0 ");
+        hex64(read_cr0());
+        blog(" cr3 ");
+        hex64(read_cr3());
+        blog(" cr4 ");
+        hex64(read_cr4());
+        blog(" efer ");
+        hex64(read_msr(0xC0000080u));
+        blog("\n");
+        blog("tweakboot: stack ");
+        hex64(sp);
+        blog(" pml4 ");
+        hex64(handoff->pml4_phys);
+        blog(" handoff ");
+        hex64((UINT64)(UINTN)handoff);
+        blog("\n");
+        if (read_cr4() & CR4_LA57) {
+            fail("firmware left 5-level paging on (LA57); TweakKernel uses 4-level tables");
+        }
+    }
     blog("tweakboot: exiting boot services\n");
     exit_boot_services(handoff, map, 16 * 4096);
     mark(&handoff->fb, 1); /* red: firmware left, still on its page tables */
     blog("tweakboot: jump\n");
     __asm__ volatile("cli" ::: "memory");
+    /* Control-flow enforcement left on by the firmware would trap the
+     * indirect call into the kernel (and the kernel never set up shadow
+     * stacks): turn it off before the jump. */
+    if (read_cr4() & CR4_CET) {
+        UINT64 cr4 = read_cr4() & ~CR4_CET;
+        __asm__ volatile("mov %0, %%cr4" ::"r"(cr4) : "memory");
+    }
     load_cr3(handoff->pml4_phys);
     mark(&handoff->fb, 2); /* orange: on TweakKernel's page tables */
     void (*entry)(TweakHandoff *) = (void (*)(TweakHandoff *))handoff->kernel_entry;

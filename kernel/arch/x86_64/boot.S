@@ -6,10 +6,21 @@
 .extern bss_end
 
 _start:
+    endbr64 /* a NOP unless the CPU enforces indirect-branch targets */
     cli
     cld
     /* Preserve the TweakHandoff pointer while BSS is cleared. */
     movq %rdi, %r12
+
+    /* Yellow square: the jump into the kernel landed. Still on the
+     * loader's stack (16-byte aligned once the return address is
+     * accounted for); early_mark touches neither BSS nor the kernel stack. */
+    subq $8, %rsp
+    movl $3, %esi
+    call early_mark
+    addq $8, %rsp
+    movq %r12, %rdi
+
     lea bss_start(%rip), %rdi
     lea bss_end(%rip), %rcx
     subq %rdi, %rcx
@@ -20,10 +31,10 @@ _start:
     lea stack_top(%rip), %rsp
     xorq %rbp, %rbp
 
-    /* Yellow square: the kernel entry ran (machines without serial). */
+    /* Green square: BSS cleared and the kernel stack works. */
     pushq %rdi
     pushq %rdi
-    movl $3, %esi
+    movl $4, %esi
     call early_mark
     popq %rdi
     popq %rdi

@@ -6,8 +6,8 @@
  * physical address, which the loader identity-maps (above 4 GiB too), so
  * this only works until the console moves to its own mapping. */
 void early_mark(const TweakHandoff *h, u32 step) {
-    static const u32 rgb[] = {0xFF0000, 0xFF8000, 0xFFFF00, 0x00FF00, 0x0060FF};
-    if (h == 0 || h->magic != TWEAK_HANDOFF_MAGIC || step < 1 || step > 5) {
+    static const u32 rgb[] = {0xFF0000, 0xFF8000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0060FF};
+    if (h == 0 || h->magic != TWEAK_HANDOFF_MAGIC || step < 1 || step > 6) {
         return;
     }
     const FbInfo *fb = &h->fb;
