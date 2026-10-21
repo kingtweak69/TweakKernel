@@ -1,4 +1,5 @@
 #include "tweak/bootinfo.h"
+#include "tweak/layout.h"
 #include "tweak/string.h"
 #include "kernel/font/font8x8_basic.h"
 
@@ -104,11 +105,19 @@ int fbcon_mapped(void) {
     return g_mapped;
 }
 
+void fbcon_detach(void) {
+    g_fb_ok = 0;
+}
+
 void fbcon_use_hhdm(u64 hhdm_base) {
     if (g_mapped) {
         return; /* already on its own mapping */
     }
     if (!g_fb_ok || hhdm_base == 0) {
+        return;
+    }
+    if (g_fb.base + g_fb.size > TWEAK_HHDM_SIZE) {
+        g_fb_ok = 0; /* the HHDM has no alias for a framebuffer this high */
         return;
     }
     g_pix = (volatile u32 *)(uptr)(hhdm_base + g_fb.base);

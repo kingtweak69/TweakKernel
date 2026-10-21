@@ -87,7 +87,10 @@ static void print_handoff(const TweakHandoff *h) {
 
 void kmain(TweakHandoff *handoff) {
     FbInfo fb = {0};
-    if (handoff && handoff->fb.base != 0 && handoff->fb.base < TWEAK_IDENT_LIMIT) {
+    /* Any address: the loader identity-maps a framebuffer above 4 GiB too
+     * (laptops with resizable BAR put it hundreds of GiB up), and the
+     * console moves to its own mapping before the low half goes away. */
+    if (handoff && handoff->fb.base != 0) {
         fb = handoff->fb;
     }
     console_init(handoff ? &fb : 0);
@@ -143,6 +146,12 @@ void kmain(TweakHandoff *handoff) {
             fbcon_use_mapping(v);
             klog("fb: write-combining at %p\n", (void *)v);
         }
+    }
+    if (fbcon_ready() && !fbcon_mapped() && handoff->fb.base + handoff->fb.size > TWEAK_HHDM_SIZE) {
+        /* Only the loader's identity map reaches it, and user address
+         * spaces don't carry that: stop drawing rather than fault later. */
+        klog("fb: no mapping above 4 GiB, console continues on serial only\n");
+        fbcon_detach();
     }
     int hi = pmm_high_self_test();
     if (hi < 0) {
