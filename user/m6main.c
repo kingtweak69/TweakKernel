@@ -130,17 +130,29 @@ static void test_keyboard(void) {
     unsigned char codes[64];
     CHECK(tweak_input_read(h, codes, sizeof(codes)) == -TWEAK_ERR_AGAIN);
     say("m6: keyboard ready\n");
-    /* qemu.sh sends "a" then "b": set-1 make/break 1E 9E 30 B0. */
+    /* qemu.sh sends "a" then "b": set-1 make/break 1E 9E 30 B0. On real
+     * hardware a person types them, and other bytes can come first (the
+     * release of the Enter that picked the boot entry, say), so look for
+     * the sequence anywhere in what arrives within 20 s. */
+    say("m6: press a, then b\n");
+    static const unsigned char want[4] = {0x1E, 0x9E, 0x30, 0xB0};
     unsigned long got = 0;
+    int found = 0;
     unsigned long start = tweak_ticks();
-    while (got < 4 && tweak_ticks() - start < 2000) {
+    while (!found && tweak_ticks() - start < 2000) {
         if (tweak_wait_one(h, 100) != 0) continue;
+        if (got > sizeof(codes) - 8) {
+            for (unsigned long i = 0; i < 3; i++) codes[i] = codes[got - 3 + i];
+            got = 3;
+        }
         long n = tweak_input_read(h, codes + got, sizeof(codes) - got);
         CHECK(n > 0);
         got += (unsigned long)n;
+        for (unsigned long i = 0; !found && i + 4 <= got; i++) {
+            found = codes[i] == want[0] && codes[i + 1] == want[1] && codes[i + 2] == want[2] && codes[i + 3] == want[3];
+        }
     }
-    CHECK(got >= 4);
-    CHECK(codes[0] == 0x1E && codes[1] == 0x9E && codes[2] == 0x30 && codes[3] == 0xB0);
+    CHECK(found);
     CHECK(tweak_close(h) == 0);
     say("m6: keyboard scancodes\n");
 }
