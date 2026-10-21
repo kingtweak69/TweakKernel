@@ -124,9 +124,10 @@ int main(void) {
     say("m7: start\n");
 
     /* ---- discovery and claiming ---------------------------------------- */
-    static TweakDeviceInfo list[32];
-    long n = tweak_device_list(list, 32);
-    CHECK(n > 0 && n <= 32);
+    /* The kernel's limit (PCI_MAX_FUNCS); a laptop has 45 functions. */
+    static TweakDeviceInfo list[256];
+    long n = tweak_device_list(list, 256);
+    CHECK(n > 0 && n <= 256);
     long nvme = -1, host = -1;
     for (long i = 0; i < n; i++) {
         if (list[i].class_code == 1 && list[i].subclass == 8 && list[i].prog_if == 2) nvme = i;
@@ -140,7 +141,7 @@ int main(void) {
     long dev = tweak_device_claim(info->address);
     CHECK(dev > 0);
     CHECK(tweak_device_claim(info->address) == -TWEAK_ERR_STATE); /* exclusive */
-    CHECK(tweak_device_list(list, 32) == n && list[nvme].claimed);
+    CHECK(tweak_device_list(list, 256) == n && list[nvme].claimed);
     say("m7: claimed the nvme controller\n");
 
     /* ---- configuration space ------------------------------------------- */
@@ -277,7 +278,7 @@ int main(void) {
     CHECK(tweak_device_irq(dev, 1, 0) == 0); /* unbind */
     CHECK(tweak_section_unmap(regs.va) == 0);
     CHECK(tweak_close(dev) == 0);
-    CHECK(tweak_device_list(list, 32) == n && !list[nvme].claimed);
+    CHECK(tweak_device_list(list, 256) == n && !list[nvme].claimed);
     say("m7: released\n");
     tweak_exit(0);
 }
