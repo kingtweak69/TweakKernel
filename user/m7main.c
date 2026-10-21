@@ -8,6 +8,23 @@
  * kernel logs the faults). Exit releases the device. */
 #include "m7lib.h"
 
+/* Which disk the NVMe test may use. QEMU (the default): the scratch disk
+ * scripts/qemu.sh builds, serial "tweak0001", 16 MiB, data at LBA 0.
+ * Real hardware (make hw): TWEAK_NVME_SERIAL pins one physical drive and
+ * TWEAK_NVME_BASE is the first LBA of a scratch file holding the same
+ * pattern (scripts/nvme-scratch.sh). Every read and write is BASE + offset
+ * inside that file, and nothing is written unless the pattern is found
+ * at BASE first. */
+#ifndef TWEAK_NVME_SERIAL
+#define TWEAK_NVME_SERIAL "tweak0001"
+#endif
+#ifndef TWEAK_NVME_BASE
+#define TWEAK_NVME_BASE 0UL
+#endif
+#define NB ((unsigned long)(TWEAK_NVME_BASE))
+/* Block numbers go in one 32-bit command word here; refuse anything larger. */
+#define LBA(x) ((unsigned int)(NB + (x)))
+
 #define REG_CAP 0x00
 #define REG_VS 0x08
 #define REG_CC 0x14
@@ -186,14 +203,15 @@ int main(void) {
     say("m7: controller enabled, admin queues in DMA memory\n");
 
     CHECK(submit(&aq, 0x06, 0, dma.iova + 0x4000, 1, 0, 0, 0) == 0); /* Identify controller */
-    CHECK(same(ident + 4, "tweak0001", 9));
+    CHECK(same(ident + 4, TWEAK_NVME_SERIAL, sizeof(TWEAK_NVME_SERIAL) - 1));
     say_text("m7: identify model=", ident + 24, 40);
     CHECK(submit(&aq, 0x06, 1, dma.iova + 0x5000, 0, 0, 0, 0) == 0); /* Identify namespace 1 */
     volatile unsigned char *ns = mem + 0x5000;
     unsigned long nsze = *(volatile unsigned long *)ns;
     unsigned int flbas = ns[26] & 0xF;
     unsigned int lbads = ns[128 + 4 * flbas + 2];
-    CHECK(lbads == 9 && nsze == (16UL << 20) / 512);
+    CHECK(NB + 4096 < (1UL << 32));
+    CHECK(lbads == 9 && (NB == 0 ? nsze == (16UL << 20) / 512 : nsze > LBA(2048)));
     say_num("m7: namespace 1 blocks=", (long)nsze);
 
     /* I/O completion queue 1 on MSI-X vector 1, then its submission queue. */
@@ -201,10 +219,10 @@ int main(void) {
     CHECK(submit(&aq, 0x01, 0, iq.sq_iova, ((QDEPTH - 1) << 16) | 1, (1u << 16) | 1u, 0, 0) == 0);
 
     /* ---- reads ------------------------------------------------------------- */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, 0, 0, 0, 0) == 0); /* LBA 0, one block */
+    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(0), 0, 0, 0) == 0); /* LBA 0, one block */
     CHECK(same(data, "TWEAKNVME LBA0 ", 15));
     for (int i = 0; i < 256; i++) CHECK(data[15 + i] == (unsigned char)i);
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x7000, 800, 0, 7, 0) == 0); /* LBA 800, 8 blocks */
+    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x7000, LBA(800), 0, 7, 0) == 0); /* LBA 800, 8 blocks */
     CHECK(same(data + 0x1000, "TWEAKNVME LBA800", 16));
     say("m7: nvme read through iommu ok\n");
 
@@ -220,11 +238,11 @@ int main(void) {
     CHECK(tweak_dma_alloc(dev, 4096, TWEAK_DMA_DEVICE_READONLY, &ro) == 0 && ro.iova > dma.iova);
     volatile unsigned char *rom = (volatile unsigned char *)ro.va;
     for (int i = 0; i < 512; i++) rom[i] = (unsigned char)(0xA5 ^ i);
-    CHECK(submit(&iq, 0x01, 1, ro.iova, 3, 0, 0, 0) == 0); /* write LBA 3 from it */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, 3, 0, 0, 0) == 0);
+    CHECK(submit(&iq, 0x01, 1, ro.iova, LBA(3), 0, 0, 0) == 0); /* write LBA 3 from it */
+    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(3), 0, 0, 0) == 0);
     for (int i = 0; i < 512; i++) CHECK(data[i] == (unsigned char)(0xA5 ^ i));
     for (int i = 0; i < 512; i++) rom[i] = 0x11;
-    long st = submit(&iq, 0x02, 1, ro.iova, 0, 0, 0, 0); /* LBA 0 into it */
+    long st = submit(&iq, 0x02, 1, ro.iova, LBA(0), 0, 0, 0); /* LBA 0 into it */
     CHECK(st >= 0);
     for (int i = 0; i < 512; i++) CHECK(rom[i] == 0x11); /* the device could not write it */
     say_num("m7: ro-dma blocked st=", st);
@@ -232,21 +250,21 @@ int main(void) {
     TweakDmaInfo gone;
     CHECK(tweak_dma_alloc(dev, 4096, 0, &gone) == 0);
     volatile unsigned char *gm = (volatile unsigned char *)gone.va;
-    CHECK(submit(&iq, 0x02, 1, gone.iova, 0, 0, 0, 0) == 0 && same(gm, "TWEAKNVME LBA0 ", 15));
+    CHECK(submit(&iq, 0x02, 1, gone.iova, LBA(0), 0, 0, 0) == 0 && same(gm, "TWEAKNVME LBA0 ", 15));
     for (int i = 0; i < 512; i++) gm[i] = 0x22;
     CHECK(tweak_dma_free(dev, gone.iova) == 0);
     CHECK(tweak_dma_free(dev, gone.iova) == -TWEAK_ERR_INVAL);
-    st = submit(&iq, 0x02, 1, gone.iova, 0, 0, 0, 0);
+    st = submit(&iq, 0x02, 1, gone.iova, LBA(0), 0, 0, 0);
     CHECK(st >= 0);
     for (int i = 0; i < 512; i++) CHECK(gm[i] == 0x22);
     say_num("m7: freed blocked st=", st);
     CHECK(tweak_section_unmap(gone.va) == 0);
     /* 3. An address never mapped (below the DMA window). */
-    st = submit(&iq, 0x02, 1, 0x1000, 0, 0, 0, 0);
+    st = submit(&iq, 0x02, 1, 0x1000, LBA(0), 0, 0, 0);
     CHECK(st >= 0);
     say_num("m7: unmapped st=", st);
     /* The queues still work afterwards. */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, 0, 0, 0, 0) == 0 && same(data, "TWEAKNVME LBA0 ", 15));
+    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(0), 0, 0, 0) == 0 && same(data, "TWEAKNVME LBA0 ", 15));
     say("m7: iommu blocked device dma to unmapped, read-only and freed memory\n");
 
     /* ---- reset and release ---------------------------------------------------- */

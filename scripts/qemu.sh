@@ -79,7 +79,16 @@ data[512:512 + 12] = b"TWEAKNVME 1\0"
 data[4096 * 100:4096 * 100 + 16] = b"TWEAKNVME LBA800"
 open(sys.argv[1], "wb").write(data)
 PY
-IOMMU_ARGS="${QEMU_IOMMU:--device amd-iommu}"
+# QEMU 10.1+ added amd-iommu's dma-remap property and defaults it to off:
+# the IOMMU then takes our tables and commands but emulated devices bypass
+# translation, so the NVMe would DMA to raw physical addresses. Older QEMU
+# always translates and rejects the property.
+if "$QEMU_BIN" -machine q35 -device amd-iommu,help 2>/dev/null | grep -q "dma-remap="; then
+    DEFAULT_IOMMU="-device amd-iommu,dma-remap=on"
+else
+    DEFAULT_IOMMU="-device amd-iommu"
+fi
+IOMMU_ARGS="${QEMU_IOMMU:-$DEFAULT_IOMMU}"
 MON="$BUILD/qemu-monitor.sock"
 rm -f "$MON"
 # M6: type into the guest's PS/2 keyboard once it is listening, then keep a

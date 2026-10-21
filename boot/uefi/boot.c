@@ -118,6 +118,40 @@ static const EFI_GUID g_sfsp_guid = {0x964E5B22, 0x6459, 0x11d2, {0x8E, 0x39, 0x
 static const EFI_GUID g_gop_guid = {0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
 static const EFI_GUID g_acpi20_guid = {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
 
+/* The loader's own file path (MEDIA_FILEPATH device-path nodes) with the
+ * file name replaced by KERNEL.ELF. Returns 0 when there is no usable path. */
+static int kernel_beside_loader(void *device_path, CHAR16 *out, UINTN cap) {
+    const UINT8 *node = (const UINT8 *)device_path;
+    UINTN n = 0;
+    if (node == 0) return 0;
+    for (int guard = 0; guard < 64; guard++) {
+        const UINT8 type = node[0], sub = node[1];
+        const UINTN len = (UINTN)node[2] | ((UINTN)node[3] << 8);
+        if (type == 0x7F || len < 4) break;
+        if (type == 4 && sub == 4) {           /* MEDIA_FILEPATH_DP */
+            const CHAR16 *text = (const CHAR16 *)(node + 4);
+            UINTN chars = (len - 4) / 2;
+            for (UINTN i = 0; i < chars && text[i] != 0; i++) {
+                if (n + 1 >= cap) return 0;
+                if (n > 0 && out[n - 1] == u'\\' && text[i] == u'\\') continue;
+                out[n++] = text[i];
+            }
+        }
+        node += len;
+    }
+    UINTN slash = n;
+    while (slash > 0 && out[slash - 1] != u'\\') slash--;
+    if (slash == 0) return 0;
+    static const CHAR16 name[] = u"KERNEL.ELF";
+    UINTN k = 0;
+    for (; name[k] != 0; k++) {
+        if (slash + k + 1 >= cap) return 0;
+        out[slash + k] = name[k];
+    }
+    out[slash + k] = 0;
+    return 1;
+}
+
 static void *read_kernel(UINTN *size_out) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
     EFI_STATUS st = g_bs->HandleProtocol(g_image, (EFI_GUID *)&g_loaded_guid, (void **)&loaded);
@@ -134,11 +168,21 @@ static void *read_kernel(UINTN *size_out) {
     if (EFI_ERROR(st) || root == 0) {
         fail("open volume");
     }
+    /* KERNEL.ELF next to this loader (so several TweakKernel builds can sit
+     * in different EFI directories), else the classic \\EFI\\TWEAK path. */
     EFI_FILE_PROTOCOL *file = 0;
-    CHAR16 path[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
-    st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+    CHAR16 beside[260];
+    st = 1;
+    if (kernel_beside_loader(loaded->FilePath, beside, 260)) {
+        st = root->Open(root, &file, beside, EFI_FILE_MODE_READ, 0);
+    }
     if (EFI_ERROR(st) || file == 0) {
-        fail("open \\\\EFI\\\\TWEAK\\\\KERNEL.ELF");
+        CHAR16 path[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
+        file = 0;
+        st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+    }
+    if (EFI_ERROR(st) || file == 0) {
+        fail("open KERNEL.ELF");
     }
     st = file->SetPosition(file, 0xFFFFFFFFFFFFFFFFULL);
     if (EFI_ERROR(st)) {

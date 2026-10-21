@@ -292,3 +292,28 @@ shell:
 
 shell-qemu: shell
 	sh $(ROOT)/scripts/qemu-shell.sh
+
+# ---- Real-hardware acceptance image ------------------------------------------
+#   sudo scripts/nvme-scratch.sh /mnt/unreal   writes hw-nvme.conf
+#   make hw                                     builds build/hw/disk.img
+#   The full acceptance chain, except that M7's NVMe test is pinned to the
+#   drive with NVME_SERIAL and reads/writes only blocks NVME_BASE ..
+#   NVME_BASE+2047: the scratch file nvme-scratch.sh made and verified.
+
+.PHONY: hw
+hw:
+	@if [ ! -f $(ROOT)/hw-nvme.conf ]; then \
+		echo "run: sudo scripts/nvme-scratch.sh /mnt/unreal  (writes hw-nvme.conf)" >&2; exit 1; fi
+	$(MAKE) BUILD=$(ROOT)/build/hw HW_MODE=1 $(ROOT)/build/hw/disk.img
+
+ifeq ($(HW_MODE),1)
+include $(ROOT)/hw-nvme.conf
+ifeq ($(strip $(NVME_SERIAL)),)
+$(error hw-nvme.conf has no NVME_SERIAL)
+endif
+ifeq ($(strip $(NVME_BASE)),)
+$(error hw-nvme.conf has no NVME_BASE)
+endif
+USER_CFLAGS += '-DTWEAK_NVME_SERIAL="$(NVME_SERIAL)"' -DTWEAK_NVME_BASE=$(NVME_BASE)UL
+$(BUILD)/user/m7main.elf: $(ROOT)/hw-nvme.conf
+endif
