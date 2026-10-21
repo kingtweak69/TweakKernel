@@ -297,9 +297,57 @@ static void map2m(BootPt *pt, UINT64 virt, UINT64 phys, UINT64 flags) {
     pd[(virt >> 21) & 0x1FF] = (phys & ~((1ULL << 21) - 1)) | flags | 1ULL | (1ULL << 7);
 }
 
+/* Software walk of the loader-built tables (all below 4 GiB, so readable
+ * through the identity map). Returns the physical address, or ~0 when not
+ * present; *bad is set when a level is user-accessible or no-execute. */
+static UINT64 pt_walk(UINT64 pml4, UINT64 virt, int *bad) {
+    const UINT64 *t = (const UINT64 *)(UINTN)pml4;
+    static const int shift[] = {39, 30, 21, 12};
+    *bad = 0;
+    for (int lvl = 0; lvl < 4; lvl++) {
+        UINT64 e = t[(virt >> shift[lvl]) & 0x1FF];
+        if (!(e & 1)) {
+            return ~0ULL;
+        }
+        if ((e & 4) || (e >> 63)) {
+            *bad = 1;
+        }
+        UINT64 next = e & 0x000FFFFFFFFFF000ULL;
+        if (lvl > 0 && lvl < 3 && (e & 0x80)) { /* 1 GiB or 2 MiB page */
+            UINT64 size = 1ULL << shift[lvl];
+            return (next & ~(size - 1)) | (virt & (size - 1));
+        }
+        if (lvl == 3) {
+            return next | (virt & 0xFFF);
+        }
+        t = (const UINT64 *)(UINTN)next;
+    }
+    return ~0ULL;
+}
+
+
 static void map_identity_4g(BootPt *pt) {
     for (UINT64 phys = 0; phys < TWEAK_IDENT_LIMIT; phys += (2ULL << 20)) {
         map2m(pt, phys, phys, 2ULL);
+    }
+}
+
+/* Second row of squares under the progress row: pass/fail checks before
+ * the jump (green = pass, magenta = fail), one column per check. */
+static void check_square(const FbInfo *fb, UINT32 col, int ok) {
+    if (!fb->base || fb->format > TWEAK_FB_BGR) {
+        return;
+    }
+    UINT32 c = ok ? 0x00FF00 : 0xFF00FF;
+    if (fb->format == TWEAK_FB_RGB) {
+        c = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    }
+    volatile UINT32 *px = (volatile UINT32 *)(UINTN)fb->base;
+    UINT32 x0 = 24 + col * 120, y0 = fb->height / 2 + 120;
+    for (UINT32 y = y0; y < y0 + 64 && y < fb->height; y++) {
+        for (UINT32 x = x0; x < x0 + 64 && x < fb->width; x++) {
+            px[(UINT64)y * fb->pixels_per_scanline + x] = c;
+        }
     }
 }
 
@@ -577,6 +625,36 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     }
     load_cr3(handoff->pml4_phys);
     mark(&handoff->fb, 2); /* orange: on TweakKernel's page tables */
+    /* Checks before the jump, second row, left to right:
+     *   1 the kernel's first instruction (endbr64) is at its physical address
+     *   2 the tables map the entry to that address, supervisor and executable
+     *   3 reading through the entry's virtual address returns the same bytes
+     *     (no square at all: that read faulted) */
+    {
+        UINT64 ephys = ~0ULL;
+        for (UINT32 i = 0; i < handoff->segment_count; i++) {
+            const LoadedSegment *sg = &handoff->segments[i];
+            if (handoff->kernel_entry >= sg->vaddr && handoff->kernel_entry < sg->vaddr + sg->memsz) {
+                ephys = sg->paddr + (handoff->kernel_entry - sg->vaddr);
+            }
+        }
+        static const UINT8 endbr[4] = {0xF3, 0x0F, 0x1E, 0xFA};
+        const volatile UINT8 *p = (const volatile UINT8 *)(UINTN)ephys;
+        int ok1 = ephys != ~0ULL && ephys < TWEAK_IDENT_LIMIT;
+        for (int i = 0; ok1 && i < 4; i++) {
+            ok1 = p[i] == endbr[i];
+        }
+        check_square(&handoff->fb, 0, ok1);
+        int bad = 0;
+        UINT64 walked = pt_walk(handoff->pml4_phys, handoff->kernel_entry, &bad);
+        check_square(&handoff->fb, 1, walked == ephys && !bad);
+        const volatile UINT8 *v = (const volatile UINT8 *)(UINTN)handoff->kernel_entry;
+        int ok3 = 1;
+        for (int i = 0; i < 4; i++) {
+            ok3 = ok3 && v[i] == endbr[i];
+        }
+        check_square(&handoff->fb, 2, ok3);
+    }
     void (*entry)(TweakHandoff *) = (void (*)(TweakHandoff *))handoff->kernel_entry;
     entry(handoff);
     fail("kernel returned");
