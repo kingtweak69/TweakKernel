@@ -40,15 +40,18 @@ static void fill_rect(u32 x, u32 y, u32 w, u32 h, u32 color) {
     }
 }
 
-static void scroll(void) {
-    u32 row_pixels = 8u * g_fb.pixels_per_scanline;
-    u32 total = g_fb.height * g_fb.pixels_per_scanline;
-    if (total > row_pixels) {
-        for (u32 i = 0; i < total - row_pixels; i++) {
-            g_pix[i] = g_pix[i + row_pixels];
-        }
+/* Starts row y: blanks it and the row after it. The console never scrolls:
+ * scrolling reads the framebuffer back, and video memory reads are slow
+ * enough on real hardware (a 2560x1600 screen is 16 MiB) that every line
+ * took a visible fraction of a second with interrupts masked. Instead
+ * output wraps to the top like a ring; the blank row after the newest line
+ * shows where it ends. Writes only, never reads. */
+static void begin_row(u32 y) {
+    u32 bg = encode(0x10110E);
+    fill_rect(0, y * 8, g_fb.width, 8, bg);
+    if (y + 1 < g_rows) {
+        fill_rect(0, (y + 1) * 8, g_fb.width, 8, bg);
     }
-    fill_rect(0, (g_rows - 1) * 8, g_fb.width, 8, encode(0x000000));
 }
 
 static void draw_glyph(u32 col, u32 row, char ch, u32 fg, u32 bg) {
@@ -142,20 +145,25 @@ void fbcon_putc(char c) {
         g_cx = 0;
         return;
     }
+    int newline = 0;
     if (c == '\n') {
         g_cx = 0;
         g_cy++;
+        newline = 1;
     } else {
         draw_glyph(g_cx, g_cy, c, fg, bg);
         g_cx++;
         if (g_cx >= g_cols) {
             g_cx = 0;
             g_cy++;
+            newline = 1;
         }
     }
     if (g_cy >= g_rows) {
-        scroll();
-        g_cy = g_rows - 1;
+        g_cy = 0;
+    }
+    if (newline) {
+        begin_row(g_cy);
     }
 }
 

@@ -195,8 +195,10 @@ static int kernel_beside_loader(void *device_path, CHAR16 *out, UINTN cap) {
             UINTN chars = (len - 4) / 2;
             for (UINTN i = 0; i < chars && text[i] != 0; i++) {
                 if (n + 1 >= cap) return 0;
-                if (n > 0 && out[n - 1] == u'\\' && text[i] == u'\\') continue;
-                out[n++] = text[i];
+                /* GRUB's chainloader passes "/EFI/X/Y.EFI": accept '/' too. */
+                const CHAR16 c = text[i] == u'/' ? u'\\' : text[i];
+                if (n > 0 && out[n - 1] == u'\\' && c == u'\\') continue;
+                out[n++] = c;
             }
         }
         node += len;
@@ -238,10 +240,21 @@ static void *read_kernel(UINTN *size_out) {
     if (kernel_beside_loader(loaded->FilePath, beside, 260)) {
         st = root->Open(root, &file, beside, EFI_FILE_MODE_READ, 0);
     }
-    if (EFI_ERROR(st) || file == 0) {
+    if (!EFI_ERROR(st) && file != 0) {
+        blog("tweakboot: kernel ");
+        char narrow[260];
+        UINTN i = 0;
+        for (; i + 1 < sizeof narrow && beside[i] != 0; i++) {
+            narrow[i] = beside[i] < 128 ? (char)beside[i] : '?';
+        }
+        narrow[i] = 0;
+        blog(narrow);
+        blog("\n");
+    } else {
         CHAR16 path[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
         file = 0;
         st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+        blog("tweakboot: kernel \\EFI\\TWEAK\\KERNEL.ELF (none beside the loader)\n");
     }
     if (EFI_ERROR(st) || file == 0) {
         fail("open KERNEL.ELF");
