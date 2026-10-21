@@ -57,7 +57,7 @@
 #define TWEAK_USER_MAP_BASE 0x000000000E000000ULL
 #define TWEAK_USER_MAP_LIMIT 0x000000000E200000ULL
 
-/* Selectors. STAR[63:48] is 0x28, so SYSRET uses SS 0x30 and CS 0x38. */
+/* Selectors. STAR[63:48] is 0x2B, so SYSRET uses SS 0x33 and CS 0x3B. */
 #define TWEAK_KERNEL_CS 0x08u
 #define TWEAK_KERNEL_SS 0x10u
 #define TWEAK_USER_SS 0x33u

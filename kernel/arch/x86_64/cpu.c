@@ -33,7 +33,11 @@ void arch_syscall_init(void) {
     wrmsr(MSR_EFER, efer);
     arch_paging_apply_nx();
     /* M4: user x87/SSE is owned per thread (see fpu.c), not trapped with CR0.TS. */
-    wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
+    /* SYSRET base 0x2B, not 0x28: Intel ORs RPL 3 into both selectors SYSRET
+     * loads, but AMD only into CS and takes SS as STAR[63:48] + 8 verbatim.
+     * With 0x28, ring 3 ran with SS 0x30 (RPL 0) on AMD, interrupts saved
+     * that, and the IRETQ back to it raised #GP(0x30). */
+    wrmsr(MSR_STAR, ((u64)0x2B << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
     /* Compatibility-mode SYSCALL (AMD) must never dispatch through a
      * reset-state CSTAR. It is unreachable while the GDT exposes no DPL3
