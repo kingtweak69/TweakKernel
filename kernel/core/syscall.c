@@ -6,7 +6,11 @@
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/display.h"
+#include "tweak/heap.h"
 #include "tweak/image.h"
+#include "tweak/input.h"
+#include "tweak/pipe.h"
 #include "tweak/io.h"
 #include "tweak/kobject.h"
 #include "tweak/volume.h"
@@ -509,6 +513,8 @@ static int waitable(Process *p, i64 id, KObject **out) {
     case HANDLE_SEMAPHORE:
     case HANDLE_MUTEX:
     case HANDLE_COMPLETION:
+    case HANDLE_PIPE:
+    case HANDLE_INPUT:
         break;
     case HANDLE_PORT:
         need = HANDLE_RIGHT_RECV;
@@ -907,7 +913,8 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
-               TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE;
+               TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
+               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1387,6 +1394,28 @@ static i64 sys_image_map(Process *p, i64 id, u64 base, u64 flags) {
     return rc ? rc : (i64)at;
 }
 
+/* Links a new child to its creator and returns the creator's process handle
+ * (WAIT, QUERY, MANAGE). A child that cannot get a handle is torn down
+ * without running. handle_reserve(parent, 1) must already have succeeded. */
+static i64 adopt_child(Process *parent, Process *child) {
+    child->parent_slot = proc_index(parent);
+    child->parent_pid = parent->pid;
+    i64 hid = -1;
+    if (kobj_ref(&child->obj) == 0) {
+        hid = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
+                             HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        if (hid < 0) {
+            kobj_unref(&child->obj);
+        }
+    }
+    if (hid < 0) {
+        child->spawned = 0;
+        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return hid;
+}
+
 static i64 sys_process_create_image(Process *parent, i64 id, u64 ptr, u64 len, i64 loader, u64 flags) {
     if (flags != 0 || len == 0 || len >= 16) {
         return -TWEAK_ERR_INVAL;
@@ -1425,22 +1454,221 @@ static i64 sys_process_create_image(Process *parent, i64 id, u64 ptr, u64 len, i
     if (!child) {
         return err;
     }
-    child->parent_slot = proc_index(parent);
-    child->parent_pid = parent->pid;
-    i64 hid = -1;
-    if (kobj_ref(&child->obj) == 0) {
-        hid = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
-                             HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
-        if (hid < 0) {
-            kobj_unref(&child->obj);
+    return adopt_child(parent, child);
+}
+
+/* --------------------------------------------- M8: native processes */
+
+static u32 count_nuls(const u8 *b, u64 len) {
+    u32 n = 0;
+    for (u64 i = 0; i < len; i++) {
+        n += b[i] == 0;
+    }
+    return n;
+}
+
+static int string_block_ok(const u8 *b, u64 len) {
+    return len == 0 || (b[len - 1] == 0 && count_nuls(b, len) <= TWEAK_SPAWN_ARGS_MAX);
+}
+
+static i64 sys_process_spawn(Process *parent, i64 file, u64 ptr, u64 size) {
+    TweakSpawn req;
+    if (size < sizeof(req)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (copy_from_user(parent->cr3, &req, ptr, sizeof(req)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (req.size < sizeof(req) || req.version != TWEAK_SPAWN_VERSION || req.flags != 0 ||
+        req.nhandles > TWEAK_SPAWN_HANDLES || req.args_len > TWEAK_SPAWN_STRINGS_MAX ||
+        req.env_len > TWEAK_SPAWN_STRINGS_MAX - req.args_len) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[16];
+    u32 nlen = 0;
+    while (nlen < sizeof(req.name) && req.name[nlen]) {
+        if (req.name[nlen] < 0x20 || req.name[nlen] > 0x7E) {
+            return -TWEAK_ERR_INVAL;
+        }
+        name[nlen] = req.name[nlen];
+        nlen++;
+    }
+    if (nlen == 0 || nlen >= sizeof(name)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    name[nlen] = 0;
+    HandleEnt fe;
+    int rc = lookup(parent, file, HANDLE_FILE, HANDLE_RIGHT_READ, &fe);
+    if (rc) {
+        return rc;
+    }
+    /* Validate every inherited handle before creating anything. */
+    HandleEnt hs[TWEAK_SPAWN_HANDLES];
+    for (u32 i = 0; i < req.nhandles; i++) {
+        if (req.handles[i] == 0) {
+            hs[i].type = HANDLE_NONE; /* an empty slot: the child sees id 0 */
+            continue;
+        }
+        if (handle_get(&parent->handles, req.handles[i], &hs[i]) || hs[i].type == HANDLE_MAP) {
+            return -TWEAK_ERR_BADH;
+        }
+        u32 want = req.rights[i] ? req.rights[i] : hs[i].flags;
+        if (want & ~hs[i].flags) {
+            return -TWEAK_ERR_PERM;
+        }
+        hs[i].flags = want;
+    }
+    u64 slen = req.args_len + req.env_len;
+    u8 *strs = kmalloc(slen ? slen : 1);
+    if (!strs) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    if ((req.args_len && copy_from_user(parent->cr3, strs, req.args, req.args_len) != 0) ||
+        (req.env_len && copy_from_user(parent->cr3, strs + req.args_len, req.env, req.env_len) != 0)) {
+        kfree(strs);
+        return -TWEAK_ERR_FAULT;
+    }
+    if (!string_block_ok(strs, req.args_len) || !string_block_ok(strs + req.args_len, req.env_len)) {
+        kfree(strs);
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_reserve(&parent->handles, 1) != 0) {
+        kfree(strs);
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Process *child = proc_create_elf(name, file_of(&fe), &err);
+    if (!child) {
+        kfree(strs);
+        return err;
+    }
+    i64 ids[TWEAK_SPAWN_HANDLES];
+    int ok = 1;
+    for (u32 i = 0; i < req.nhandles && ok; i++) {
+        if (hs[i].type == HANDLE_NONE) {
+            ids[i] = 0;
+            continue;
+        }
+        ok = handle_take_ref(&hs[i]) == 0;
+        if (ok) {
+            ids[i] = handle_install(&child->handles, hs[i].type, hs[i].base, hs[i].length, hs[i].obj, hs[i].flags);
+            if (ids[i] < 0) {
+                handle_drop_ref(&hs[i]);
+                ok = 0;
+            }
         }
     }
-    if (hid < 0) {
+    if (ok) {
+        ok = proc_write_startup(child, strs, req.args_len, strs + req.args_len, req.env_len, ids, req.nhandles) == 0;
+    }
+    kfree(strs);
+    if (!ok) {
         child->spawned = 0;
         process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
         return -TWEAK_ERR_NOMEM;
     }
-    return hid;
+    return adopt_child(parent, child);
+}
+
+/* ------------------------------------- M8: pipes, keyboard, display */
+
+static i64 sys_pipe_create(Process *p, u64 out) {
+    if (user_span_ok(out, 16) != 0 || arch_user_accessible(p->cr3, out, 16, 1) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (handle_reserve(&p->handles, 2) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KPipeEnd *rd = 0;
+    KPipeEnd *wr = 0;
+    int rc = pipe_create(&rd, &wr);
+    if (rc) {
+        return rc;
+    }
+    i64 ids[2];
+    ids[0] = handle_install(&p->handles, HANDLE_PIPE, 0, 0, &rd->obj,
+                            HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+    if (ids[0] < 0) {
+        kobj_unref(&rd->obj);
+        kobj_unref(&wr->obj);
+        return -TWEAK_ERR_NOMEM;
+    }
+    ids[1] = handle_install(&p->handles, HANDLE_PIPE, 1, 0, &wr->obj,
+                            HANDLE_RIGHT_WRITE | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+    if (ids[1] < 0) {
+        proc_handle_close(p, ids[0]);
+        kobj_unref(&wr->obj);
+        return -TWEAK_ERR_NOMEM;
+    }
+    if (copy_to_user(p->cr3, out, ids, sizeof(ids)) != 0) {
+        proc_handle_close(p, ids[0]);
+        proc_handle_close(p, ids[1]);
+        return -TWEAK_ERR_FAULT;
+    }
+    return 0;
+}
+
+static i64 sys_pipe_rw(Process *p, i64 id, u64 user, u64 len, int write) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_PIPE, write ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ, &e);
+    if (rc) {
+        return rc;
+    }
+    if (len > TWEAK_PIPE_BYTES) {
+        len = TWEAK_PIPE_BYTES;
+    }
+    if (len && user_span_ok(user, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    KPipeEnd *pe = e.obj;
+    return write ? pipe_write(pe, p->cr3, user, len) : pipe_read(pe, p->cr3, user, len);
+}
+
+static i64 sys_input_open(Process *p, u64 device) {
+    if (device != 0) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (handle_reserve(&p->handles, 1) != 0 || kobj_ref(input_object()) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, HANDLE_INPUT, input_object(), 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT);
+}
+
+static i64 sys_input_read(Process *p, i64 id, u64 user, u64 max) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_INPUT, HANDLE_RIGHT_READ, &e);
+    if (rc) {
+        return rc;
+    }
+    if (max == 0 || max > INPUT_QUEUE) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (user_span_ok(user, max * sizeof(TweakKeyEvent)) != 0 ||
+        arch_user_accessible(p->cr3, user, max * sizeof(TweakKeyEvent), 1) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    return input_read(p->cr3, user, max);
+}
+
+static i64 sys_display_info(Process *p, u64 ptr, u64 size) {
+    if (size < sizeof(TweakDisplayInfo)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    TweakDisplayInfo info;
+    int rc = display_info(&info);
+    if (rc) {
+        return rc;
+    }
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_display_map(Process *p, u64 flags) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 at = 0;
+    int rc = display_map(p, &at);
+    return rc ? rc : (i64)at;
 }
 
 static InterruptFrame *end_process(Process *p, InterruptFrame *frame, u64 num, i64 status, u32 reason) {
@@ -1827,6 +2055,30 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_PROCESS_CREATE_IMAGE:
         ret = sys_process_create_image(p, (i64)a0, a1, a2, (i64)a3, a4);
+        break;
+    case TWEAK_SYS_PROCESS_SPAWN:
+        ret = sys_process_spawn(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_PIPE_CREATE:
+        ret = sys_pipe_create(p, a0);
+        break;
+    case TWEAK_SYS_PIPE_READ:
+        ret = sys_pipe_rw(p, (i64)a0, a1, a2, 0);
+        break;
+    case TWEAK_SYS_PIPE_WRITE:
+        ret = sys_pipe_rw(p, (i64)a0, a1, a2, 1);
+        break;
+    case TWEAK_SYS_INPUT_OPEN:
+        ret = sys_input_open(p, a0);
+        break;
+    case TWEAK_SYS_INPUT_READ:
+        ret = sys_input_read(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_DISPLAY_INFO:
+        ret = sys_display_info(p, a0, a1);
+        break;
+    case TWEAK_SYS_DISPLAY_MAP:
+        ret = sys_display_map(p, a0);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

@@ -361,6 +361,7 @@ int vm_query(VmSpace *vm, u64 addr, void *info48) {
     info->type = r->kind == VR_FIXED   ? TWEAK_VM_TYPE_FIXED
                  : r->kind == VR_VIEW  ? TWEAK_VM_TYPE_SECTION
                  : r->kind == VR_IMAGE ? TWEAK_VM_TYPE_IMAGE
+                 : r->kind == VR_DEVICE ? TWEAK_VM_TYPE_DEVICE
                                        : TWEAK_VM_TYPE_PRIVATE;
     u64 leaf = 0;
     int present = arch_user_probe(vm->root, page, &leaf, 0) == 0;
@@ -480,6 +481,8 @@ Section *section_create_pe(PeImage *pe, int *err) {
 #define IMAGE_ALIGN 0x10000ULL /* Windows allocation granularity */
 
 /* Lowest free 64 KiB-aligned range at or above the default base. */
+static void unmap_view(VmSpace *vm, u64 base, u32 pages);
+
 static int image_fit(const VmSpace *vm, u64 size, u64 *out) {
     u64 pos = TWEAK_VM_DEFAULT;
     for (u32 i = 0; i <= vm->count; i++) {
@@ -504,85 +507,56 @@ static int image_fit(const VmSpace *vm, u64 size, u64 *out) {
     return -1;
 }
 
-typedef struct {
-    u64 *frames;
-    u64 pages;
-} FrameSet;
-
-static u8 *frameset_page(void *ctx, u64 index) {
-    FrameSet *f = ctx;
-    return index < f->pages && f->frames[index] ? arch_page_pointer(f->frames[index], 1) : 0;
-}
-
-int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
-    if (!s || !s->pe) {
-        return -TWEAK_ERR_INVAL;
-    }
-    const PeImage *pe = s->pe;
-    u64 size = pe->size_of_image;
-    u64 at = 0;
+int vm_place_image(VmSpace *vm, u64 pref, u64 size, int relocatable, u64 base, u64 *out) {
     if (vm->count >= VM_REGION_MAX) {
         return -TWEAK_ERR_NOMEM;
     }
+    u64 sz = size;
     if (base) {
-        if ((base & (IMAGE_ALIGN - 1)) || range_ok(base, &size, PE_IMAGE_MAX)) {
+        if ((base & (IMAGE_ALIGN - 1)) || range_ok(base, &sz, PE_IMAGE_MAX)) {
             return -TWEAK_ERR_INVAL;
         }
-        if (base != pe->image_base && !pe_relocatable(pe)) {
+        if (base != pref && !relocatable) {
             return -TWEAK_ERR_STATE;
         }
         if (overlaps(vm, base, size)) {
             return -TWEAK_ERR_STATE;
         }
-        at = base;
-    } else {
-        u64 pref = pe->image_base;
-        u64 psize = size;
-        if (range_ok(pref, &psize, PE_IMAGE_MAX) == 0 && !overlaps(vm, pref, size)) {
-            at = pref;
-        } else if (!pe_relocatable(pe)) {
-            return -TWEAK_ERR_STATE; /* fixed-base image and its range is taken */
-        } else if (image_fit(vm, size, &at)) {
-            return -TWEAK_ERR_NOMEM;
-        }
+        *out = base;
+        return 0;
     }
+    if (pref && range_ok(pref, &sz, PE_IMAGE_MAX) == 0 && !overlaps(vm, pref, size)) {
+        *out = pref;
+        return 0;
+    }
+    if (!relocatable) {
+        return -TWEAK_ERR_STATE; /* fixed-base image and its range is taken */
+    }
+    return image_fit(vm, size, out) ? -TWEAK_ERR_NOMEM : 0;
+}
+
+int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot) {
     u64 n = size / PAGE;
-    FrameSet fs = {kmalloc(n * sizeof(u64)), n};
-    if (!fs.frames) {
-        return -TWEAK_ERR_NOMEM;
-    }
-    tweak_memset(fs.frames, 0, n * sizeof(u64));
-    int rc = 0;
-    for (u64 i = 0; i < n && rc == 0; i++) {
-        if (pe_page_prot(pe, i) == 0) {
-            continue; /* gap between sections: left unmapped */
-        }
-        fs.frames[i] = pmm_alloc();
-        if (!fs.frames[i]) {
-            rc = -TWEAK_ERR_NOMEM;
-        } else {
-            tweak_memcpy(arch_page_pointer(fs.frames[i], 1), arch_page_pointer(s->frames[i], 1), PAGE);
-        }
-    }
-    if (rc == 0 && pe_relocate(pe, at, frameset_page, &fs) != PE_OK) {
-        rc = -TWEAK_ERR_INVAL; /* malformed relocations: refuse, never half-relocate */
-    }
     u64 mapped = 0;
-    for (u64 i = 0; i < n && rc == 0; i++, mapped = i) {
-        if (!fs.frames[i]) {
+    int rc = 0;
+    for (u64 i = 0; i < n; i++, mapped = i) {
+        if (!frames[i]) {
             continue;
         }
         u64 flags = 0;
-        prot_flags(pe_page_prot(pe, i), &flags);
+        if (prot_flags(prot[i], &flags)) {
+            rc = -TWEAK_ERR_INVAL;
+            break;
+        }
         arch_user_charge(vm->pages);
-        int bad = arch_user_map4k(vm->root, at + i * PAGE, fs.frames[i], flags);
+        int bad = arch_user_map4k(vm->root, at + i * PAGE, frames[i], flags);
         arch_user_charge(0);
         if (bad) {
             rc = -TWEAK_ERR_NOMEM;
             break;
         }
         (*vm->pages)++;
-        fs.frames[i] = 0; /* owned by the address space now */
+        frames[i] = 0; /* owned by the address space now */
     }
     VmRegion nr = {at, size, VR_IMAGE, 0, 0, 0};
     if (rc == 0 && insert(vm, &nr) < 0) {
@@ -593,14 +567,97 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
         /* Unmap what was mapped (frees those frames), then free the rest. */
         decommit_range(vm, at, mapped * PAGE);
         for (u64 i = 0; i < n; i++) {
-            if (fs.frames[i]) {
-                pmm_free(fs.frames[i]);
+            if (frames[i]) {
+                pmm_free(frames[i]);
+                frames[i] = 0;
             }
         }
-        kfree(fs.frames);
+    }
+    return rc;
+}
+
+u8 *vm_frame_page(void *ctx, u64 index) {
+    VmFrames *f = ctx;
+    return index < f->pages && f->frames[index] ? arch_page_pointer(f->frames[index], 1) : 0;
+}
+
+int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
+    if (!s || !s->pe) {
+        return -TWEAK_ERR_INVAL;
+    }
+    const PeImage *pe = s->pe;
+    u64 size = pe->size_of_image;
+    u64 at = 0;
+    int rc = vm_place_image(vm, pe->image_base, size, pe_relocatable(pe), base, &at);
+    if (rc) {
         return rc;
     }
+    u64 n = size / PAGE;
+    VmFrames fs = {kmalloc(n * sizeof(u64)), n};
+    u32 *prot = kmalloc(n * sizeof(u32));
+    if (!fs.frames || !prot) {
+        kfree(fs.frames);
+        kfree(prot);
+        return -TWEAK_ERR_NOMEM;
+    }
+    tweak_memset(fs.frames, 0, n * sizeof(u64));
+    for (u64 i = 0; i < n && rc == 0; i++) {
+        prot[i] = pe_page_prot(pe, i);
+        if (prot[i] == 0) {
+            continue; /* gap between sections: left unmapped */
+        }
+        fs.frames[i] = pmm_alloc();
+        if (!fs.frames[i]) {
+            rc = -TWEAK_ERR_NOMEM;
+        } else {
+            tweak_memcpy(arch_page_pointer(fs.frames[i], 1), arch_page_pointer(s->frames[i], 1), PAGE);
+        }
+    }
+    if (rc == 0 && pe_relocate(pe, at, vm_frame_page, &fs) != PE_OK) {
+        rc = -TWEAK_ERR_INVAL; /* malformed relocations: refuse, never half-relocate */
+    }
+    if (rc == 0) {
+        rc = vm_install_image(vm, at, size, fs.frames, prot);
+    }
+    for (u64 i = 0; i < n; i++) {
+        if (fs.frames[i]) {
+            pmm_free(fs.frames[i]);
+        }
+    }
     kfree(fs.frames);
+    kfree(prot);
+    if (rc) {
+        return rc;
+    }
+    *out = at;
+    return 0;
+}
+
+int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
+    size = (size + PAGE - 1) & ~(PAGE - 1);
+    if (size == 0 || (phys & (PAGE - 1)) || vm->count >= VM_REGION_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 at = 0;
+    if (image_fit(vm, size, &at)) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    u64 n = size / PAGE;
+    for (u64 i = 0; i < n; i++) {
+        arch_user_charge(vm->pages);
+        int bad = arch_user_map4k(vm->root, at + i * PAGE, phys + i * PAGE,
+                                  TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX);
+        arch_user_charge(0);
+        if (bad) {
+            unmap_view(vm, at, (u32)i);
+            return -TWEAK_ERR_NOMEM;
+        }
+    }
+    VmRegion nr = {at, size, VR_DEVICE, TWEAK_PROT_READ | TWEAK_PROT_WRITE, 0, 0};
+    if (insert(vm, &nr) < 0) {
+        unmap_view(vm, at, (u32)n);
+        return -TWEAK_ERR_NOMEM;
+    }
     *out = at;
     return 0;
 }
@@ -732,6 +789,8 @@ void vm_teardown(VmSpace *vm) {
     for (int i = (int)vm->count - 1; i >= 0; i--) {
         if (vm->r[i].kind == VR_VIEW) {
             drop_view(vm, i);
+        } else if (vm->r[i].kind == VR_DEVICE) {
+            unmap_view(vm, vm->r[i].base, (u32)(vm->r[i].size / PAGE)); /* device frames are not ours */
         }
     }
     vm->count = 0;

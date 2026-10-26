@@ -238,3 +238,37 @@ metadata mutants. It then drives the production syscall layer with the disk
 as a RAM block device, including allocation failure at every step of
 IMAGE_CREATE, IMAGE_MAP and PROCESS_CREATE_IMAGE with exact frame
 accounting. The NVMe driver itself is exercised only under QEMU.
+
+## M8 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. After `M7_OK` the
+kernel starts `TweakOS/System/init` from the data volume. `scripts/qemu.sh`
+now runs QEMU with a monitor socket, and `scripts/qemu-drive.py` types into
+the session through QEMU's PS/2 keyboard (`sendkey`), waits for each
+command's output on the serial mirror, takes a screenshot
+(`build/screen.png`), checks that it shows console text, and quits. The
+runner requires every M0–M7 marker unchanged, then the markers below, and no
+`panic:`, `init: self-test FAILED` or failed drive step. The banner is now
+`TweakKernel 0.8.0-m8`. The default QEMU timeout is now 120 s.
+
+| Marker | Evidence |
+|---|---|
+| `ps2: keyboard on irq1` | Kernel: i8042 configured (set 1 translation, IRQ1 unmasked) |
+| `native: starting init` | Kernel: init loaded as a static PIE from the FAT32 volume |
+| `init: TweakOS Native ...` | init (Rust, `tweak-rt`) read its arguments and environment from the startup block and listed the volumes |
+| `init: hello| ...argv[1] = world` / `init: pipe ok` | init spawned `hello` with arguments, environment and a pipe as stdout, read its output to EOF and its exit code (2) |
+| `init: session started` / `tsh: display ...` / `tsh: ready` | The session shell mapped the framebuffer and opened the keyboard |
+| `tsh| ...` lines driven by keystrokes | `vols`; `ls` and `cat` on a quoted path with spaces; `hello one two` (native program, output through a pipe, `[exit 3]`); `cd`/`pwd` with an 8.3 alias; `run "Hello World.exe"` (`[exit 119]`) and `run imports.exe` through `tkldr.dll` (`[exit 120]`); an unknown program reported as not found; `echo` |
+| screenshot | At least 2000 pixels in the console text colour and more than half the screen in its background colour |
+
+Host evidence: `tests/test_m8.c` (412 checks, also under the sanitizers)
+runs the ELF loader on the three native binaries and the embedded ELF
+programs (relocated at two bases: every changed word differs by exactly the
+base delta), 15 malformed-header cases, dynamic-section and relocation
+damage, and 20 000 random mutants; the PS/2 decoder; and, through the
+production syscall layer, spawn (startup block contents, read-only mapping,
+handle inheritance with narrowed rights, empty slots, every validation
+error, ELF from a RAM file, a 32-bit ELF as NOTSUP, allocation failure at
+every step with exact frame accounting), pipes (wrap-around, partial writes,
+EOF, broken pipe, rights, pool exhaustion, a blocked reader woken by another
+process), keyboard events and modifiers, and display ownership and release.

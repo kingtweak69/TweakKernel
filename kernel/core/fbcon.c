@@ -9,12 +9,14 @@ static u32 g_rows;
 static u32 g_cx;
 static u32 g_cy;
 static volatile u32 *g_pix;
+static int g_suspended; /* M8: a user process owns the display */
 
 static u32 encode(u32 rgb) {
     u32 r = (rgb >> 16) & 0xFF;
     u32 g = (rgb >> 8) & 0xFF;
     u32 b = rgb & 0xFF;
-    if (g_fb.format == TWEAK_FB_BGR) {
+    /* RGB byte order puts red in the low byte of the u32 (see bootinfo.h). */
+    if (g_fb.format == TWEAK_FB_RGB) {
         return (b << 16) | (g << 8) | r;
     }
     return rgb;
@@ -96,7 +98,7 @@ void fbcon_use_hhdm(u64 hhdm_base) {
 }
 
 void fbcon_putc(char c) {
-    if (!g_fb_ok) {
+    if (!g_fb_ok || g_suspended) {
         return;
     }
     u32 fg = encode(0xE6C36A);
@@ -124,4 +126,13 @@ void fbcon_putc(char c) {
 
 int fbcon_ready(void) {
     return g_fb_ok;
+}
+
+void fbcon_suspend(int on) {
+    g_suspended = on != 0;
+    if (!g_suspended && g_fb_ok) {
+        fill_rect(0, 0, g_fb.width, g_fb.height, encode(0x10110E));
+        g_cx = 0;
+        g_cy = 0;
+    }
 }

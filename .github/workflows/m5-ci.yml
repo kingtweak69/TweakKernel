@@ -42,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      QEMU_TIMEOUT: "90"
+      QEMU_TIMEOUT: "180"
     steps:
       - uses: actions/checkout@v4
       - name: Install UEFI/QEMU dependencies

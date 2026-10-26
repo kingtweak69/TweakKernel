@@ -1,12 +1,13 @@
 #!/bin/sh
-# Boot the TweakKernel disk image under QEMU and require the M0-M7 serial proof.
+# Boot the TweakKernel disk image under QEMU, drive the native session, and
+# require the M0-M8 serial proof.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
 DATA="$BUILD/data.img"
 LOG="$BUILD/serial.log"
-TIMEOUT="${QEMU_TIMEOUT:-45}"
+TIMEOUT="${QEMU_TIMEOUT:-120}"
 
 if [ ! -f "$IMG" ] || [ ! -f "$DATA" ]; then
     echo "missing $IMG or $DATA; run make first" >&2
@@ -56,7 +57,8 @@ case "$QEMU_BIN" in
         ;;
 esac
 
-rm -f "$LOG" "$BUILD/debugcon.log"
+MON="$BUILD/qemu-monitor.sock"
+rm -f "$LOG" "$BUILD/debugcon.log" "$MON" "$BUILD/screen.ppm" "$BUILD/screen.png"
 set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
     -machine q35 \
@@ -76,7 +78,13 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -drive id=data,if=none,format=raw,readonly=on,file="$DATA" \
     -device nvme,serial=tweakm7,drive=data \
     -serial file:"$LOG" \
-    -debugcon file:"$BUILD/debugcon.log"
+    -debugcon file:"$BUILD/debugcon.log" \
+    -monitor unix:"$MON",server,nowait &
+QEMU_PID=$!
+# M8: type into the native session once it is up, screenshot, then quit.
+python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG" "$BUILD" "$TIMEOUT"
+DRIVE_RC=$?
+wait "$QEMU_PID"
 QEMU_RC=$?
 set -e
 
@@ -88,7 +96,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.7.0-m7" \
+    "TweakKernel 0.8.0-m8" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -174,20 +182,38 @@ for needle in \
     "status=120 name=imports.exe" \
     "m7: imports via loader" \
     "m7: accounting procs=0 threads=0 objects=0 section-pages=0" \
-    "M7_OK TweakKernel 0.7.0-m7"
+    "M7_OK TweakKernel 0.7.0-m7" \
+    "ps2: keyboard on irq1" \
+    "native: starting init" \
+    "init: TweakOS Native" \
+    "init: hello| hello from native TweakOS" \
+    "init: hello|   argv[1] = world" \
+    "init: pipe ok" \
+    "init: self-test ok" \
+    "init: session started" \
+    "tsh: display " \
+    "tsh: ready" \
+    "tsh| hello from native TweakOS" \
+    "tsh|   argv[2] = two" \
+    "tsh| [exit 3]" \
+    "pe: hello from a windows exe" \
+    "tsh| [exit 119]" \
+    "tsh| [exit 120]" \
+    "tsh| TweakOS Native session ok"
 do
-    if ! grep -q "$needle" "$LOG"; then
+    if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
 if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m7: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
-    grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
+    grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG" || grep -q "panic: " "$LOG" ||
+    grep -q "init: self-test FAILED" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
 fi
 first_line() {
-    grep -n -m 1 "$1" "$LOG" | cut -d: -f1
+    grep -nF -m 1 "$1" "$LOG" | cut -d: -f1
 }
 ok_line=$(first_line "M1_OK TweakKernel 0.3.0-m2")
 if [ -n "$ok_line" ]; then
@@ -304,6 +330,10 @@ if [ -n "$m7_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+if [ "$DRIVE_RC" -ne 0 ]; then
+    echo "native session drive failed" >&2
+    fail=1
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -313,5 +343,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M7 acceptance passed (QEMU status $QEMU_RC)"
+echo "M8 acceptance passed (QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

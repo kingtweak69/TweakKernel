@@ -24,6 +24,9 @@ enum {
     TWEAK_RESERVE_FRAMEBUFFER = 4
 };
 
+/* Byte order in memory, as UEFI's GOP reports it: RGB stores red in the
+ * lowest byte (a little-endian u32 pixel reads 0x00BBGGRR); BGR stores blue
+ * there (the pixel reads 0x00RRGGBB). */
 enum {
     TWEAK_FB_RGB = 0,
     TWEAK_FB_BGR = 1,

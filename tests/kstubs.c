@@ -138,6 +138,10 @@ u32 tweak_cpu_count(void) { return 1; }
 u64 timer_ticks(void) { return sim_ticks; }
 
 void fbcon_use_hhdm(u64 hhdm) { (void)hhdm; }
+void fbcon_suspend(int on) {
+    (void)on;
+}
+
 
 void console_write(const char *s, u64 n) {
     if (!sim_quiet) fwrite(s, 1, n, stdout);

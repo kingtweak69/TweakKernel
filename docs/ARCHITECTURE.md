@@ -809,3 +809,70 @@ at IMAGE_CREATE and copied completely at IMAGE_MAP); no copy-on-write or
 shared image pages; no per-file access control; no 32-bit (WoW64) images;
 no import, TLS, SEH or .NET processing in the kernel; NVMe polled with a
 queue depth of one.
+
+## M8: TweakOS Native bring-up
+
+Version `0.8.0-m8`. M8 is the first time TweakOS userland runs on
+TweakKernel: after the boot checks the kernel starts a native `init`, which
+starts a session shell on the framebuffer with the keyboard. It adds four
+kernel facilities and a Rust userland in `native/`.
+
+### Kernel
+
+```text
+kernel/core/elfexe.c        static ELF64 executables (ET_EXEC, static PIE)
+kernel/core/process.c       proc_create_elf, startup block (args, env, handles)
+kernel/core/pipe.c          pipes with two waitable ends
+kernel/core/input.c         keyboard event queue (HID usages)
+kernel/platform/pc/ps2.c    i8042 keyboard on IRQ1 (+ ps2_set1.c decoder)
+kernel/core/display.c       framebuffer ownership (VR_DEVICE mapping)
+kernel/core/native.c        starts TweakOS/System/init after the checks
+```
+
+Native programs and PE images share one mapping path
+(`vm_place_image` + `vm_install_image`): choose a 64 KiB-aligned base, fill
+private frames, relocate, then map each page with its own protection as one
+`VR_IMAGE` region. The kernel never interprets dynamic linking: a native
+executable is one static image, as rustc's `x86_64-unknown-none` produces.
+
+Handles are how a process gets anything: a child receives only what its
+parent passes in `TweakSpawn.handles` (stdin/stdout/stderr by convention),
+never an ambient console. The keyboard and display are the exceptions for
+now: any process may open them, and the display has a single owner. That
+is acceptable while init and the session are the only programs that use
+them; a session-scoped capability for both is the next step once there is
+more than one session.
+
+The kernel console yields the framebuffer to its owner and keeps logging to
+serial. The UEFI GOP byte-order naming was wrong in `fbcon.c` (RGB means red
+in the low byte); M8 fixes both the console and the user-visible format.
+
+### Userland (`native/`)
+
+A Cargo workspace for `x86_64-unknown-none`, pinned to Rust 1.95.0:
+
+- **`tweak-rt`**: the native runtime. Entry (`entry!`), a heap over one
+  1 GiB reservation committed in 1 MiB steps, raw syscalls, errors, owned
+  handles, waits, files and directories, `Command`/`Child` for native
+  programs, `Image` for Windows executables, pipes, stdout/stderr through
+  inherited handles (falling back to the serial log), the keyboard with a US
+  layout, and the framebuffer. It is TweakKernel's own ABI, not POSIX.
+- **`init`**: lists volumes, runs a spawn/pipe/exit-code self-test with
+  `hello`, then starts `tsh` and restarts it (three attempts).
+- **`tsh`**: the bring-up session. A 160×50 text console (8×16 cells from
+  the kernel's public-domain 8×8 font), line editing, quoting, and commands
+  for volumes, directories, files and running native or Windows programs.
+  Every console line is mirrored to serial as `tsh| ...` for headless tests.
+- **`hello`**: prints its arguments and environment; exits with argc.
+
+`make` builds the workspace and places the binaries in the FAT32 volume at
+`TweakOS/System/` (with `tkldr.dll` for Windows programs with imports).
+
+### Gaps that remain before TweakOS Native is usable
+
+The root is still the FAT32 volume and read-only; the chosen native root
+filesystem, TweakFS, is the next milestone (with writes, so packages and
+settings can persist). After that: TweakShell's portable crates behind a
+TweakKernel backend in place of `tsh`'s console; a TweakPkg core on
+`tweak-rt`; per-session capabilities for the keyboard and display; a USB
+keyboard (xHCI) for real hardware; and SMP.

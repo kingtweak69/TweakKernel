@@ -543,3 +543,74 @@ typedef struct { u32 size, version; u64 image_base, image_size,   /* IMAGE_QUERY
   and `rdx` = loader base (also `rdi`/`rsi`). The kernel never builds a PEB or
   TEB; that is the loader's job. The child is linked to the caller like a
   `SPAWN` child and counts toward the same process and thread limits.
+
+## M8 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M8 appends calls 79–86; 0–78 keep their
+numbers and contracts. `ABI_INFO(1)` returns 87, and `ABI_INFO(2)` adds
+`SPAWN (1<<22)`, `PIPE (1<<23)`, `INPUT (1<<24)` and `DISPLAY (1<<25)`.
+New handle types: PIPE 12 (either end), INPUT 13. `VM_QUERY` reports the
+mapped framebuffer as type `DEVICE (5)`.
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 79 | `PROCESS_SPAWN` | executable file (READ), `TweakSpawn` pointer, size (≥ 160) | process handle (WAIT, QUERY, MANAGE) |
+| 80 | `PIPE_CREATE` | pointer to `i64[2]` | 0; writes {read end (READ, WAIT, QUERY), write end (WRITE, WAIT, QUERY)} |
+| 81 | `PIPE_READ` | read end (READ), buffer, length | bytes; 0 at EOF (empty and no writer); AGAIN when empty |
+| 82 | `PIPE_WRITE` | write end (WRITE), buffer, length | bytes written (may be partial); AGAIN when full; STATE when no reader is left |
+| 83 | `INPUT_OPEN` | device (0 = keyboard) | input handle (READ, WAIT); NOENT for other devices |
+| 84 | `INPUT_READ` | input (READ), buffer, max events (1..256) | events copied (0 when none are pending) |
+| 85 | `DISPLAY_INFO` | buffer, size (≥ 32) | 0; writes `TweakDisplayInfo`; NOENT without a framebuffer |
+| 86 | `DISPLAY_MAP` | flags (0) | base of the framebuffer mapped RW+NX; STATE while another process owns it |
+
+### Structures
+
+```c
+typedef struct { u32 size, version, flags, nhandles;      /* PROCESS_SPAWN request, 160 bytes */
+    u64 args, args_len, env, env_len;                       /* NUL-terminated strings back to back */
+    i64 handles[8]; u32 rights[8]; char name[16]; } TweakSpawn;
+
+typedef struct { u32 size, version; u64 pid, image_base, image_size, stack_base, stack_size;
+    u32 argc, envc; u64 argv, envp;                         /* startup block, 176 bytes, read-only */
+    u32 nhandles, flags; i64 handles[8]; u64 reserved[4]; } TweakStartup;
+
+typedef struct { u16 usage; u8 pressed, mods; u32 time; } TweakKeyEvent;   /* 8 bytes */
+    /* usage: USB HID keyboard page; mods: 1 shift, 2 ctrl, 4 alt, 8 gui, 16 caps lock */
+
+typedef struct { u32 size, version, width, height, pitch, format; u64 bytes; } TweakDisplayInfo;
+    /* format 1: a u32 pixel is 0x00RRGGBB; 2: 0x00BBGGRR */
+```
+
+### Contracts
+
+* **Executables.** `PROCESS_SPAWN` loads a static ELF64 for x86-64 from any
+  file: `ET_EXEC` at its link addresses, or a static PIE (`ET_DYN`) relocated
+  to the lowest free 64 KiB-aligned base at or above `0x10000000` using its
+  `R_X86_64_RELATIVE` relocations. It refuses an interpreter, `DT_NEEDED`,
+  PLT or `DT_REL`/`DT_RELR` relocations, `PT_TLS`, other machines or classes
+  (NOTSUP), and W+X, misaligned or page-sharing segments and images over
+  256 MiB (INVAL). Pages get their segment's protection; the region is
+  `VR_IMAGE` like a PE mapping.
+* **Startup.** The child gets a 1 MiB committed stack and one thread at the
+  entry point with System V entry state: RSP ≡ 8 (mod 16) over a null return
+  address, `rdi` = the read-only `TweakStartup`. `argv`/`envp` point at
+  NUL-terminated strings inside the same block. At most 256 arguments and
+  256 environment strings, 60 KiB of strings in total; each block must end
+  with its NUL.
+* **Inherited handles.** `handles[i]` is duplicated into the child with
+  `rights[i]` (0 = the same rights; wider is PERM); 0 leaves slot `i` empty
+  (the child sees 0). By convention slots 0, 1 and 2 are stdin, stdout and
+  stderr. Every handle is validated before the process is created.
+* **Pipes.** 16 KiB ring, 32 pipes. Calls never block; wait on the end
+  (`WAIT_ONE`/`WAIT_MULTIPLE`) and retry. The read end is signaled while
+  data is buffered or no writer is left; the write end while space is free or
+  no reader is left. Closing the last handle to an end wakes the other one.
+* **Keyboard.** One queue of 256 events shared by every input handle, fed by
+  the PS/2 driver (IRQ1). When the queue is full the newest event is
+  dropped.
+* **Display.** One owner at a time. The first `DISPLAY_MAP` takes the
+  framebuffer and stops the kernel console from drawing on it; the owner's
+  death releases it (the console redraws). The mapping is never freed as
+  memory and no `VM_*` call applies to it.

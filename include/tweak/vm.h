@@ -35,7 +35,10 @@
  * IMAGE_MAP. Its frames belong to the process like VR_PRIVATE frames (freed
  * by teardown), VM_PROTECT works on it (so a loader can make the IAT
  * writable and back), and only IMAGE_UNMAP releases it. */
-enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3, VR_IMAGE = 4 };
+/* VR_DEVICE (M8): device memory (the framebuffer) mapped RW+NX. Its frames
+ * are never the process's: teardown unmaps them without freeing, and no
+ * VM_* call applies. */
+enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3, VR_IMAGE = 4, VR_DEVICE = 5 };
 
 typedef struct Section {
     KObject obj;
@@ -99,5 +102,18 @@ Section *section_create_pe(PeImage *pe, int *err);
  * nonzero base must be 64 KiB aligned. Pages get their section protection. */
 int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out);
 int vm_unmap_image(VmSpace *vm, u64 base);
+/* M8 building blocks shared by PE images and native ELF executables.
+ * vm_place_image chooses a 64 KiB-aligned base: base if nonzero, else pref
+ * if free, else (when relocatable) the lowest free range. vm_install_image
+ * maps frames[i] (0 = leave unmapped) with prot[i] as one VR_IMAGE region
+ * and takes ownership of every frame, freeing them all on failure. */
+typedef struct {
+    u64 *frames;
+    u64 pages;
+} VmFrames;
+int vm_place_image(VmSpace *vm, u64 pref, u64 size, int relocatable, u64 base, u64 *out);
+int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot);
+u8 *vm_frame_page(void *ctx, u64 index); /* PePageFn over a VmFrames */
+int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out);
 u32 section_live_count(void);
 u64 section_live_pages(void);

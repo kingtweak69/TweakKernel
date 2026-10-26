@@ -15,6 +15,9 @@
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
 #include "kernel/drivers/nvme.h"
+#include "kernel/platform/pc/ps2.h"
+#include "tweak/display.h"
+#include "tweak/input.h"
 #include "tweak/volume.h"
 #include "tweak_build.h"
 
@@ -157,5 +160,11 @@ void kmain(TweakHandoff *handoff) {
         vols += volume_scan(blk_get(i), i);
     }
     klog("storage: nvme=%u disks=%u volumes=%u\n", ctrls, blk_count(), vols);
+    /* M8: keyboard and display for the native session. */
+    input_init();
+    if (ps2_init() != 0) {
+        klog("ps2: no controller\n");
+    }
+    display_init(&handoff->fb);
     process_enter();
 }

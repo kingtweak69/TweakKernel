@@ -52,11 +52,18 @@ KERNEL_SRCS := \
 	kernel/core/part.c \
 	kernel/core/volume.c \
 	kernel/core/image.c \
+	kernel/core/elfexe.c \
+	kernel/core/pipe.c \
+	kernel/core/input.c \
+	kernel/core/display.c \
+	kernel/core/native.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
 	kernel/platform/pc/pit.c \
 	kernel/platform/pc/pci.c \
+	kernel/platform/pc/ps2.c \
+	kernel/platform/pc/ps2_set1.c \
 	kernel/drivers/nvme.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
@@ -176,12 +183,32 @@ $(PE_DIR)/old32.exe: $(PE_DIR)/old32.obj
 	$(PE_LINK) /nologo /nodefaultlib /machine:x86 /entry:mainCRTStartup /subsystem:console /out:$@ $<
 
 PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
-$(BUILD)/data.img: $(PE_IMAGES) scripts/mkdata.py
+
+# M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
+# cargo picks the pinned toolchain from native/rust-toolchain.toml.
+CARGO := cargo
+NATIVE_BINS := init tsh hello
+NATIVE_OUT := $(BUILD)/native
+NATIVE_SRCS := $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
+	kernel/font/font8x8_basic.h
+$(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
+	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target
+	@mkdir -p $(NATIVE_OUT)
+	for b in $(NATIVE_BINS); do cp $(BUILD)/native-target/x86_64-unknown-none/release/$$b $(NATIVE_OUT)/$$b; done
+	touch $@
+.PHONY: native
+native: $(NATIVE_OUT)/.built
+
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
 		"1:/Games/Tweak Test/tkldr.dll=$(PE_DIR)/tkldr.dll" \
-		"1:/Games/Legacy/old32.exe=$(PE_DIR)/old32.exe"
+		"1:/Games/Legacy/old32.exe=$(PE_DIR)/old32.exe" \
+		"1:/TweakOS/System/init=$(NATIVE_OUT)/init" \
+		"1:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
+		"1:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"1:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll"
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
@@ -218,7 +245,8 @@ test: test-m3
 
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
-	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -247,7 +275,8 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
-	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -265,7 +294,8 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
-	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -281,3 +311,17 @@ test-sanitize: test-sanitize-m7
 test-sanitize-m7: $(BUILD)/user_blobs.c $(BUILD)/data.img
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m7-host $(M7_HOST_SRCS)
 	$(BUILD)/san-m7-host $(M7_TEST_ARGS)
+
+M8_HOST_SRCS := $(subst tests/test_m7.c,tests/test_m8.c,$(M7_HOST_SRCS)) kernel/platform/pc/ps2_set1.c
+M8_TEST_ARGS := $(BUILD)/data.img $(NATIVE_OUT)/hello $(NATIVE_OUT)/init $(NATIVE_OUT)/tsh $(BUILD)/user/m4child.elf
+$(BUILD)/m8-host-tests: $(M8_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M8_HOST_SRCS)
+.PHONY: test-m8
+test-m8: $(BUILD)/m8-host-tests $(BUILD)/data.img
+	$(BUILD)/m8-host-tests $(M8_TEST_ARGS)
+test: test-m8
+test-sanitize: test-sanitize-m8
+.PHONY: test-sanitize-m8
+test-sanitize-m8: $(BUILD)/user_blobs.c $(BUILD)/data.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m8-host $(M8_HOST_SRCS)
+	$(BUILD)/san-m8-host $(M8_TEST_ARGS)

@@ -1,0 +1,25 @@
+# TweakOS Native userland for TweakKernel: the runtime and the first native
+# programs. Everything here is no_std and builds for x86_64-unknown-none as
+# static PIE executables, which TweakKernel's PROCESS_SPAWN loads.
+[workspace]
+resolver = "3"
+members = ["tweak-rt", "init", "tsh", "hello"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "LicenseRef-TweakOS-Proprietary"
+publish = false
+
+[workspace.dependencies]
+tweak-rt = { path = "tweak-rt" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false

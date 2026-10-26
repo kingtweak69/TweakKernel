@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Drive the TweakOS Native session in a running QEMU.
+
+Waits for `tsh: ready` on the serial log, types each command through the
+QEMU monitor (`sendkey`, which reaches the guest's PS/2 keyboard), waits for
+the command's expected output on the serial mirror (`tsh| ...`), takes a
+screenshot of the framebuffer (build/screen.ppm and build/screen.png), checks
+that the screen shows console text, and quits QEMU.
+
+usage: qemu-drive.py MONITOR_SOCKET SERIAL_LOG OUT_DIR TIMEOUT_SECONDS
+Exit status 0 when every step passed.
+"""
+
+import socket
+import struct
+import sys
+import time
+import zlib
+
+# (command typed, text that must then appear in the serial log)
+SCRIPT = [
+    ("vols", "tsh| 0:  fat32  TWEAKGAMES"),
+    ('ls "/games/tweak test"', "Hello World.exe"),
+    ('cat "/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
+    ("hello one two", "tsh| [exit 3]"),
+    ("cd /games/tweakt~1", None),
+    ("pwd", "tsh| 0:/games/tweakt~1"),
+    ('run "Hello World.exe"', "tsh| [exit 119]"),
+    ("run imports.exe", "tsh| [exit 120]"),
+    ("cd /", None),
+    ("nosuchprogram", "tsh| 0:/TweakOS/System/nosuchprogram: not found"),
+    ("echo TweakOS Native session ok", "tsh| TweakOS Native session ok"),
+]
+
+KEYS = {
+    " ": "spc", "\n": "ret", "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
+    ".": "dot", ",": "comma", ";": "semicolon", "'": "apostrophe", "`": "grave_accent",
+    "[": "bracket_left", "]": "bracket_right",
+}
+SHIFTED = {
+    ":": "semicolon", "_": "minus", "+": "equal", "?": "slash", "|": "backslash", ">": "dot",
+    "<": "comma", '"': "apostrophe", "~": "grave_accent", "!": "1", "@": "2", "#": "3",
+    "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0", "{": "bracket_left",
+    "}": "bracket_right",
+}
+
+
+def keyname(ch: str) -> str:
+    if ch.isdigit() or ("a" <= ch <= "z"):
+        return ch
+    if "A" <= ch <= "Z":
+        return "shift-" + ch.lower()
+    if ch in KEYS:
+        return KEYS[ch]
+    if ch in SHIFTED:
+        return "shift-" + SHIFTED[ch]
+    raise SystemExit(f"no key for {ch!r}")
+
+
+class Monitor:
+    def __init__(self, path: str, deadline: float) -> None:
+        while True:
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(path)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise SystemExit("monitor socket never appeared")
+                time.sleep(0.2)
+        self.s.settimeout(5)
+        self._drain()
+
+    def _drain(self) -> str:
+        out = b""
+        try:
+            while True:
+                chunk = self.s.recv(65536)
+                if not chunk:
+                    break
+                out += chunk
+                if out.endswith(b"(qemu) "):
+                    break
+        except socket.timeout:
+            pass
+        return out.decode("utf-8", "replace")
+
+    def cmd(self, line: str) -> str:
+        self.s.sendall(line.encode() + b"\n")
+        return self._drain()
+
+
+def log_text(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def wait_for(path: str, needle: str, deadline: float, start: int = 0) -> int:
+    while time.time() < deadline:
+        text = log_text(path)
+        i = text.find(needle, start)
+        if i >= 0:
+            return i + len(needle)
+        time.sleep(0.2)
+    return -1
+
+
+def read_ppm(path: str):
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    if parts[0] != b"P6":
+        raise SystemExit("screendump is not P6")
+    w, h, maxv = int(parts[1]), int(parts[2]), int(parts[3])
+    pix = parts[4]
+    if maxv != 255 or len(pix) < w * h * 3:
+        raise SystemExit("unexpected screendump format")
+    return w, h, pix[: w * h * 3]
+
+
+def write_png(path: str, w: int, h: int, rgb: bytes) -> None:
+    raw = b"".join(b"\0" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    open(path, "wb").write(png)
+
+
+def main() -> int:
+    mon_path, log_path, out_dir, timeout = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+    deadline = time.time() + timeout
+    mon = Monitor(mon_path, deadline)
+    pos = wait_for(log_path, "tsh: ready", deadline)
+    if pos < 0:
+        print("drive: the session never became ready", file=sys.stderr)
+        mon.cmd("quit")
+        return 1
+    print(f"drive: session ready after {timeout - (deadline - time.time()):.1f}s")
+    ok = True
+    for command, expect in SCRIPT:
+        for ch in command + "\n":
+            mon.cmd("sendkey " + keyname(ch))
+            time.sleep(0.03)
+        if expect is None:
+            time.sleep(0.5)
+            continue
+        step_deadline = min(deadline, time.time() + 30)
+        end = wait_for(log_path, expect, step_deadline, pos)
+        if end < 0:
+            print(f"drive: '{command}' did not produce '{expect}'", file=sys.stderr)
+            ok = False
+            break
+        pos = end
+        print(f"drive: ok  {command!r}")
+    time.sleep(0.5)
+    ppm = f"{out_dir}/screen.ppm"
+    mon.cmd(f"screendump {ppm}")
+    time.sleep(1)
+    try:
+        w, h, pix = read_ppm(ppm)
+        write_png(f"{out_dir}/screen.png", w, h, pix)
+        # Console text is drawn in the foreground colour 0xE6E1D6 on 0x14161A.
+        fg = sum(1 for i in range(0, len(pix), 3) if pix[i:i + 3] == b"\xe6\xe1\xd6")
+        bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] == b"\x14\x16\x1a") * 7
+        print(f"drive: screenshot {w}x{h}: {fg} text pixels, ~{bg} background pixels")
+        if fg < 2000 or bg < (w * h) // 2:
+            print("drive: the screen does not show the console", file=sys.stderr)
+            ok = False
+    except (OSError, SystemExit) as e:
+        print(f"drive: screenshot failed: {e}", file=sys.stderr)
+        ok = False
+    mon.cmd("quit")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

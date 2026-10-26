@@ -99,7 +99,16 @@
 #define TWEAK_SYS_IMAGE_MAP 76u
 #define TWEAK_SYS_IMAGE_UNMAP 77u
 #define TWEAK_SYS_PROCESS_CREATE_IMAGE 78u
-#define TWEAK_SYS_COUNT 79u
+/* M8: native TweakOS processes, pipes, keyboard, display (still ABI 2). */
+#define TWEAK_SYS_PROCESS_SPAWN 79u
+#define TWEAK_SYS_PIPE_CREATE 80u
+#define TWEAK_SYS_PIPE_READ 81u
+#define TWEAK_SYS_PIPE_WRITE 82u
+#define TWEAK_SYS_INPUT_OPEN 83u
+#define TWEAK_SYS_INPUT_READ 84u
+#define TWEAK_SYS_DISPLAY_INFO 85u
+#define TWEAK_SYS_DISPLAY_MAP 86u
+#define TWEAK_SYS_COUNT 87u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -151,6 +160,10 @@
 #define TWEAK_FEATURE_COMPLETION (1u << 19)
 #define TWEAK_FEATURE_STORAGE (1u << 20)  /* M7: volumes, FS_OPEN, FS_READDIR */
 #define TWEAK_FEATURE_PE_IMAGE (1u << 21) /* M7: IMAGE_*, PROCESS_CREATE_IMAGE */
+#define TWEAK_FEATURE_SPAWN (1u << 22)    /* M8: PROCESS_SPAWN of native ELF files */
+#define TWEAK_FEATURE_PIPE (1u << 23)     /* M8: PIPE_* */
+#define TWEAK_FEATURE_INPUT (1u << 24)    /* M8: INPUT_* (keyboard) */
+#define TWEAK_FEATURE_DISPLAY (1u << 25)  /* M8: DISPLAY_* (framebuffer) */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -197,6 +210,7 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 #define TWEAK_VM_TYPE_PRIVATE 2u
 #define TWEAK_VM_TYPE_SECTION 3u
 #define TWEAK_VM_TYPE_IMAGE 4u /* M7: private copy of a PE image (IMAGE_MAP) */
+#define TWEAK_VM_TYPE_DEVICE 5u /* M8: device memory (DISPLAY_MAP) */
 typedef struct {
     u64 base;
     u64 size;
@@ -383,5 +397,85 @@ typedef struct {
     u32 reserved;
 } TweakImageInfo;
 _Static_assert(sizeof(TweakImageInfo) == 64, "TweakImageInfo v1 is 64 bytes");
+
+/* ---- M8 ---- */
+
+/* PROCESS_SPAWN request, version 1. args/env are blocks of NUL-terminated
+ * strings back to back. handles[i] is a caller handle duplicated into the
+ * child with rights[i] (0 = the same rights; never wider). */
+#define TWEAK_SPAWN_VERSION 1u
+#define TWEAK_SPAWN_HANDLES 8u
+#define TWEAK_SPAWN_STRINGS_MAX (60u << 10)
+#define TWEAK_SPAWN_ARGS_MAX 256u
+typedef struct {
+    u32 size;
+    u32 version;
+    u32 flags;
+    u32 nhandles;
+    u64 args;
+    u64 args_len;
+    u64 env;
+    u64 env_len;
+    i64 handles[TWEAK_SPAWN_HANDLES];
+    u32 rights[TWEAK_SPAWN_HANDLES];
+    char name[16];
+} TweakSpawn;
+_Static_assert(sizeof(TweakSpawn) == 160, "TweakSpawn v1 is 160 bytes");
+
+/* Startup block, version 1, read-only in the child; its address is in rdi
+ * at the entry point (System V: the first argument). Pointers are child
+ * addresses. handles[i] is the child's id for TweakSpawn.handles[i]. */
+#define TWEAK_STARTUP_VERSION 1u
+typedef struct {
+    u32 size;
+    u32 version;
+    u64 pid;
+    u64 image_base;
+    u64 image_size;
+    u64 stack_base;
+    u64 stack_size;
+    u32 argc;
+    u32 envc;
+    u64 argv;
+    u64 envp;
+    u32 nhandles;
+    u32 flags;
+    i64 handles[TWEAK_SPAWN_HANDLES];
+    u64 reserved[4];
+} TweakStartup;
+_Static_assert(sizeof(TweakStartup) == 176, "TweakStartup v1 is 176 bytes");
+#define TWEAK_NATIVE_STACK (1ULL << 20)
+
+/* Pipes: PIPE_CREATE writes {read end, write end}. */
+#define TWEAK_PIPE_BYTES (16u << 10)
+
+/* Keyboard events (INPUT_READ), 8 bytes. usage is a USB HID keyboard usage
+ * (page 7); mods is the modifier state after this event. */
+#define TWEAK_MOD_SHIFT 1u
+#define TWEAK_MOD_CTRL 2u
+#define TWEAK_MOD_ALT 4u
+#define TWEAK_MOD_GUI 8u
+#define TWEAK_MOD_CAPS 16u
+typedef struct {
+    u16 usage;
+    u8 pressed;
+    u8 mods;
+    u32 time;   /* tick of the event */
+} TweakKeyEvent;
+_Static_assert(sizeof(TweakKeyEvent) == 8, "TweakKeyEvent v1 is 8 bytes");
+
+/* DISPLAY_INFO, 32 bytes. format: 1 = a u32 pixel is 0x00RRGGBB,
+ * 2 = it is 0x00BBGGRR. */
+#define TWEAK_DISPLAY_VERSION 1u
+typedef struct {
+    u32 size;
+    u32 version;
+    u32 width;
+    u32 height;
+    u32 pitch;   /* bytes per scanline */
+    u32 format;
+    u64 bytes;
+} TweakDisplayInfo;
+_Static_assert(sizeof(TweakDisplayInfo) == 32, "TweakDisplayInfo v1 is 32 bytes");
 
 int tweak_syscall_supported(u64 id);

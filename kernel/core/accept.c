@@ -8,6 +8,7 @@
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
+#include "tweak/native.h"
 #include "tweak/volume.h"
 
 /* Acceptance harness. Frozen marker strings below are historical evidence
@@ -263,6 +264,9 @@ int accept_idle(void) {
             klog("m7: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M7_OK TweakKernel 0.7.0-m7\n");
+            if (native_boot() == 0) {
+                return 1;
+            }
         } else {
             klog("m7: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
                  threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m7_pages);

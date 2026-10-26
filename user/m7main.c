@@ -20,7 +20,7 @@ static long open0(const char *path) {
 
 static void test_volumes(void) {
     CHECK(tweak_abi_info(0) == 2);
-    CHECK(tweak_abi_info(1) == 79);
+    CHECK(tweak_abi_info(1) >= 79); /* later milestones append calls */
     long feat = tweak_abi_info(2);
     CHECK((feat & TWEAK_FEATURE_STORAGE) && (feat & TWEAK_FEATURE_PE_IMAGE));
     TweakVolumeInfo v;
@@ -124,8 +124,10 @@ static void test_directories(void) {
     /* The FAT32 root: label skipped, Games first. */
     CHECK(tweak_fs_readdir(0, "", 0, 0, &e, sizeof(e)) == 1 && m7_streq(e.name, "Games") &&
           (e.attr & TWEAK_FATTR_DIRECTORY));
-    CHECK(tweak_fs_readdir(0, "", 0, 1, &e, sizeof(e)) == 1 && m7_streq(e.name, "SHORT.TXT"));
-    CHECK(tweak_fs_readdir(0, "", 0, 2, &e, sizeof(e)) == 0);
+    /* M8 adds the TweakOS system directory before the fixtures. */
+    CHECK(tweak_fs_readdir(0, "", 0, 1, &e, sizeof(e)) == 1 && m7_streq(e.name, "TweakOS"));
+    CHECK(tweak_fs_readdir(0, "", 0, 2, &e, sizeof(e)) == 1 && m7_streq(e.name, "SHORT.TXT"));
+    CHECK(tweak_fs_readdir(0, "", 0, 3, &e, sizeof(e)) == 0);
     const char *file = GAMES "Data/readme.txt";
     CHECK(tweak_fs_readdir(0, file, m4_len(file), 0, &e, sizeof(e)) == -TWEAK_ERR_INVAL);
     CHECK(tweak_fs_readdir(0, "Nope", 4, 0, &e, sizeof(e)) == -TWEAK_ERR_NOENT);

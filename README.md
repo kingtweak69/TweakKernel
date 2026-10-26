@@ -11,6 +11,9 @@ It reads NVMe disks (GPT, read-only FAT12/16/32 with long names) and starts
 processes directly from Windows PE32+ executables on them: the kernel maps
 and relocates the image, sets up the Windows x64 entry state, and can hand
 the new process to a user-mode loader image that resolves its imports.
+After its boot checks it starts TweakOS Native: a Rust `init` and a session
+shell on the framebuffer with the keyboard, built from `native/` on the
+`tweak-rt` runtime and loaded from disk as static ELF executables.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
 themselves provide Windows application compatibility.
@@ -27,14 +30,16 @@ on top of that.
 Host tools: a C11 compiler, binutils (`ld`, `objcopy` with either the
 `efi-app-x86_64` alias or the underlying `pei-x86-64` target), Python 3, and
 GNU make. The Windows test images need clang, lld (`lld-link`) and llvm
-(`llvm-dlltool`). QEMU and OVMF are required only to boot.
+(`llvm-dlltool`). The native userland needs rustup (`native/rust-toolchain.toml`
+pins Rust 1.95.0 with the `x86_64-unknown-none` target). QEMU and OVMF are
+required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-              # build/data.img  (NVMe data disk: FAT32 + FAT16, Windows test .exe/.dll)
+              # build/data.img  (NVMe data disk: FAT32 + FAT16, TweakOS/System, test .exe/.dll)
 make test     # host unit tests (production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
-make qemu     # boot under QEMU and require the serial proof
+make qemu     # boot under QEMU, type into the native session, require the serial proof
 make check    # test, then qemu
 make clean
 ```
@@ -52,7 +57,8 @@ On a Debian-like machine the packages are `build-essential`, `qemu-system-x86`,
 
 QEMU is q35, 512 MiB, one `qemu64` CPU, no NIC, std VGA, the disk on USB
 storage so OVMF can treat it as a removable ESP, and `build/data.img` as a
-read-only NVMe namespace. Serial is COM1
+read-only NVMe namespace. The runner types into the native session through
+QEMU's PS/2 keyboard and saves a screenshot to `build/screen.png`. Serial is COM1
 (`build/serial.log`). Port `0xE9` is mirrored to `build/debugcon.log`.
 
 Acceptance is a serial log that contains the boot jump, the version banner,
@@ -75,6 +81,7 @@ scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
 user/                 embedded ring-3 acceptance programs and the native ABI stubs
 user/pe/              Windows test programs (clang + lld-link) run from the data disk
+native/               TweakOS Native userland (Rust no_std): tweak-rt, init, tsh, hello
 docs/                 architecture, syscalls, acceptance, reports
 ```
 

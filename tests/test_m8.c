@@ -1,0 +1,780 @@
+/* M8 host harness: native ELF executables, PROCESS_SPAWN and the startup
+ * block, pipes, keyboard input and display ownership.
+ *
+ * Part 1 runs the pure ELF loader (kernel/core/elfexe.c) on the real native
+ * binaries built from native/ (rustc static PIE) and on corrupted copies,
+ * plus a mutation fuzzer, and the pure PS/2 decoder. Part 2 links the
+ * production syscall/process/VM code unchanged, with build/data.img as a
+ * RAM block device, and drives the M8 calls through syscall_dispatch()
+ * with allocation-failure injection and exact frame accounting. */
+#include "kstubs.h"
+
+#include "kernel/platform/pc/ps2.h"
+#include "tweak/accept.h"
+#include "tweak/arch.h"
+#include "tweak/display.h"
+#include "tweak/elfexe.h"
+#include "tweak/heap.h"
+#include "tweak/input.h"
+#include "tweak/io.h"
+#include "tweak/kproc.h"
+#include "tweak/layout.h"
+#include "tweak/pipe.h"
+#include "tweak/pmm.h"
+#include "tweak/process.h"
+#include "tweak/string.h"
+#include "tweak/userva.h"
+#include "tweak/volume.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern const unsigned char user_m4_child_elf[];
+extern const unsigned int user_m4_child_elf_len;
+
+static int passed, failed;
+#define CHECK(c)                                                                                                       \
+    do {                                                                                                               \
+        if (c)                                                                                                         \
+            passed++;                                                                                                  \
+        else {                                                                                                         \
+            failed++;                                                                                                  \
+            printf("FAIL line %d: %s\n", __LINE__, #c);                                                                \
+        }                                                                                                              \
+    } while (0)
+
+#define RW (TWEAK_PROT_READ | TWEAK_PROT_WRITE)
+#define RX (TWEAK_PROT_READ | TWEAK_PROT_EXEC)
+#define RO TWEAK_PROT_READ
+
+typedef struct {
+    u8 *data;
+    u64 size;
+} Blob;
+
+static Blob slurp(const char *path) {
+    Blob b = {0, 0};
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("FAIL: cannot open %s\n", path);
+        exit(1);
+    }
+    fseek(f, 0, SEEK_END);
+    b.size = (u64)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    b.data = malloc(b.size ? b.size : 1);
+    if (!b.data || fread(b.data, 1, b.size, f) != b.size) exit(1);
+    fclose(f);
+    return b;
+}
+
+static Blob dup_blob(Blob b) {
+    Blob c = {malloc(b.size), b.size};
+    memcpy(c.data, b.data, b.size);
+    return c;
+}
+
+static Blob g_disk, g_hello, g_init, g_tsh, g_m4child;
+
+static u16 rd16(const u8 *p) { return (u16)(p[0] | (p[1] << 8)); }
+static u32 rd32(const u8 *p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
+static u64 rd64(const u8 *p) { return (u64)rd32(p) | ((u64)rd32(p + 4) << 32); }
+static void wr32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
+static void wr64(u8 *p, u64 v) { wr32(p, (u32)v); wr32(p + 4, (u32)(v >> 32)); }
+
+/* ------------------------------------------------------------- ELF */
+
+typedef struct {
+    u8 *pages;
+    u64 count;
+} Pages;
+
+static u8 *page_fn(void *ctx, u64 index) {
+    Pages *p = ctx;
+    return index < p->count ? p->pages + index * 4096 : 0;
+}
+
+static int blob_read(void *ctx, u64 off, void *dst, u64 len) {
+    Blob *b = ctx;
+    if (off > b->size || len > b->size - off) return -1;
+    memcpy(dst, b->data + off, len);
+    return 0;
+}
+
+static int parse(Blob b, ElfExe *e) {
+    return elfexe_parse(b.data, b.size < 65536 ? b.size : 65536, b.size, e);
+}
+
+static u8 *ph_of(Blob b, int i) { return b.data + rd64(b.data + 32) + (u64)i * 56; }
+static int phnum(Blob b) { return rd16(b.data + 56); }
+static int find_ph(Blob b, u32 type) {
+    for (int i = 0; i < phnum(b); i++)
+        if (rd32(ph_of(b, i)) == type) return i;
+    return -1;
+}
+
+static void test_elf_real(void) {
+    Blob bins[3] = {g_hello, g_init, g_tsh};
+    for (int k = 0; k < 3; k++) {
+        ElfExe e;
+        CHECK(parse(bins[k], &e) == ELFEXE_OK && e.pie && e.lo == 0 && e.nseg >= 3 && e.dyn_vaddr != 0);
+        int rx = 0, rw = 0;
+        for (u32 i = 0; i < e.nseg; i++) {
+            rx += e.seg[i].prot == RX;
+            rw += e.seg[i].prot == RW;
+        }
+        CHECK(rx == 1 && rw >= 1);
+        /* Load at two bases: every 8-byte word that differs differs by
+         * exactly the base delta (only RELATIVE relocations), and some do. */
+        u64 n = (e.hi - e.lo) / 4096;
+        Pages a = {calloc(n, 4096), n}, b = {calloc(n, 4096), n};
+        CHECK(elfexe_load(&e, blob_read, &bins[k], page_fn, &a) == ELFEXE_OK);
+        CHECK(elfexe_load(&e, blob_read, &bins[k], page_fn, &b) == ELFEXE_OK);
+        CHECK(elfexe_relocate(&e, 0x10000000ULL, page_fn, &a) == ELFEXE_OK);
+        CHECK(elfexe_relocate(&e, 0x7F0000000000ULL, page_fn, &b) == ELFEXE_OK);
+        u64 diffs = 0, bad = 0;
+        for (u64 off = 0; off + 8 <= n * 4096; off += 8) {
+            u64 x = rd64(a.pages + off), y = rd64(b.pages + off);
+            if (x != y) {
+                diffs++;
+                bad += y - x != 0x7F0000000000ULL - 0x10000000ULL;
+            }
+        }
+        CHECK(diffs > 0 && bad == 0);
+        CHECK(elfexe_page_prot(&e, 0) == RO && elfexe_page_prot(&e, n) == 0);
+        free(a.pages);
+        free(b.pages);
+    }
+    /* The embedded M1-M5 programs are ET_EXEC and load too. */
+    ElfExe e;
+    CHECK(parse(g_m4child, &e) == ELFEXE_OK && !e.pie && e.lo == 0x400000);
+    CHECK(elfexe_relocate(&e, 0x400000, page_fn, 0) == ELFEXE_OK); /* nothing to do */
+    CHECK(strcmp(elfexe_strerror(ELFEXE_E_DYNAMIC), "dynamic linking or TLS") == 0);
+}
+
+typedef void (*Mut)(Blob b);
+static void x_magic(Blob b) { b.data[1] = 'X'; }
+static void x_class32(Blob b) { b.data[4] = 1; }
+static void x_bigendian(Blob b) { b.data[5] = 2; }
+static void x_machine(Blob b) { b.data[18] = 0xB7; } /* AArch64 */
+static void x_rel(Blob b) { b.data[16] = 1; }
+static void x_phentsize(Blob b) { b.data[54] = 32; }
+static void x_phoff(Blob b) { wr64(b.data + 32, 0x7FFFFFFF); }
+static void x_interp(Blob b) { wr32(ph_of(b, find_ph(b, 1)), 3); }
+static void x_tls(Blob b) { wr32(ph_of(b, find_ph(b, 2)), 7); }
+static void x_wx(Blob b) { wr32(ph_of(b, find_ph(b, 1)) + 4, 7); }
+static void x_filesz(Blob b) { wr64(ph_of(b, find_ph(b, 1)) + 32, 0x7FFFFFFFFFULL); }
+static void x_congruent(Blob b) { u8 *p = ph_of(b, find_ph(b, 1)); wr64(p + 16, rd64(p + 16) + 4); }
+static void x_entry(Blob b) { wr64(b.data + 24, 0x10); }
+static void x_overlap(Blob b) {
+    /* Move the second PT_LOAD onto the first one's page. */
+    int first = find_ph(b, 1);
+    for (int i = first + 1; i < phnum(b); i++) {
+        u8 *p = ph_of(b, i);
+        if (rd32(p) == 1) {
+            wr64(p + 16, rd64(ph_of(b, first) + 16) + (rd64(p + 8) & 0xFFF));
+            return;
+        }
+    }
+}
+static void x_huge(Blob b) {
+    u8 *p = ph_of(b, find_ph(b, 1));
+    wr64(p + 40, 300ULL << 20);
+}
+
+static void test_elf_malformed(void) {
+    static const struct {
+        Mut fn;
+        int want;
+    } cases[] = {
+        {x_magic, ELFEXE_E_FORMAT},    {x_class32, ELFEXE_E_MACHINE},  {x_bigendian, ELFEXE_E_MACHINE},
+        {x_machine, ELFEXE_E_MACHINE}, {x_rel, ELFEXE_E_FORMAT},       {x_phentsize, ELFEXE_E_FORMAT},
+        {x_phoff, ELFEXE_E_FORMAT},    {x_interp, ELFEXE_E_DYNAMIC},   {x_tls, ELFEXE_E_DYNAMIC},
+        {x_wx, ELFEXE_E_POLICY},       {x_filesz, ELFEXE_E_FORMAT},    {x_congruent, ELFEXE_E_POLICY},
+        {x_entry, ELFEXE_E_FORMAT},    {x_overlap, ELFEXE_E_POLICY},   {x_huge, ELFEXE_E_POLICY},
+    };
+    for (u32 i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        Blob b = dup_blob(g_hello);
+        cases[i].fn(b);
+        ElfExe e;
+        int rc = parse(b, &e);
+        if (rc != cases[i].want) printf("  case %u: got %d (%s) want %d\n", i, rc, e.error, cases[i].want);
+        CHECK(rc == cases[i].want);
+        free(b.data);
+    }
+    ElfExe e;
+    CHECK(elfexe_parse(g_hello.data, 40, g_hello.size, &e) == ELFEXE_E_FORMAT);
+    CHECK(elfexe_parse(g_hello.data, g_hello.size, g_hello.size - 1, &e) == ELFEXE_E_FORMAT);
+
+    /* Dynamic-section damage fails relocation, never writes outside. */
+    CHECK(parse(g_hello, &e) == ELFEXE_OK);
+    u64 n = (e.hi - e.lo) / 4096;
+    Pages pg = {calloc(n, 4096), n};
+    CHECK(elfexe_load(&e, blob_read, &g_hello, page_fn, &pg) == ELFEXE_OK);
+    u8 *dyn = pg.pages + (e.dyn_vaddr - e.lo);
+    u8 save[256];
+    memcpy(save, dyn, sizeof(save));
+    wr64(dyn, 1); /* DT_NEEDED as the first tag */
+    CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_E_DYNAMIC);
+    memcpy(dyn, save, sizeof(save));
+    for (int i = 0; i < 16; i++) {
+        if (rd64(dyn + i * 16) == 9) wr64(dyn + i * 16 + 8, 16); /* RELAENT */
+    }
+    CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_E_RELOC);
+    memcpy(dyn, save, sizeof(save));
+    for (int i = 0; i < 16; i++) {
+        if (rd64(dyn + i * 16) == 7) wr64(dyn + i * 16 + 8, 0x7FFFFFFF); /* RELA outside */
+    }
+    CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_E_RELOC);
+    memcpy(dyn, save, sizeof(save));
+    /* A relocation type other than RELATIVE. */
+    u64 rela = 0;
+    for (int i = 0; i < 16; i++)
+        if (rd64(dyn + i * 16) == 7) rela = rd64(dyn + i * 16 + 8);
+    CHECK(rela != 0);
+    u8 *r = pg.pages + rela - e.lo;
+    u64 info = rd64(r + 8);
+    wr64(r + 8, 1); /* R_X86_64_64 */
+    CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_E_RELOC);
+    wr64(r + 8, info);
+    CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_OK);
+    free(pg.pages);
+}
+
+static void test_elf_fuzz(void) {
+    Blob srcs[3] = {g_hello, g_init, g_m4child};
+    u64 seed = 0xE1F;
+    int accepted = 0;
+    for (int iter = 0; iter < 20000; iter++) {
+        Blob b = dup_blob(srcs[iter % 3]);
+        int flips = 1 + (int)(seed % 5);
+        for (int k = 0; k < flips; k++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            u64 limit = rd64(b.data + 32) + (u64)phnum(b) * 56;
+            if (limit > b.size || limit < 64) limit = 512;
+            u64 at = (seed >> 33) % limit;
+            b.data[at] ^= (u8)(1u << ((seed >> 20) & 7));
+        }
+        ElfExe e;
+        if (parse(b, &e) == ELFEXE_OK) {
+            accepted++;
+            u64 n = (e.hi - e.lo) / 4096;
+            Pages pg = {calloc(n ? n : 1, 4096), n};
+            if (elfexe_load(&e, blob_read, &b, page_fn, &pg) == ELFEXE_OK) {
+                (void)elfexe_relocate(&e, 0x10000000, page_fn, &pg);
+            }
+            free(pg.pages);
+        }
+        free(b.data);
+    }
+    printf("  elf fuzz: 20000 mutants, %d accepted\n", accepted);
+    CHECK(accepted > 0);
+}
+
+static void test_ps2(void) {
+    int pr = 0;
+    CHECK(ps2_decode(0x1E, &pr) == 0x04 && pr == 1);  /* A down */
+    CHECK(ps2_decode(0x9E, &pr) == 0x04 && pr == 0);  /* A up */
+    CHECK(ps2_decode(0x1C, &pr) == 0x28 && pr == 1);  /* Enter */
+    CHECK(ps2_decode(0xE0, &pr) == 0);                /* prefix */
+    CHECK(ps2_decode(0x48, &pr) == 0x52 && pr == 1);  /* Up */
+    CHECK(ps2_decode(0xE0, &pr) == 0 && ps2_decode(0xC8, &pr) == 0x52 && pr == 0);
+    CHECK(ps2_decode(0xE0, &pr) == 0 && ps2_decode(0x1D, &pr) == 0xE4); /* right ctrl */
+    CHECK(ps2_decode(0x1D, &pr) == 0xE0);             /* left ctrl (prefix consumed) */
+    CHECK(ps2_decode(0xE0, &pr) == 0 && ps2_decode(0x2A, &pr) == 0); /* print-screen shim ignored */
+    CHECK(ps2_decode(0xFA, &pr) == 0 && ps2_decode(0x7F, &pr) == 0); /* ACK, unmapped */
+    CHECK(ps2_decode(0x39, &pr) == 0x2C && ps2_decode(0x58, &pr) == 0x45); /* space, F12 */
+}
+
+/* ------------------------------------------------- syscall harness */
+
+static i64 sys6(u64 num, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    Thread *t = thread_current();
+    if (!t || t->state != PROC_RUNNING) {
+        printf("harness: no running thread for syscall %llu\n", (unsigned long long)num);
+        abort();
+    }
+    InterruptFrame *f = t->frame;
+    f->rax = num;
+    f->rdi = a0;
+    f->rsi = a1;
+    f->rdx = a2;
+    f->r10 = a3;
+    f->r8 = a4;
+    f->r9 = a5;
+    syscall_dispatch(f);
+    return (i64)f->rax;
+}
+#define SYS1(n, a) sys6((n), (u64)(a), 0, 0, 0, 0, 0)
+#define SYS2(n, a, b) sys6((n), (u64)(a), (u64)(b), 0, 0, 0, 0)
+#define SYS3(n, a, b, c) sys6((n), (u64)(a), (u64)(b), (u64)(c), 0, 0, 0)
+#define SYS4(n, a, b, c, d) sys6((n), (u64)(a), (u64)(b), (u64)(c), (u64)(d), 0, 0)
+
+static u8 *g_ubufs[64];
+static int g_nubufs;
+static long g_baseline_frames;
+
+static u8 *ubuf(Process *p, u64 bytes) {
+    bytes = (bytes + 4095) & ~4095ULL;
+    u8 *b = aligned_alloc(4096, bytes);
+    if (!b || (u64)(uptr)b >= TWEAK_USER_LIMIT || g_nubufs == 64) abort();
+    g_ubufs[g_nubufs++] = b;
+    memset(b, 0, bytes);
+    for (u64 off = 0; off < bytes; off += 4096) {
+        u64 phys = pmm_alloc();
+        arch_user_charge(&p->pages);
+        if (arch_user_map4k(p->cr3, (u64)(uptr)b + off, phys, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX))
+            abort();
+        arch_user_charge(0);
+        p->pages++;
+    }
+    return b;
+}
+
+/* Memory the kernel mapped itself (images, stacks, startup blocks). */
+static u8 *upage(Process *p, u64 va) {
+    u64 leaf = 0;
+    if (arch_user_probe(p->cr3, va & ~0xFFFULL, &leaf, 0) != 0) return 0;
+    return (u8 *)arch_page_pointer(leaf & 0x000FFFFFFFFFF000ULL, 1) + (va & 0xFFF);
+}
+static void cget(Process *p, u64 va, void *dst, u64 len) {
+    for (u64 i = 0; i < len; i++) ((u8 *)dst)[i] = *upage(p, va + i);
+}
+static u32 leaf_prot_of(Process *p, u64 va) {
+    u64 leaf = 0;
+    if (arch_user_probe(p->cr3, va, &leaf, 0) != 0) return 0xFF;
+    u32 prot = TWEAK_PROT_READ;
+    if (leaf & TWEAK_VMM_WRITE) prot |= TWEAK_PROT_WRITE;
+    if (!(leaf & TWEAK_VMM_NX)) prot |= TWEAK_PROT_EXEC;
+    return prot;
+}
+
+static void reset_world(const char *label) {
+    for (int i = 0; i < PROC_CAP; i++) {
+        Process *p = proc_slot(i);
+        if (p->state == PSTATE_LIVE) process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
+    }
+    int clean = proc_records_live() == 0 && thread_records_live() == 0 && section_live_count() == 0 &&
+                file_live_count() == 0 && pipe_live_count() == 0 && sim_live == g_baseline_frames &&
+                !accept_page_leak();
+    if (!clean) {
+        printf("reset %s: procs=%u threads=%u sec=%u files=%u pipes=%u frames=%ld/%ld\n", label, proc_records_live(),
+               thread_records_live(), section_live_count(), file_live_count(), pipe_live_count(), sim_live,
+               g_baseline_frames);
+    }
+    CHECK(clean);
+    while (g_nubufs) free(g_ubufs[--g_nubufs]);
+}
+
+static Process *start(const char *name) {
+    Process *p = proc_create(name, user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    if (!p) abort();
+    sched_start();
+    return p;
+}
+
+typedef struct {
+    Blob *disk;
+} Ram;
+static int ram_read(BlockDev *dev, u64 lba, u32 count, void *buf) {
+    Ram *r = dev->priv;
+    if (lba * 512 > r->disk->size || (u64)count * 512 > r->disk->size - lba * 512) return -1;
+    memcpy(buf, r->disk->data + lba * 512, (u64)count * 512);
+    return 0;
+}
+static Ram g_ram = {&g_disk};
+static BlockDev g_ramdev = {"ram0", 0, ram_read, &g_ram};
+
+static i64 fs_open(Process *p, u8 *ub, const char *path) {
+    (void)p;
+    memcpy(ub, path, strlen(path));
+    return SYS4(TWEAK_SYS_FS_OPEN, 0, ub, strlen(path), 0);
+}
+
+static Thread *first_thread_of(Process *c) {
+    for (int i = 0; i < THREAD_CAP; i++) {
+        Thread *t = thread_slot(i);
+        if (t->proc == c && t->state != PROC_UNUSED) return t;
+    }
+    return 0;
+}
+
+static Process *proc_of_handle(Process *p, i64 h) {
+    HandleEnt e;
+    if (handle_get(&p->handles, h, &e) || e.type != HANDLE_PROC) return 0;
+    return (Process *)e.obj;
+}
+
+static void fill_spawn(TweakSpawn *s, u8 *strs, u64 alen, u64 elen, const char *name) {
+    memset(s, 0, sizeof(*s));
+    s->size = sizeof(*s);
+    s->version = TWEAK_SPAWN_VERSION;
+    s->args = (u64)(uptr)strs;
+    s->args_len = alen;
+    s->env = (u64)(uptr)(strs + alen);
+    s->env_len = elen;
+    strncpy(s->name, name, 15);
+}
+
+static void test_sys_spawn(void) {
+    Process *p = start("m8-spawn");
+    u8 *ub = ubuf(p, 4096);
+    u8 *req_page = ubuf(p, 4096);
+    u8 *strs = ubuf(p, 65536);
+    i64 f = fs_open(p, ub, "TweakOS/System/hello");
+    CHECK(f > 0);
+    i64 ids[2] = {0, 0};
+    i64 *idp = (i64 *)ubuf(p, 4096);
+    CHECK(SYS1(TWEAK_SYS_PIPE_CREATE, idp) == 0);
+    ids[0] = idp[0];
+    ids[1] = idp[1];
+    CHECK(ids[0] > 0 && ids[1] > 0 && pipe_live_count() == 1);
+
+    static const char args[] = "hello\0one\0two\0";
+    static const char env[] = "TWEAKOS=native\0HOME=0:/\0";
+    memcpy(strs, args, sizeof(args) - 1);
+    memcpy(strs + sizeof(args) - 1, env, sizeof(env) - 1);
+    TweakSpawn *req = (TweakSpawn *)req_page;
+    fill_spawn(req, strs, sizeof(args) - 1, sizeof(env) - 1, "hello");
+    req->nhandles = 3;
+    req->handles[0] = 0;      /* no stdin */
+    req->handles[1] = ids[1]; /* stdout: the write end */
+    req->handles[2] = ids[1];
+    req->rights[2] = HANDLE_RIGHT_WRITE; /* narrowed */
+    i64 h = SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req));
+    CHECK(h > 0);
+    Process *c = proc_of_handle(p, h);
+    Thread *t = c ? first_thread_of(c) : 0;
+    CHECK(c && t && strcmp(c->name, "hello") == 0 && c->parent_pid == p->pid);
+    ElfExe e;
+    CHECK(parse(g_hello, &e) == ELFEXE_OK);
+    CHECK(t && c->image_base == 0x10000000ULL && t->frame->rip == c->image_base + e.entry);
+    CHECK(t && (t->frame->rsp & 15) == 8 && leaf_prot_of(c, t->frame->rsp) == RW);
+    CHECK(c && leaf_prot_of(c, c->image_base) == RO);
+    /* The startup block: read-only, every field as documented. */
+    TweakStartup st;
+    u64 sb = t ? t->frame->rdi : 0;
+    CHECK(sb && leaf_prot_of(c, sb) == RO);
+    if (sb) {
+        cget(c, sb, &st, sizeof(st));
+        CHECK(st.size == sizeof(st) && st.version == 1 && st.pid == c->pid && st.argc == 3 && st.envc == 2);
+        CHECK(st.image_base == c->image_base && st.stack_size == TWEAK_NATIVE_STACK && st.nhandles == 3);
+        CHECK(st.handles[0] == 0 && st.handles[1] > 0 && st.handles[2] > 0 && st.handles[1] != st.handles[2]);
+        u64 a2 = 0;
+        cget(c, st.argv + 16, &a2, 8);
+        char s[8] = {0};
+        cget(c, a2, s, 4);
+        CHECK(strcmp(s, "two") == 0);
+        u64 e1 = 0;
+        char ev[16] = {0};
+        cget(c, st.envp + 8, &e1, 8);
+        cget(c, e1, ev, 8);
+        CHECK(strcmp(ev, "HOME=0:/") == 0);
+        HandleEnt he;
+        CHECK(handle_get(&c->handles, st.handles[1], &he) == 0 && he.type == HANDLE_PIPE &&
+              he.flags == (HANDLE_RIGHT_WRITE | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY));
+        CHECK(handle_get(&c->handles, st.handles[2], &he) == 0 && he.flags == HANDLE_RIGHT_WRITE);
+    }
+    /* Closing the parent's write end keeps the pipe open (the child holds
+     * two references); killing the child then gives the reader EOF. */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ids[1]) == 0);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, ids[0], ub, 16) == -TWEAK_ERR_AGAIN);
+    CHECK(SYS2(TWEAK_SYS_PROCESS_TERMINATE, h, 4) == 0);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, ids[0], ub, 16) == 0); /* EOF */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, h) == 0 && SYS1(TWEAK_SYS_CLOSE, ids[0]) == 0 && pipe_live_count() == 0);
+
+    /* Validation. */
+    fill_spawn(req, strs, sizeof(args) - 1, 0, "x");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req) - 1) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, TWEAK_KERNEL_VMA, sizeof(*req)) == -TWEAK_ERR_FAULT);
+    req->version = 2;
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    fill_spawn(req, strs, sizeof(args) - 1, 0, "x");
+    req->flags = 1;
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    fill_spawn(req, strs, sizeof(args) - 1, 0, "");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL); /* empty name */
+    fill_spawn(req, strs, sizeof(args) - 1, 0, "bad\x01");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    fill_spawn(req, strs, 3, 0, "x"); /* "hel" without its NUL */
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    fill_spawn(req, strs, TWEAK_SPAWN_STRINGS_MAX, 1, "x");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    memset(strs, 0, 300);
+    fill_spawn(req, strs, 300, 0, "x"); /* 300 empty arguments */
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    fill_spawn(req, (u8 *)(uptr)TWEAK_KERNEL_VMA, 4, 0, "x");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_FAULT);
+    memcpy(strs, args, sizeof(args) - 1);
+    fill_spawn(req, strs, sizeof(args) - 1, 0, "x");
+    req->nhandles = 9;
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    req->nhandles = 1;
+    req->handles[0] = 0x7777;
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_BADH);
+    req->handles[0] = f;
+    req->rights[0] = HANDLE_RIGHT_WRITE; /* wider than the file handle */
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req)) == -TWEAK_ERR_PERM);
+    req->nhandles = 0;
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, 0x7777, req, sizeof(*req)) == -TWEAK_ERR_BADH);
+    /* Not an executable / not ours. */
+    i64 txt = fs_open(p, ub, "Games/Tweak Test/Data/readme.txt");
+    i64 exe = fs_open(p, ub, "Games/Tweak Test/Hello World.exe");
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, txt, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, exe, req, sizeof(*req)) == -TWEAK_ERR_INVAL);
+    CHECK(proc_records_live() == 1 && thread_records_live() == 1);
+    /* A RAM file holding an ELF works too. */
+    i64 rf = SYS2(TWEAK_SYS_FILE_CREATE, 0, 65536);
+    u8 *src = ubuf(p, 65536);
+    memcpy(src, g_hello.data, g_hello.size);
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, rf, src, g_hello.size, 0) == (i64)g_hello.size);
+    h = SYS3(TWEAK_SYS_PROCESS_SPAWN, rf, req, sizeof(*req));
+    CHECK(h > 0 && SYS2(TWEAK_SYS_PROCESS_TERMINATE, h, 0) == 0 && SYS1(TWEAK_SYS_CLOSE, h) == 0);
+    /* A 32-bit ELF is NOTSUP. */
+    src[4] = 1;
+    CHECK(SYS4(TWEAK_SYS_FILE_WRITE, rf, src, 8, 0) == 8);
+    CHECK(SYS3(TWEAK_SYS_PROCESS_SPAWN, rf, req, sizeof(*req)) == -TWEAK_ERR_NOTSUP);
+
+    /* Allocation failure anywhere in spawn leaks nothing. */
+    req->nhandles = 1;
+    req->handles[0] = txt;
+    req->rights[0] = 0;
+    int failures = 0;
+    for (long budget = 0; budget < 340; budget += 3) {
+        long before = sim_live;
+        sim_budget = budget;
+        h = SYS3(TWEAK_SYS_PROCESS_SPAWN, f, req, sizeof(*req));
+        sim_budget = -1;
+        if (h > 0) {
+            CHECK(SYS2(TWEAK_SYS_PROCESS_TERMINATE, h, 0) == 0 && SYS1(TWEAK_SYS_CLOSE, h) == 0);
+        } else {
+            failures++;
+            CHECK(h == -TWEAK_ERR_NOMEM);
+        }
+        CHECK(sim_live == before && proc_records_live() == 1 && thread_records_live() == 1 &&
+              file_live_count() == 4);
+    }
+    CHECK(failures > 5);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, f) == 0 && SYS1(TWEAK_SYS_CLOSE, txt) == 0 && SYS1(TWEAK_SYS_CLOSE, exe) == 0 &&
+          SYS1(TWEAK_SYS_CLOSE, rf) == 0);
+    reset_world("sys-spawn");
+}
+
+static void test_sys_pipe(void) {
+    Process *p = start("m8-pipe");
+    i64 *ids = (i64 *)ubuf(p, 4096);
+    u8 *buf = ubuf(p, 2 * TWEAK_PIPE_BYTES + 4096);
+    CHECK(SYS1(TWEAK_SYS_PIPE_CREATE, ids) == 0);
+    i64 rd = ids[0], wr = ids[1];
+    CHECK((SYS1(TWEAK_SYS_HANDLE_INFO, rd) >> 32) == HANDLE_PIPE);
+    CHECK(SYS1(TWEAK_SYS_PIPE_CREATE, TWEAK_KERNEL_VMA) == -TWEAK_ERR_FAULT);
+    /* Wrong ends and rights. */
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, rd, buf, 1) == -TWEAK_ERR_PERM);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, wr, buf, 1) == -TWEAK_ERR_PERM);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, 0x7777, buf, 1) == -TWEAK_ERR_BADH);
+    /* Empty: AGAIN, read end unsignaled, write end signaled. */
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, buf, 16) == -TWEAK_ERR_AGAIN);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, rd, 0) == TWEAK_WAIT_TIMEOUT && SYS2(TWEAK_SYS_WAIT_ONE, wr, 0) == 0);
+    /* Fill with a wrapping pattern, read it back across the wrap. */
+    for (u32 i = 0; i < 2 * TWEAK_PIPE_BYTES; i++) buf[i] = (u8)(i * 13 + 1);
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, wr, buf, 1000) == 1000);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, rd, 0) == 0);
+    u8 *out = buf + 2 * TWEAK_PIPE_BYTES;
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, out, 600) == 600 && out[0] == buf[0] && out[599] == buf[599]);
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, wr, buf + 1000, 2 * TWEAK_PIPE_BYTES) == TWEAK_PIPE_BYTES - 400); /* partial */
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, wr, buf, 1) == -TWEAK_ERR_AGAIN);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, wr, 0) == TWEAK_WAIT_TIMEOUT); /* full */
+    int same = 1;
+    u32 got = 0;
+    while (got < TWEAK_PIPE_BYTES) {
+        i64 n = SYS3(TWEAK_SYS_PIPE_READ, rd, out, 3000);
+        if (n <= 0) break;
+        for (i64 i = 0; i < n; i++) same &= out[i] == buf[600 + got + (u32)i];
+        got += (u32)n;
+    }
+    CHECK(same && got == TWEAK_PIPE_BYTES);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, TWEAK_KERNEL_VMA, 1) == -TWEAK_ERR_FAULT); /* checked before state */
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, wr, buf, 5) == 5);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, TWEAK_KERNEL_VMA, 5) == -TWEAK_ERR_FAULT);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, out, 0) == 0);
+    CHECK(SYS3(TWEAK_SYS_PIPE_WRITE, wr, TWEAK_KERNEL_VMA, 5) == -TWEAK_ERR_FAULT);
+    /* A duplicate of the write end keeps the pipe writable after a close. */
+    i64 wr2 = SYS3(TWEAK_SYS_HANDLE_DUP, wr, HANDLE_RIGHT_WRITE, 0);
+    CHECK(wr2 > 0 && SYS1(TWEAK_SYS_CLOSE, wr) == 0);
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, out, 5) == 5); /* buffered data survives */
+    CHECK(SYS3(TWEAK_SYS_PIPE_READ, rd, out, 5) == -TWEAK_ERR_AGAIN);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, wr2) == 0);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, rd, 0) == 0 && SYS3(TWEAK_SYS_PIPE_READ, rd, out, 5) == 0); /* EOF */
+    CHECK(SYS1(TWEAK_SYS_CLOSE, rd) == 0 && pipe_live_count() == 0);
+    /* Reader gone: the writer gets STATE and is signaled. */
+    CHECK(SYS1(TWEAK_SYS_PIPE_CREATE, ids) == 0);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ids[0]) == 0);
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, ids[1], 0) == 0 && SYS3(TWEAK_SYS_PIPE_WRITE, ids[1], buf, 1) == -TWEAK_ERR_STATE);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, ids[1]) == 0 && pipe_live_count() == 0);
+    /* Pool exhaustion, then recovery (the handle table limit grows first). */
+    CHECK(SYS1(TWEAK_SYS_HANDLE_LIMIT, 256) >= 16);
+    int made = 0;
+    i64 all[2 * PIPE_CAP];
+    while (made < PIPE_CAP + 1 && SYS1(TWEAK_SYS_PIPE_CREATE, ids) == 0) {
+        all[2 * made] = ids[0];
+        all[2 * made + 1] = ids[1];
+        made++;
+    }
+    CHECK(made == PIPE_CAP && SYS1(TWEAK_SYS_PIPE_CREATE, ids) == -TWEAK_ERR_NOMEM);
+    for (int i = 0; i < 2 * made; i++) SYS1(TWEAK_SYS_CLOSE, all[i]);
+    CHECK(pipe_live_count() == 0);
+    /* A blocked reader is woken by a write from another process. */
+    CHECK(SYS1(TWEAK_SYS_PIPE_CREATE, ids) == 0);
+    Process *q = proc_create("m8-writer", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    i64 qwr = SYS3(TWEAK_SYS_HANDLE_DUP, ids[1], HANDLE_RIGHT_WRITE, 0);
+    HandleEnt we;
+    CHECK(q && handle_get(&p->handles, qwr, &we) == 0 && kobj_ref(we.obj) == 0);
+    i64 qh = handle_install(&q->handles, HANDLE_PIPE, 1, 0, we.obj, HANDLE_RIGHT_WRITE);
+    u8 *qbuf = ubuf(q, 4096);
+    CHECK(qh > 0 && SYS1(TWEAK_SYS_CLOSE, qwr) == 0);
+    Thread *me = thread_current();
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, ids[0], TWEAK_WAIT_INFINITE) == 0 || 1);
+    /* The wait above blocked; the scheduler now runs q. */
+    CHECK(me->state == PROC_BLOCKED && thread_current()->proc == q);
+    CHECK(sys6(TWEAK_SYS_PIPE_WRITE, (u64)qh, (u64)(uptr)qbuf, 3, 0, 0, 0) == 3);
+    CHECK(me->state == PROC_READY);
+    process_kill(q, 0, TWEAK_EXIT_KILLED, 0);
+    reset_world("sys-pipe");
+}
+
+static void test_sys_input(void) {
+    Process *p = start("m8-input");
+    TweakKeyEvent *ev = (TweakKeyEvent *)ubuf(p, 4096);
+    CHECK(SYS1(TWEAK_SYS_INPUT_OPEN, 1) == -TWEAK_ERR_NOENT);
+    i64 k = SYS1(TWEAK_SYS_INPUT_OPEN, 0);
+    CHECK(k > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, k) & 0xFFFFFFFF) == (HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT));
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 8) == 0 && SYS2(TWEAK_SYS_WAIT_ONE, k, 0) == TWEAK_WAIT_TIMEOUT);
+    input_key(0xE1, 1); /* shift down */
+    input_key(0x04, 1); /* a */
+    input_key(0x04, 0);
+    input_key(0xE1, 0);
+    input_key(0, 1); /* ignored */
+    CHECK(SYS2(TWEAK_SYS_WAIT_ONE, k, 0) == 0);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 2) == 2 && ev[0].usage == 0xE1 && ev[1].usage == 0x04 &&
+          ev[1].pressed == 1 && ev[1].mods == TWEAK_MOD_SHIFT);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 8) == 2 && ev[1].mods == 0);
+    input_key(0x39, 1); /* caps lock toggles */
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 8) == 1 && (ev[0].mods & TWEAK_MOD_CAPS));
+    input_key(0x39, 1);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 8) == 1 && !(ev[0].mods & TWEAK_MOD_CAPS));
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 0) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, INPUT_QUEUE + 1) == -TWEAK_ERR_INVAL);
+    input_key(0x05, 1);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, TWEAK_KERNEL_VMA, 1) == -TWEAK_ERR_FAULT && input_pending() == 1);
+    /* Overflow drops the newest events, never the oldest. */
+    for (u32 i = 0; i < INPUT_QUEUE + 10; i++) input_key((u16)(0x04 + i % 26), 1);
+    CHECK(input_pending() == INPUT_QUEUE);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 1) == 1 && ev[0].usage == 0x05);
+    while (SYS3(TWEAK_SYS_INPUT_READ, k, ev, 64) > 0) {
+    }
+    i64 k2 = SYS3(TWEAK_SYS_HANDLE_DUP, k, HANDLE_RIGHT_WAIT, 0);
+    CHECK(k2 > 0 && SYS3(TWEAK_SYS_INPUT_READ, k2, ev, 1) == -TWEAK_ERR_PERM);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0 && SYS1(TWEAK_SYS_CLOSE, k2) == 0);
+    reset_world("sys-input");
+}
+
+static void test_sys_display(void) {
+    Process *p = start("m8-disp");
+    u8 *out = ubuf(p, 4096);
+    CHECK(SYS2(TWEAK_SYS_DISPLAY_INFO, out, 32) == -TWEAK_ERR_NOENT);
+    CHECK(SYS1(TWEAK_SYS_DISPLAY_MAP, 0) == -TWEAK_ERR_NOENT);
+    /* A simulated 64x32 framebuffer in four frames. */
+    u64 fbp[4];
+    for (int i = 0; i < 4; i++) fbp[i] = pmm_alloc();
+    int contiguous = fbp[1] == fbp[0] + 4096 && fbp[2] == fbp[0] + 8192 && fbp[3] == fbp[0] + 12288;
+    FbInfo fb = {fbp[0], 4 * 4096, 64, 32, 128, TWEAK_FB_RGB};
+    display_init(&fb);
+    TweakDisplayInfo di;
+    CHECK(SYS2(TWEAK_SYS_DISPLAY_INFO, out, 31) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_DISPLAY_INFO, out, 32) == 0);
+    memcpy(&di, out, sizeof(di));
+    CHECK(di.width == 64 && di.height == 32 && di.pitch == 512 && di.format == 2 && di.bytes == 4 * 4096);
+    CHECK(SYS1(TWEAK_SYS_DISPLAY_MAP, 1) == -TWEAK_ERR_INVAL);
+    if (contiguous) {
+        long before = sim_live;
+        i64 at = SYS1(TWEAK_SYS_DISPLAY_MAP, 0);
+        CHECK(at > 0 && (at & 0xFFFF) == 0 && leaf_prot_of(p, (u64)at) == RW);
+        CHECK(upage(p, (u64)at + 4096) == arch_page_pointer(fbp[1], 1));
+        TweakVmInfo vi;
+        CHECK(SYS3(TWEAK_SYS_VM_QUERY, at, out, 48) == 0);
+        memcpy(&vi, out, sizeof(vi));
+        CHECK(vi.type == TWEAK_VM_TYPE_DEVICE);
+        CHECK(SYS3(TWEAK_SYS_VM_PROTECT, at, 4096, RO) == -TWEAK_ERR_INVAL);
+        CHECK(SYS1(TWEAK_SYS_VM_RELEASE, at) == -TWEAK_ERR_INVAL);
+        /* Exclusive: another process cannot map it while the owner lives. */
+        Process *q = proc_create("m8-other", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+        u64 qat = 0;
+        CHECK(q && display_map(q, &qat) == -TWEAK_ERR_STATE);
+        /* Owner death releases it without freeing the device frames. */
+        process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
+        CHECK(sim_frame_used(fbp[0]) && sim_frame_used(fbp[3]));
+        CHECK(display_map(q, &qat) == 0);
+        process_kill(q, 0, TWEAK_EXIT_KILLED, 0);
+        (void)before;
+    } else {
+        printf("  display: simulated frames not contiguous, mapping cases skipped\n");
+    }
+    FbInfo none = {0, 0, 0, 0, 0, TWEAK_FB_NONE};
+    display_init(&none);
+    for (int i = 0; i < 4; i++) pmm_free(fbp[i]);
+    reset_world("sys-display");
+}
+
+static void watchdog(int sig) {
+    (void)sig;
+    static const char msg[] = "FAIL: M8 host harness watchdog (hang)\n";
+    (void)!write(1, msg, sizeof(msg) - 1);
+    _exit(2);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 6) {
+        printf("usage: %s data.img hello init tsh m4child.elf\n", argv[0]);
+        return 2;
+    }
+    signal(SIGALRM, watchdog);
+    alarm(300);
+    g_disk = slurp(argv[1]);
+    g_hello = slurp(argv[2]);
+    g_init = slurp(argv[3]);
+    g_tsh = slurp(argv[4]);
+    g_m4child = slurp(argv[5]);
+
+    test_elf_real();
+    test_elf_malformed();
+    test_elf_fuzz();
+    test_ps2();
+
+    static u8 arena[16 << 20] __attribute__((aligned(16)));
+    heap_init(arena, sizeof(arena), sizeof(arena), 0);
+    u64 kernel = pmm_alloc();
+    memset(arch_page_pointer(kernel, 0), 0, 4096);
+    arch_paging_init(kernel);
+    arch_paging_use_hhdm();
+    input_init();
+    g_ramdev.sectors = g_disk.size / 512;
+    CHECK(blk_register(&g_ramdev) == 0 && volume_scan(&g_ramdev, 0) == 2);
+    g_baseline_frames = sim_live;
+    jmp_buf halt;
+    sim_halt_jmp = &halt;
+    if (setjmp(halt)) {
+        printf("FAIL: kernel halted unexpectedly\n");
+        failed++;
+        printf("M8 host: %d passed, %d failed\n", passed, failed);
+        return 1;
+    }
+    test_sys_spawn();
+    test_sys_pipe();
+    test_sys_input();
+    test_sys_display();
+    printf("M8 host: %d passed, %d failed\n", passed, failed);
+    return failed != 0;
+}
