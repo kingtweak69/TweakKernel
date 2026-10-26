@@ -272,3 +272,33 @@ error, ELF from a RAM file, a 32-bit ELF as NOTSUP, allocation failure at
 every step with exact frame accounting), pipes (wrap-around, partial writes,
 EOF, broken pipe, rights, pool exhaustion, a blocked reader woken by another
 process), keyboard events and modifiers, and display ownership and release.
+
+## M9 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. The data disk gains a
+third GPT partition (TweakFS type `54574B46-5331-4F53-8000-54574B4F5331`)
+built by `scripts/tweakfs.py`. It holds `TweakOS/System` (init, tsh, hello,
+tkldr.dll, version.txt), `TweakOS/Config` and `Users`, and the kernel now
+starts init from it. QEMU boots a writable copy of the disk
+(`build/run-data.img`). The runner requires every M0–M8 marker, the banner
+`TweakKernel 0.9.0-m9`, and the markers below.
+
+| Evidence | What it shows |
+|---|---|
+| `rtc: epoch=...` | Kernel: the CMOS clock was read |
+| `nvme: ... read-write` / `vol: 2 nvme0 part 3 tweakfs label=TWEAKOS ... rw` | The TweakFS root is mounted writable |
+| `native: starting init ... from volume 2 (tweakfs)` | TweakOS Native boots from TweakFS |
+| typed session | `vols` shows the root as `tweakfs ... rw (root)`; `mkdir`; `echo > file` and `echo >> file`; `cat` shows both lines; `cp` of a 300 KiB FAT file onto TweakFS (`copied 307323 bytes`) and `sum` of both gives the same CRC; `mv`, `rm`; `ls` and `stat` (26 bytes, a real mtime); removing a non-empty directory is refused; a program's output redirected into a file |
+| after QEMU exits | `tweakfs.py check` passes on the partition the kernel wrote (independent implementation); `Users/test/notes.txt` holds exactly the two lines; the copied file is gone; the redirected file holds the program's output and no shell status line |
+
+Host evidence: `tests/test_tfs.c` (424 checks, also under sanitizers) runs
+TweakFS against a model with fsck after every operation: indirect and
+double-indirect files, holes, truncate and regrow, every error, every
+rename form, the busy guard, a 300-entry directory, filling the volume, and
+read-only, damaged-superblock, fsck-detection and I/O-error cases. The crash
+test cuts the power after each of the 33–153 sector writes of six operation
+types; every cut remounts consistent and equal to the before or after
+state. Its result image is then checked and read by `tweakfs.py`.
+`tests/test_m9.c` (69 checks) drives the syscalls (flag rules, rights,
+cross-handle sizes, stat, busy guard, NOSPC, device failure going
+read-only) and the RTC date arithmetic.

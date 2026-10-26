@@ -15,6 +15,9 @@ pub enum Error {
     NoEnt,
     NotSup,
     Io,
+    Exist,
+    NoSpace,
+    NotEmpty,
     Other(i64),
 }
 
@@ -34,6 +37,9 @@ impl Error {
             9 => Error::NoEnt,
             10 => Error::NotSup,
             11 => Error::Io,
+            12 => Error::Exist,
+            13 => Error::NoSpace,
+            14 => Error::NotEmpty,
             _ => Error::Other(v),
         }
     }
@@ -51,6 +57,9 @@ impl Error {
             Error::NoEnt => "not found",
             Error::NotSup => "not supported",
             Error::Io => "I/O error",
+            Error::Exist => "already exists",
+            Error::NoSpace => "volume full",
+            Error::NotEmpty => "directory not empty",
             Error::Other(_) => "unknown error",
         }
     }

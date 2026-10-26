@@ -614,3 +614,50 @@ typedef struct { u32 size, version, width, height, pitch, format; u64 bytes; } T
   framebuffer and stops the kernel console from drawing on it; the owner's
   death releases it (the console redraws). The mapping is never freed as
   memory and no `VM_*` call applies to it.
+
+## M9 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M9 appends calls 87–91; 0–86 keep their
+numbers and contracts, except that `FS_OPEN` now accepts flags (0 still means
+read-only, exactly as before). `ABI_INFO(1)` returns 92 and `ABI_INFO(2)`
+adds `FS_WRITE (1<<26)`. `VOLUME_INFO` reports TweakFS volumes with
+`fs_type` `0x7F5` and `TWEAK_VOLUME_READONLY` only when they can't be
+written. The format is specified in [TWEAKFS.md](TWEAKFS.md).
+
+### New errors
+
+| Value | Name | Meaning |
+|---|---|---|
+| -12 | `TWEAK_ERR_EXIST` | The name already exists (exclusive create, mkdir, rename over a directory) |
+| -13 | `TWEAK_ERR_NOSPC` | The volume has no free block or inode |
+| -14 | `TWEAK_ERR_NOTEMPTY` | The directory to remove still has entries |
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 72 | `FS_OPEN` (extended) | volume, path, length, flags: 1 WRITE, 2 CREATE, 4 TRUNCATE, 8 EXCLUSIVE | file handle (READ, QUERY, plus WRITE with WRITE) |
+| 87 | `FS_MKDIR` | volume, path, length | 0; EXIST if the name is taken |
+| 88 | `FS_REMOVE` | volume, path, length | 0; NOTEMPTY for a non-empty directory; STATE while the file is open |
+| 89 | `FS_RENAME` | volume, from, from length, to, to length | 0; a file may replace a file (STATE if that file is open) |
+| 90 | `FILE_SET_SIZE` | file (WRITE), size (≤ 1 TiB) | 0; shrinking frees blocks, growing reads as zeros |
+| 91 | `FS_STAT` | volume, path, length (0 = root), buffer, size (≥ 32) | 0; writes `TweakStat` (works on FAT too) |
+
+```c
+typedef struct { u32 size, type; u64 bytes, mtime, id; } TweakStat;  /* 32 bytes; type 1 file, 2 dir */
+```
+
+### Contracts
+
+* CREATE and TRUNCATE require WRITE; EXCLUSIVE requires CREATE. WRITE on a
+  read-only volume (any FAT volume) is PERM, as are `FS_MKDIR`, `FS_REMOVE`
+  and `FS_RENAME` there.
+* `FILE_WRITE` on a TweakFS file copies the whole span in first (1 MiB per
+  call), then commits it as one transaction: either all of it is durable or
+  none of it is. A bad buffer changes nothing.
+* `FILE_READ`/`FILE_QUERY` always see the current size, including writes
+  made through other handles.
+* A file can't be removed or replaced while any process has it open.
+  Directories can't be moved into themselves.
+* `mtime` comes from the CMOS clock read at boot plus elapsed ticks (0 when
+  no clock was readable).

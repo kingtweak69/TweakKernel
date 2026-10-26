@@ -28,7 +28,14 @@ mod font {
     include!(concat!(env!("OUT_DIR"), "/font.rs"));
 }
 
-const SYSTEM: &str = "0:/TweakOS/System/";
+/// `N:/TweakOS/System/` on the root volume the kernel booted from.
+fn system_dir() -> String {
+    alloc::format!("{}:/TweakOS/System/", fs::root_volume())
+}
+
+fn root_env() -> String {
+    alloc::format!("TWEAKOS_ROOT={}", fs::root_volume())
+}
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 16;
 const FG: u32 = 0xE6E1D6;
@@ -45,6 +52,8 @@ struct Console {
     fg: u32,
     bg: u32,
     mirror: String,
+    /// While set, output goes here instead of the screen (`>` and `>>`).
+    capture: Option<String>,
 }
 
 impl Console {
@@ -62,6 +71,7 @@ impl Console {
             fg: FG,
             bg: BG,
             mirror: String::new(),
+            capture: None,
         };
         c.clear();
         c
@@ -112,6 +122,10 @@ impl Console {
     }
 
     fn put(&mut self, ch: char) {
+        if let Some(c) = &mut self.capture {
+            c.push(ch);
+            return;
+        }
         match ch {
             '\n' => self.newline(),
             '\r' => self.cx = 0,
@@ -255,6 +269,10 @@ impl Shell {
     }
 
     fn error(&mut self, what: &str, e: tweak_rt::Error) {
+        if self.con.capture.is_some() {
+            let what = String::from(what);
+            return self.on_screen(|sh| sh.error(&what, e));
+        }
         let msg = alloc::format!("{}: {}", what, e);
         self.con.colored(ERR, &msg);
         self.con.put('\n');
@@ -270,16 +288,26 @@ impl Shell {
             .any(|e| translate(e) == Some(Key::Char('\u{3}')))
     }
 
+    /// Status and errors go to the screen even while output is redirected.
+    fn on_screen(&mut self, f: impl FnOnce(&mut Shell)) {
+        let cap = self.con.capture.take();
+        f(self);
+        self.con.capture = cap;
+    }
+
     fn finish(&mut self, child: &Child) {
-        match child.wait() {
-            Ok(s) if s.reason == 1 => out!(&mut self.con, "[exit {}]\n", s.code),
-            Ok(s) if s.reason == 2 => out!(&mut self.con, "[crashed: vector {}]\n", s.detail),
-            Ok(s) => out!(&mut self.con, "[killed {}]\n", s.code),
-            Err(e) => self.error("wait", e),
-        }
+        let status = child.wait();
+        self.on_screen(|sh| match status {
+            Ok(s) if s.reason == 1 => out!(&mut sh.con, "[exit {}]\n", s.code),
+            Ok(s) if s.reason == 2 => out!(&mut sh.con, "[crashed: vector {}]\n", s.detail),
+            Ok(s) => out!(&mut sh.con, "[killed {}]\n", s.code),
+            Err(e) => sh.error("wait", e),
+        });
     }
 
     fn run_native(&mut self, path: &str, args: &[&str]) {
+        let renv = root_env();
+        let home = alloc::format!("HOME={}:/Users", fs::root_volume());
         let (rd, wr) = match pipe::pipe() {
             Ok(p) => p,
             Err(e) => return self.error("pipe", e),
@@ -287,7 +315,8 @@ impl Shell {
         let child = Command::new(path)
             .args(args)
             .env("TWEAKOS=native")
-            .env("HOME=0:/")
+            .env(&renv)
+            .env(&home)
             .handle(1, wr.0.raw())
             .handle(2, wr.0.raw())
             .spawn();
@@ -335,7 +364,7 @@ impl Shell {
         };
         let needs_loader = img.info.flags & (IMAGE_IMPORTS | IMAGE_TLS) != 0;
         let loader = if needs_loader {
-            match Image::load(&alloc::format!("{}tkldr.dll", SYSTEM)) {
+            match Image::load(&alloc::format!("{}tkldr.dll", system_dir())) {
                 Ok(l) => Some(l),
                 Err(e) => return self.error("loader", e),
             }
@@ -365,7 +394,7 @@ impl Shell {
             if fs::File::open(&here).is_ok() {
                 here
             } else {
-                alloc::format!("{}{}", SYSTEM, target)
+                alloc::format!("{}{}", system_dir(), target)
             }
         };
         if path.to_ascii_lowercase().ends_with(".exe") {
@@ -425,7 +454,17 @@ impl Shell {
         self.con
             .line("  run <prog> ...  run a native program or a Windows .exe");
         self.con
-            .line("  <prog> ...      run <prog> from here, else from 0:/TweakOS/System/");
+            .line("  <prog> ...      run <prog> from here, else from the system directory");
+        self.con.line(
+            "  mkdir <dir>     make a directory          rm <path>  remove a file or empty dir",
+        );
+        self.con.line(
+            "  mv <a> <b>      rename (same volume)      cp <a> <b> copy a file (any volumes)",
+        );
+        self.con
+            .line("  sum <file>      CRC-32 of a file          stat <p>   size, type, time");
+        self.con
+            .line("  cmd > file      write output to a file    cmd >> f   append to a file");
         self.con.line("  uptime  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -434,6 +473,41 @@ impl Shell {
     fn exec(&mut self, line: &str) -> bool {
         let owned = split_words(line);
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let redirect = words.iter().position(|w| *w == ">" || *w == ">>");
+        let Some(at) = redirect else {
+            return self.exec_words(&words);
+        };
+        let Some(target) = words.get(at + 1) else {
+            self.con.line("usage: command > file");
+            return true;
+        };
+        let append = words[at] == ">>";
+        let path = resolve(&self.cwd, target);
+        self.con.capture = Some(String::new());
+        let keep = self.exec_words(&words[..at]);
+        let text = self.con.capture.take().unwrap_or_default();
+        let done = if append {
+            fs::File::open_with(
+                &path,
+                tweak_rt::sys::OPEN_WRITE | tweak_rt::sys::OPEN_CREATE,
+            )
+            .and_then(|mut f| f.append(text.as_bytes()))
+        } else {
+            fs::File::create(&path).and_then(|mut f| f.write_at(text.as_bytes(), 0))
+        };
+        if let Err(e) = done {
+            self.error(&path, e);
+        }
+        keep
+    }
+
+    fn file_cmd(&mut self, what: &str, r: tweak_rt::Result<()>) {
+        if let Err(e) = r {
+            self.error(what, e);
+        }
+    }
+
+    fn exec_words(&mut self, words: &[&str]) -> bool {
         let Some(&cmd) = words.first() else {
             return true;
         };
@@ -456,16 +530,90 @@ impl Shell {
             }
             "vols" => {
                 for v in fs::volumes() {
+                    let kind = if v.fs_type == tweak_rt::sys::FS_TWEAKFS {
+                        String::from("tweakfs")
+                    } else {
+                        alloc::format!("fat{}", v.fs_type)
+                    };
+                    let root = if v.index == fs::root_volume() {
+                        "  (root)"
+                    } else {
+                        ""
+                    };
                     out!(
                         &mut self.con,
-                        "{}:  fat{}  {:<12} {} MiB\n",
+                        "{}:  {}  {:<12} {} MiB {}{}\n",
                         v.index,
-                        v.fs_type,
+                        kind,
                         v.label,
-                        v.bytes >> 20
+                        v.bytes >> 20,
+                        if v.writable { "rw" } else { "ro" },
+                        root
                     );
                 }
             }
+            "mkdir" => match rest.first() {
+                Some(d) => {
+                    let p = resolve(&self.cwd, d);
+                    let r = fs::create_dir(&p);
+                    self.file_cmd(&p, r);
+                }
+                None => self.con.line("usage: mkdir <dir>"),
+            },
+            "rm" | "del" => match rest.first() {
+                Some(d) => {
+                    let p = resolve(&self.cwd, d);
+                    let r = fs::remove(&p);
+                    self.file_cmd(&p, r);
+                }
+                None => self.con.line("usage: rm <path>"),
+            },
+            "mv" | "ren" => match (rest.first(), rest.get(1)) {
+                (Some(a), Some(b)) => {
+                    let (a, b) = (resolve(&self.cwd, a), resolve(&self.cwd, b));
+                    let r = fs::rename(&a, &b);
+                    self.file_cmd(&a, r);
+                }
+                _ => self.con.line("usage: mv <from> <to>"),
+            },
+            "cp" | "copy" => match (rest.first(), rest.get(1)) {
+                (Some(a), Some(b)) => {
+                    let (a, b) = (resolve(&self.cwd, a), resolve(&self.cwd, b));
+                    match fs::copy(&a, &b) {
+                        Ok(n) => out!(&mut self.con, "copied {} bytes\n", n),
+                        Err(e) => self.error(&a, e),
+                    }
+                }
+                _ => self.con.line("usage: cp <from> <to>"),
+            },
+            "sum" => match rest.first() {
+                Some(f) => {
+                    let p = resolve(&self.cwd, f);
+                    match fs::File::open(&p).and_then(|f| f.read_all()) {
+                        Ok(bytes) => out!(&mut self.con, "{:08x}  {}\n", crc32(&bytes), f),
+                        Err(e) => self.error(&p, e),
+                    }
+                }
+                None => self.con.line("usage: sum <file>"),
+            },
+            "stat" => match rest.first() {
+                Some(f) => {
+                    let p = resolve(&self.cwd, f);
+                    match fs::stat(&p) {
+                        Ok(st) => out!(
+                            &mut self.con,
+                            "{}  {}  {} bytes  mtime {}  id {}\n",
+                            p,
+                            if st.kind == 2 { "directory" } else { "file" },
+                            st.bytes,
+                            st.mtime,
+                            st.id
+                        ),
+                        Err(e) => self.error(&p, e),
+                    }
+                }
+                None => self.con.line("usage: stat <path>"),
+            },
             "uptime" => {
                 let t = tweak_rt::time::ticks();
                 out!(
@@ -539,7 +687,7 @@ fn main() -> i32 {
     let mut sh = Shell {
         con: Console::new(fb),
         kbd,
-        cwd: String::from("0:/"),
+        cwd: alloc::format!("{}:/", fs::root_volume()),
     };
     if let Some(fb) = &sh.con.fb {
         log!(
@@ -567,3 +715,15 @@ fn main() -> i32 {
 }
 
 tweak_rt::entry!(main);
+
+/// CRC-32 (IEEE), as `sum` prints it.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1));
+        }
+    }
+    !c
+}

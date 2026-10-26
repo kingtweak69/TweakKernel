@@ -18,17 +18,38 @@ import time
 import zlib
 
 # (command typed, text that must then appear in the serial log)
+BIG = bytes((i * 7 + (i >> 9)) & 0xFF for i in range(300 * 1024 + 123))  # mkdata.py's big.bin
+BIG_CRC = f"{zlib.crc32(BIG) & 0xFFFFFFFF:08x}"
+
+# (command typed, text(s) that must then appear in the serial log, in order)
 SCRIPT = [
-    ("vols", "tsh| 0:  fat32  TWEAKGAMES"),
-    ('ls "/games/tweak test"', "Hello World.exe"),
-    ('cat "/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
+    ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
+    ('ls "0:/games/tweak test"', "Hello World.exe"),
+    ('cat "0:/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
     ("hello one two", "tsh| [exit 3]"),
-    ("cd /games/tweakt~1", None),
+    ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
     ("run imports.exe", "tsh| [exit 120]"),
-    ("cd /", None),
-    ("nosuchprogram", "tsh| 0:/TweakOS/System/nosuchprogram: not found"),
+    ("cd 2:/", None),
+    ("nosuchprogram", "tsh| 2:/TweakOS/System/nosuchprogram: not found"),
+    # TweakFS, the writable native root.
+    ("mkdir /Users/test", None),
+    ("ls /Users", "tsh| test/"),
+    ("echo hello tweakfs > /Users/test/note.txt", None),
+    ("echo second line >> /Users/test/note.txt", None),
+    ("cat /Users/test/note.txt", ["tsh| hello tweakfs", "tsh| second line"]),
+    ('cp "0:/Games/Tweak Test/Data/big.bin" /Users/test/big.bin', "tsh| copied 307323 bytes"),
+    ('sum "0:/Games/Tweak Test/Data/big.bin"', f"tsh| {BIG_CRC}  0:/Games/Tweak Test/Data/big.bin"),
+    ("sum /Users/test/big.bin", f"tsh| {BIG_CRC}  /Users/test/big.bin"),
+    ("mv /Users/test/note.txt /Users/test/notes.txt", None),
+    ("rm /Users/test/big.bin", None),
+    ("ls /Users/test", "tsh| notes.txt"),
+    ("stat /Users/test/notes.txt", "file  26 bytes  mtime"),
+    ("rm /Users/test", "directory not empty"),
+    ("hello > /Users/test/hello.out", None),
+    ("cat /Users/test/hello.out", "tsh|   argv[0] = hello"),
+    ("sum /Users/test/hello.out", "/Users/test/hello.out"),
     ("echo TweakOS Native session ok", "tsh| TweakOS Native session ok"),
 ]
 
@@ -150,12 +171,15 @@ def main() -> int:
             time.sleep(0.5)
             continue
         step_deadline = min(deadline, time.time() + 30)
-        end = wait_for(log_path, expect, step_deadline, pos)
-        if end < 0:
-            print(f"drive: '{command}' did not produce '{expect}'", file=sys.stderr)
-            ok = False
+        for want in [expect] if isinstance(expect, str) else expect:
+            end = wait_for(log_path, want, step_deadline, pos)
+            if end < 0:
+                print(f"drive: '{command}' did not produce '{want}'", file=sys.stderr)
+                ok = False
+                break
+            pos = end
+        if not ok:
             break
-        pos = end
         print(f"drive: ok  {command!r}")
     time.sleep(0.5)
     ppm = f"{out_dir}/screen.ppm"

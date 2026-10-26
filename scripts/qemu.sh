@@ -6,6 +6,8 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
 DATA="$BUILD/data.img"
+RUNDATA="$BUILD/run-data.img" # writable copy: the session writes to TweakFS
+TFS_LBA=100352                # partition 3 (scripts/mkdata.py)
 LOG="$BUILD/serial.log"
 TIMEOUT="${QEMU_TIMEOUT:-120}"
 
@@ -50,6 +52,7 @@ if [ -z "$CODE" ] || [ -z "$VARS_SRC" ]; then
     exit 1
 fi
 cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+cp "$DATA" "$RUNDATA"
 
 case "$QEMU_BIN" in
     /opt/tweak-sys/*)
@@ -75,7 +78,7 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -device qemu-xhci,id=xhci \
     -drive id=disk,if=none,format=raw,file="$IMG" \
     -device usb-storage,drive=disk,bootindex=0 \
-    -drive id=data,if=none,format=raw,readonly=on,file="$DATA" \
+    -drive id=data,if=none,format=raw,file="$RUNDATA" \
     -device nvme,serial=tweakm7,drive=data \
     -serial file:"$LOG" \
     -debugcon file:"$BUILD/debugcon.log" \
@@ -96,7 +99,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.8.0-m8" \
+    "TweakKernel 0.9.0-m9" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -166,7 +169,7 @@ for needle in \
     "nvme: nvme0" \
     "vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES" \
     "vol: 1 nvme0 part 2 fat16 label=TWEAKDATA2" \
-    "storage: nvme=1 disks=1 volumes=2" \
+    "storage: nvme=1 disks=1 volumes=3" \
     "m7: volumes" \
     "m7: files" \
     "m7: fragmented read" \
@@ -199,7 +202,13 @@ for needle in \
     "pe: hello from a windows exe" \
     "tsh| [exit 119]" \
     "tsh| [exit 120]" \
-    "tsh| TweakOS Native session ok"
+    "tsh| TweakOS Native session ok" \
+    "rtc: epoch=" \
+    "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
+    "from volume 2 (tweakfs)" \
+    "tsh| copied 307323 bytes" \
+    "tsh| hello tweakfs" \
+    "directory not empty"
 do
     if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
@@ -330,6 +339,28 @@ if [ -n "$m7_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+# M9: what the kernel wrote to TweakFS, read back by the independent tool.
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$RUNDATA" --offset "$TFS_LBA"; then
+    echo "TweakFS check of the written volume failed" >&2
+    fail=1
+fi
+NOTES=$(python3 "$ROOT/scripts/tweakfs.py" cat "$RUNDATA" --offset "$TFS_LBA" Users/test/notes.txt 2>&1 || true)
+if [ "$NOTES" != "$(printf 'hello tweakfs\nsecond line')" ]; then
+    echo "TweakFS: Users/test/notes.txt is not what the session wrote: $NOTES" >&2
+    fail=1
+fi
+HELLO_OUT=$(python3 "$ROOT/scripts/tweakfs.py" cat "$RUNDATA" --offset "$TFS_LBA" Users/test/hello.out 2>&1 || true)
+case "$HELLO_OUT" in
+    "hello from native TweakOS"*) ;;
+    *) echo "TweakFS: Users/test/hello.out does not hold the program's output" >&2; fail=1 ;;
+esac
+case "$HELLO_OUT" in
+    *"[exit"*) echo "TweakFS: the shell's status line leaked into a redirected file" >&2; fail=1 ;;
+esac
+if python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q big.bin; then
+    echo "TweakFS: the removed file is still there" >&2
+    fail=1
+fi
 if [ "$DRIVE_RC" -ne 0 ]; then
     echo "native session drive failed" >&2
     fail=1
@@ -343,5 +374,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M8 acceptance passed (QEMU status $QEMU_RC, screenshot build/screen.png)"
+echo "M9 acceptance passed (QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

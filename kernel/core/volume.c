@@ -1,6 +1,8 @@
 #include "tweak/volume.h"
 
+#include "tweak/clock.h"
 #include "tweak/console.h"
+#include "tweak/heap.h"
 #include "tweak/string.h"
 #include "tweak/syscall.h"
 
@@ -30,6 +32,36 @@ static int dev_read(void *ctx, u64 lba, u32 count, void *buf) {
     return d->read(d, lba, count, buf);
 }
 
+static int dev_write(void *ctx, u64 lba, u32 count, const void *buf) {
+    BlockDev *d = ctx;
+    return d->write ? d->write(d, lba, count, buf) : -1;
+}
+
+static int dev_flush(void *ctx) {
+    BlockDev *d = ctx;
+    return d->flush ? d->flush(d) : 0;
+}
+
+/* GPT type of a TweakFS partition, on-disk byte order. */
+static const u8 k_tfs_type[16] = {0x46, 0x4B, 0x57, 0x54, 0x31, 0x53, 0x53, 0x4F,
+                                  0x80, 0x00, 0x54, 0x57, 0x4B, 0x4F, 0x53, 0x31};
+
+static int mount_tfs(Volume *v, BlockDev *dev, const PartInfo *p) {
+    TfsVol *t = kmalloc(sizeof(TfsVol));
+    if (!t) {
+        return TFS_E_NOMEM;
+    }
+    TfsDev td = {dev, dev_read, dev->write ? dev_write : 0, dev_flush, clock_now};
+    int rc = tfs_mount(t, &td, p->lba, p->sectors, dev->write != 0);
+    if (rc) {
+        kfree(t);
+        return rc;
+    }
+    v->tfs = t;
+    v->kind = VOL_TFS;
+    return 0;
+}
+
 u32 volume_scan(BlockDev *dev, u32 dev_index) {
     PartInfo parts[PART_MAX];
     int n = part_scan(dev_read, dev, dev->sectors, parts, PART_MAX);
@@ -40,16 +72,25 @@ u32 volume_scan(BlockDev *dev, u32 dev_index) {
     u32 added = 0;
     for (int i = 0; i < n && g_nvol < VOLUME_MAX; i++) {
         Volume *v = &g_vol[g_nvol];
-        int rc = fat_mount(&v->fat, dev_read, dev, parts[i].lba, parts[i].sectors);
-        if (rc != FAT_OK) {
-            klog("vol: %s part %u not FAT (%d)\n", dev->name, parts[i].index, rc);
-            continue;
-        }
+        tweak_memset(v, 0, sizeof(*v));
         v->dev = dev;
         v->dev_index = dev_index;
         v->part = parts[i];
-        klog("vol: %u %s part %u fat%u label=%s sectors=%u cluster=%u\n", g_nvol, dev->name, parts[i].index,
-             v->fat.type, v->fat.label, (unsigned)v->fat.sectors, (unsigned)(v->fat.spc * FAT_SECTOR));
+        int is_tfs = parts[i].scheme == PART_GPT && tweak_memcmp(parts[i].type, k_tfs_type, 16) == 0;
+        int rc = is_tfs ? mount_tfs(v, dev, &parts[i]) : fat_mount(&v->fat, dev_read, dev, parts[i].lba, parts[i].sectors);
+        if (rc != 0) {
+            klog("vol: %s part %u not mountable (%s %d)\n", dev->name, parts[i].index, is_tfs ? "tweakfs" : "fat", rc);
+            continue;
+        }
+        if (is_tfs) {
+            klog("vol: %u %s part %u tweakfs label=%s blocks=%u generation=%u %s\n", g_nvol, dev->name,
+                 parts[i].index, v->tfs->sb.label, (unsigned)v->tfs->blocks, (unsigned)v->tfs->sb.generation,
+                 v->tfs->writable ? "rw" : "ro");
+        } else {
+            v->kind = VOL_FAT;
+            klog("vol: %u %s part %u fat%u label=%s sectors=%u cluster=%u\n", g_nvol, dev->name, parts[i].index,
+                 v->fat.type, v->fat.label, (unsigned)v->fat.sectors, (unsigned)(v->fat.spc * FAT_SECTOR));
+        }
         g_nvol++;
         added++;
     }
@@ -62,6 +103,35 @@ u32 volume_count(void) {
 
 Volume *volume_get(u32 index) {
     return index < g_nvol ? &g_vol[index] : 0;
+}
+
+int volume_writable(const Volume *v) {
+    return v->kind == VOL_TFS && v->tfs->writable;
+}
+
+int volume_tfs_errno(int e) {
+    switch (e) {
+    case TFS_E_NOENT:
+        return -TWEAK_ERR_NOENT;
+    case TFS_E_PATH:
+    case TFS_E_ISDIR:
+    case TFS_E_NOTDIR:
+        return -TWEAK_ERR_INVAL;
+    case TFS_E_EXIST:
+        return -TWEAK_ERR_EXIST;
+    case TFS_E_NOSPC:
+        return -TWEAK_ERR_NOSPC;
+    case TFS_E_NOTEMPTY:
+        return -TWEAK_ERR_NOTEMPTY;
+    case TFS_E_ROFS:
+        return -TWEAK_ERR_PERM;
+    case TFS_E_NOMEM:
+        return -TWEAK_ERR_NOMEM;
+    case TFS_E_BUSY:
+        return -TWEAK_ERR_STATE;
+    default:
+        return -TWEAK_ERR_IO; /* I/O, corruption, not TweakFS */
+    }
 }
 
 int volume_errno(int fat_err) {

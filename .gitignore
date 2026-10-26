@@ -6,3 +6,4 @@ build/
 *.fd
 .DS_Store
 native/target/
+__pycache__/

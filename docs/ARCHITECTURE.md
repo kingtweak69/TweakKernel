@@ -876,3 +876,31 @@ settings can persist). After that: TweakShell's portable crates behind a
 TweakKernel backend in place of `tsh`'s console; a TweakPkg core on
 `tweak-rt`; per-session capabilities for the keyboard and display; a USB
 keyboard (xHCI) for real hardware; and SMP.
+
+## M9: TweakFS, the native root
+
+Version `0.9.0-m9`. TweakOS Native now boots from its own filesystem and
+can write to it.
+
+```text
+kernel/core/tfs.c          TweakFS v1 (copy-on-write, atomic commits, fsck)
+kernel/core/volume.c       FAT and TweakFS volumes; TweakFS found by GPT type
+kernel/core/io.c           KFile FILE_TFS backend: read, write, resize
+kernel/drivers/nvme.c      + Write and Flush commands, write-protect detection
+kernel/platform/pc/rtc.c   CMOS clock -> kernel/core/clock.c wall time
+scripts/tweakfs.py         mkfs / check / ls / cat, an independent implementation
+```
+
+The design and the on-disk format are in [TWEAKFS.md](TWEAKFS.md). The main
+choices were copy-on-write over journaling, so snapshots (TweakOS's rollback)
+can be added without a format change, and one transaction per call, so every
+call is atomic and durable when it returns. The price is write
+amplification: a small write rewrites the data block, its pointer blocks, the
+inode-table blocks above it and a bitmap block, then the superblock, with two
+flushes. That is fine for system files and settings and slow for bulk
+writes; batching several calls into one commit is the next performance step.
+
+`init` and `tsh` read the root volume from `TWEAKOS_ROOT` (set by the
+kernel), and paths without a volume prefix resolve there. The native root
+holds `TweakOS/System` (programs), `TweakOS/Config` and `Users`. The Windows
+test fixtures stay on the FAT32 volume.

@@ -914,7 +914,7 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
                TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
-               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY;
+               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1248,13 +1248,21 @@ static i64 sys_volume_info(Process *p, u64 index, u64 ptr, u64 size) {
     tweak_memset(&info, 0, sizeof(info));
     info.size = sizeof(info);
     info.version = TWEAK_VOLUME_VERSION;
-    info.fs_type = v->fat.type;
-    info.flags = TWEAK_VOLUME_READONLY;
-    info.sectors = v->fat.sectors;
-    info.cluster_bytes = (u64)v->fat.spc * FAT_SECTOR;
+    if (v->kind == VOL_TFS) {
+        info.fs_type = TWEAK_FS_TWEAKFS;
+        info.flags = volume_writable(v) ? 0 : TWEAK_VOLUME_READONLY;
+        info.sectors = v->tfs->blocks * TFS_SECTORS_PER_BLOCK;
+        info.cluster_bytes = TFS_BLOCK;
+        tweak_strcpy(info.label, v->tfs->sb.label, sizeof(info.label));
+    } else {
+        info.fs_type = v->fat.type;
+        info.flags = TWEAK_VOLUME_READONLY;
+        info.sectors = v->fat.sectors;
+        info.cluster_bytes = (u64)v->fat.spc * FAT_SECTOR;
+        tweak_strcpy(info.label, v->fat.label, sizeof(info.label));
+    }
     info.device = v->dev_index;
     info.partition = v->part.index;
-    tweak_strcpy(info.label, v->fat.label, sizeof(info.label));
     return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
 }
 
@@ -1277,7 +1285,7 @@ static int fs_copy_path(Process *p, u64 ptr, u64 len, char *buf, int allow_empty
 
 static i64 sys_fs_open(Process *p, u64 volume, u64 ptr, u64 len, u64 flags) {
     char path[TWEAK_FS_PATH_MAX + 1];
-    if (flags != 0 || volume > 0xFFFFFFFFull) {
+    if (flags > 0xF || volume > 0xFFFFFFFFull) {
         return -TWEAK_ERR_INVAL;
     }
     int rc = fs_copy_path(p, ptr, len, path, 0);
@@ -1288,11 +1296,12 @@ static i64 sys_fs_open(Process *p, u64 volume, u64 ptr, u64 len, u64 flags) {
         return -TWEAK_ERR_NOMEM;
     }
     int err = 0;
-    KFile *f = file_open_volume((u32)volume, path, len, &err);
+    KFile *f = file_open_volume((u32)volume, path, len, (u32)flags, &err);
     if (!f) {
         return err;
     }
-    return publish(p, HANDLE_FILE, &f->obj, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_QUERY);
+    return publish(p, HANDLE_FILE, &f->obj, 0,
+                   HANDLE_RIGHT_READ | HANDLE_RIGHT_QUERY | ((flags & TWEAK_OPEN_WRITE) ? HANDLE_RIGHT_WRITE : 0));
 }
 
 static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u64 buf, u64 size) {
@@ -1308,6 +1317,28 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
     if (rc) {
         return rc;
     }
+    TweakDirEntry ent;
+    tweak_memset(&ent, 0, sizeof(ent));
+    if (v->kind == VOL_TFS) {
+        TfsStat dst, st;
+        rc = tfs_lookup(v->tfs, path, len, &dst);
+        if (rc == 0 && dst.type != TFS_DIR) {
+            rc = TFS_E_NOTDIR;
+        }
+        if (rc == 0) {
+            rc = tfs_readdir(v->tfs, dst.ino, (u32)index, &st, ent.name, sizeof(ent.name));
+        }
+        if (rc < 0) {
+            return volume_tfs_errno(rc);
+        }
+        if (rc == 0) {
+            return 0;
+        }
+        ent.size = sizeof(ent);
+        ent.attr = st.type == TFS_DIR ? TWEAK_FATTR_DIRECTORY : TWEAK_FATTR_ARCHIVE;
+        ent.file_size = st.size;
+        return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+    }
     FatNode dir;
     rc = fat_lookup(&v->fat, path, len, &dir);
     if (rc != FAT_OK) {
@@ -1316,8 +1347,6 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
     if (!dir.is_dir) {
         return -TWEAK_ERR_INVAL;
     }
-    TweakDirEntry ent;
-    tweak_memset(&ent, 0, sizeof(ent));
     FatNode node;
     rc = fat_readdir(&v->fat, &dir, (u32)index, &node, ent.name, sizeof(ent.name));
     if (rc < 0) {
@@ -1330,6 +1359,123 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
     ent.attr = node.attr;
     ent.file_size = node.size;
     return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+}
+
+/* ------------------------------------------------- M9: TweakFS writes */
+
+static int tfs_busy(void *ctx, u32 ino) {
+    return file_tfs_open((u32)(uptr)ctx, ino);
+}
+
+/* The writable TweakFS volume named by `volume`, or an error. */
+static int tfs_volume(u64 volume, Volume **out) {
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (!volume_writable(v)) {
+        return -TWEAK_ERR_PERM;
+    }
+    *out = v;
+    return 0;
+}
+
+static i64 sys_fs_mkdir(Process *p, u64 volume, u64 ptr, u64 len) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, path, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    TfsStat st;
+    rc = tfs_create(v->tfs, path, len, TFS_DIR, 1, &st);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_remove(Process *p, u64 volume, u64 ptr, u64 len) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, path, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    rc = tfs_remove(v->tfs, path, len, tfs_busy, (void *)(uptr)volume);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_rename(Process *p, u64 volume, u64 from, u64 flen, u64 to, u64 tlen) {
+    char a[TWEAK_FS_PATH_MAX + 1];
+    char b[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, from, flen, a, 0);
+    }
+    if (rc == 0) {
+        rc = fs_copy_path(p, to, tlen, b, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    rc = tfs_rename(v->tfs, a, flen, b, tlen, tfs_busy, (void *)(uptr)volume);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_file_set_size(Process *p, i64 id, u64 size) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, HANDLE_RIGHT_WRITE, &e);
+    if (rc) {
+        return rc;
+    }
+    if (size > (1ULL << 40)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    return file_set_size(file_of(&e), size);
+}
+
+static i64 sys_fs_stat(Process *p, u64 volume, u64 ptr, u64 len, u64 buf, u64 size) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (size < sizeof(TweakStat)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 1);
+    if (rc) {
+        return rc;
+    }
+    TweakStat st;
+    tweak_memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    if (v->kind == VOL_TFS) {
+        TfsStat ts;
+        rc = tfs_lookup(v->tfs, path, len, &ts);
+        if (rc) {
+            return volume_tfs_errno(rc);
+        }
+        st.type = ts.type;
+        st.bytes = ts.size;
+        st.mtime = ts.mtime;
+        st.id = ts.ino;
+    } else {
+        FatNode n;
+        rc = fat_lookup(&v->fat, path, len, &n);
+        if (rc) {
+            return volume_errno(rc);
+        }
+        st.type = n.is_dir ? 2 : 1;
+        st.bytes = n.size;
+        st.id = n.first_cluster;
+    }
+    return copy_to_user(p->cr3, buf, &st, sizeof(st)) ? -TWEAK_ERR_FAULT : 0;
 }
 
 /* ------------------------------------------------------- M7: PE images */
@@ -2079,6 +2225,21 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_DISPLAY_MAP:
         ret = sys_display_map(p, a0);
+        break;
+    case TWEAK_SYS_FS_MKDIR:
+        ret = sys_fs_mkdir(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_FS_REMOVE:
+        ret = sys_fs_remove(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_FS_RENAME:
+        ret = sys_fs_rename(p, a0, a1, a2, a3, a4);
+        break;
+    case TWEAK_SYS_FILE_SET_SIZE:
+        ret = sys_file_set_size(p, (i64)a0, a1);
+        break;
+    case TWEAK_SYS_FS_STAT:
+        ret = sys_fs_stat(p, a0, a1, a2, a3, a4);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

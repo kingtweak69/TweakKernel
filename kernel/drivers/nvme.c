@@ -8,7 +8,7 @@
 #include "tweak/pmm.h"
 #include "tweak/string.h"
 
-/* NVMe 1.x, polled, read-only (M7).
+/* NVMe 1.x, polled (M7; writes and flush since M9).
  *
  * One admin queue pair and one I/O queue pair per controller, both 16
  * entries, completion by phase-bit polling with interrupts left disabled
@@ -187,6 +187,42 @@ static int nvme_read(BlockDev *dev, u64 lba, u32 count, void *buf) {
     return 0;
 }
 
+static int nvme_write(BlockDev *dev, u64 lba, u32 count, const void *buf) {
+    Nvme *c = dev->priv;
+    const u8 *in = buf;
+    if (count == 0 || lba >= dev->sectors || count > dev->sectors - lba) {
+        return -1;
+    }
+    while (count) {
+        u32 n = count > 8 ? 8 : count;
+        tweak_memcpy(c->bounce, in, (u64)n * BLK_SECTOR);
+        NvmeCmd cmd;
+        tweak_memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode = 0x01; /* Write */
+        cmd.nsid = 1;
+        cmd.prp1 = c->bounce_phys;
+        cmd.cdw10 = (u32)lba;
+        cmd.cdw11 = (u32)(lba >> 32);
+        cmd.cdw12 = n - 1;
+        if (submit(c, &c->io, &cmd, 0) != 0) {
+            return -1;
+        }
+        in += (u64)n * BLK_SECTOR;
+        lba += n;
+        count -= n;
+    }
+    return 0;
+}
+
+static int nvme_flush(BlockDev *dev) {
+    Nvme *c = dev->priv;
+    NvmeCmd cmd;
+    tweak_memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = 0x00; /* Flush: the volatile write cache reaches media */
+    cmd.nsid = 1;
+    return submit(c, &c->io, &cmd, 0) == 0 ? 0 : -1;
+}
+
 static int start(const PciFunc *f) {
     if (g_nctrl >= MAX_CTRL) {
         return -1;
@@ -287,13 +323,17 @@ static int start(const PciFunc *f) {
     c->dev.name[5] = 0;
     c->dev.sectors = nsze;
     c->dev.read = nvme_read;
+    /* Namespace attribute NSATTR bit 0: write protected. */
+    int ro = (id[99] & 1) != 0;
+    c->dev.write = ro ? 0 : nvme_write;
+    c->dev.flush = nvme_flush;
     c->dev.priv = c;
     if (blk_register(&c->dev) != 0) {
         return -1;
     }
     g_nctrl++;
-    klog("nvme: %s at %u:%u.%u bar=%p sectors=%u\n", c->dev.name, f->bus, f->dev, f->fn, (void *)bar,
-         (unsigned)nsze);
+    klog("nvme: %s at %u:%u.%u bar=%p sectors=%u %s\n", c->dev.name, f->bus, f->dev, f->fn, (void *)bar,
+         (unsigned)nsze, ro ? "read-only" : "read-write");
     return 0;
 }
 

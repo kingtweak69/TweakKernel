@@ -1,6 +1,7 @@
 //! Files on mounted volumes. Paths are `N:/dir/file` (volume N) or
-//! volume-relative; both separators work and matching is
-//! case-insensitive (FAT semantics). Read-only for now.
+//! relative to the root volume; both separators work and matching is
+//! case-insensitive. FAT volumes are read-only; TweakFS volumes (the native
+//! root) are writable, and every change is one atomic, durable commit.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,14 +10,27 @@ use crate::error::check;
 use crate::handle::Handle;
 use crate::{Error, Result, sys};
 
-/// Splits `"1:/a/b"` into (1, "/a/b"); a path without a prefix is on volume 0.
+/// The volume the system booted from (`TWEAKOS_ROOT`), 0 if unknown.
+pub fn root_volume() -> u64 {
+    crate::start::var("TWEAKOS_ROOT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Splits `"1:/a/b"` into (1, "/a/b"); a path without a prefix is on the
+/// root volume.
 pub fn split_volume(path: &str) -> (u64, &str) {
     if let Some((v, rest)) = path.split_once(':')
         && let Ok(n) = v.parse::<u64>()
     {
         return (n, rest);
     }
-    (0, path)
+    (root_volume(), path)
+}
+
+fn vol_path(path: &str) -> (u64, &str) {
+    let (vol, p) = split_volume(path);
+    (vol, p.trim_matches(['/', '\\']))
 }
 
 pub struct File {
@@ -26,8 +40,20 @@ pub struct File {
 
 impl File {
     pub fn open(path: &str) -> Result<File> {
-        let (vol, p) = split_volume(path);
-        let p = p.trim_start_matches(['/', '\\']);
+        File::open_with(path, 0)
+    }
+
+    /// Creates (or truncates) a file for writing.
+    pub fn create(path: &str) -> Result<File> {
+        File::open_with(
+            path,
+            sys::OPEN_WRITE | sys::OPEN_CREATE | sys::OPEN_TRUNCATE,
+        )
+    }
+
+    /// Opens with `sys::OPEN_*` flags.
+    pub fn open_with(path: &str, flags: u64) -> Result<File> {
+        let (vol, p) = vol_path(path);
         if p.is_empty() {
             return Err(Error::Inval);
         }
@@ -37,7 +63,7 @@ impl File {
                 vol,
                 p.as_ptr() as u64,
                 p.len() as u64,
-                0,
+                flags,
                 0,
                 0,
             )
@@ -79,6 +105,54 @@ impl File {
         Ok(r as usize)
     }
 
+    /// Writes all of `buf` at `offset`, at most 1 MiB per (atomic) call.
+    pub fn write_at(&mut self, buf: &[u8], offset: u64) -> Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = core::cmp::min(buf.len() - done, 1 << 20);
+            check(unsafe {
+                sys::call6(
+                    sys::FILE_WRITE,
+                    self.h.raw() as u64,
+                    buf[done..].as_ptr() as u64,
+                    n as u64,
+                    offset + done as u64,
+                    0,
+                    0,
+                )
+            })?;
+            done += n;
+        }
+        self.size = core::cmp::max(self.size, offset + buf.len() as u64);
+        Ok(())
+    }
+
+    /// Appends at the current end of the file.
+    pub fn append(&mut self, buf: &[u8]) -> Result<()> {
+        let end = self.refresh_size()?;
+        self.write_at(buf, end)
+    }
+
+    pub fn set_len(&mut self, size: u64) -> Result<()> {
+        check(unsafe { sys::call(sys::FILE_SET_SIZE, self.h.raw() as u64, size, 0) })?;
+        self.size = size;
+        Ok(())
+    }
+
+    pub fn refresh_size(&mut self) -> Result<u64> {
+        let mut info = sys::FileInfo::default();
+        check(unsafe {
+            sys::call(
+                sys::FILE_QUERY,
+                self.h.raw() as u64,
+                &mut info as *mut _ as u64,
+                0,
+            )
+        })?;
+        self.size = info.size;
+        Ok(info.size)
+    }
+
     pub fn read_all(&self) -> Result<Vec<u8>> {
         let mut out = alloc::vec![0u8; self.size as usize];
         let mut off = 0usize;
@@ -107,8 +181,7 @@ pub struct DirEntry {
 
 /// Lists a directory (`"0:/"` for a volume root).
 pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
-    let (vol, p) = split_volume(path);
-    let p = p.trim_matches(['/', '\\']);
+    let (vol, p) = vol_path(path);
     let mut out = Vec::new();
     let mut e = sys::DirEntry {
         size: 0,
@@ -141,11 +214,78 @@ pub fn read_dir(path: &str) -> Result<Vec<DirEntry>> {
     Ok(out)
 }
 
+pub fn create_dir(path: &str) -> Result<()> {
+    let (vol, p) = vol_path(path);
+    check(unsafe { sys::call(sys::FS_MKDIR, vol, p.as_ptr() as u64, p.len() as u64) }).map(|_| ())
+}
+
+/// Removes a file or an empty directory.
+pub fn remove(path: &str) -> Result<()> {
+    let (vol, p) = vol_path(path);
+    check(unsafe { sys::call(sys::FS_REMOVE, vol, p.as_ptr() as u64, p.len() as u64) }).map(|_| ())
+}
+
+/// Renames within one volume (a file may replace a file).
+pub fn rename(from: &str, to: &str) -> Result<()> {
+    let (va, a) = vol_path(from);
+    let (vb, b) = vol_path(to);
+    if va != vb {
+        return Err(Error::Inval);
+    }
+    check(unsafe {
+        sys::call6(
+            sys::FS_RENAME,
+            va,
+            a.as_ptr() as u64,
+            a.len() as u64,
+            b.as_ptr() as u64,
+            b.len() as u64,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+pub fn stat(path: &str) -> Result<sys::Stat> {
+    let (vol, p) = vol_path(path);
+    let mut st = sys::Stat::default();
+    check(unsafe {
+        sys::call6(
+            sys::FS_STAT,
+            vol,
+            p.as_ptr() as u64,
+            p.len() as u64,
+            &mut st as *mut _ as u64,
+            32,
+            0,
+        )
+    })?;
+    Ok(st)
+}
+
+/// Copies a file (possibly across volumes); returns the bytes copied.
+pub fn copy(from: &str, to: &str) -> Result<u64> {
+    let src = File::open(from)?;
+    let mut dst = File::create(to)?;
+    let mut buf = alloc::vec![0u8; 256 << 10];
+    let mut off = 0u64;
+    loop {
+        let n = src.read_at(&mut buf, off)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_at(&buf[..n], off)?;
+        off += n as u64;
+    }
+    Ok(off)
+}
+
 pub struct Volume {
     pub index: u64,
     pub fs_type: u32,
     pub label: String,
     pub bytes: u64,
+    pub writable: bool,
 }
 
 pub fn volumes() -> Vec<Volume> {
@@ -174,6 +314,7 @@ pub fn volumes() -> Vec<Volume> {
             fs_type: v.fs_type,
             label: String::from_utf8_lossy(&v.label[..len]).into_owned(),
             bytes: v.sectors * 512,
+            writable: v.flags & 1 == 0,
         });
     }
     out

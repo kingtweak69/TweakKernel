@@ -58,49 +58,127 @@ KFile *file_create(u64 initial, u64 cap, int *err) {
     return f;
 }
 
-KFile *file_open_volume(u32 volume, const char *path, u64 len, int *err) {
+static KFile *file_slot(void) {
+    for (int i = 0; i < FILE_CAP; i++) {
+        if (g_file[i].obj.refs == 0) {
+            return &g_file[i];
+        }
+    }
+    return 0;
+}
+
+KFile *file_open_volume(u32 volume, const char *path, u64 len, u32 flags, int *err) {
     Volume *v = volume_get(volume);
     if (!v) {
         *err = -TWEAK_ERR_NOENT;
         return 0;
     }
-    FatNode node;
-    int rc = fat_lookup(&v->fat, path, len, &node);
-    if (rc != FAT_OK) {
-        *err = volume_errno(rc);
-        return 0;
-    }
-    if (node.is_dir) {
+    if ((flags & ~(u32)(TWEAK_OPEN_WRITE | TWEAK_OPEN_CREATE | TWEAK_OPEN_TRUNCATE | TWEAK_OPEN_EXCLUSIVE)) ||
+        ((flags & (TWEAK_OPEN_CREATE | TWEAK_OPEN_TRUNCATE)) && !(flags & TWEAK_OPEN_WRITE)) ||
+        ((flags & TWEAK_OPEN_EXCLUSIVE) && !(flags & TWEAK_OPEN_CREATE))) {
         *err = -TWEAK_ERR_INVAL;
         return 0;
     }
-    KFile *f = 0;
-    for (int i = 0; i < FILE_CAP && !f; i++) {
-        if (g_file[i].obj.refs == 0) {
-            f = &g_file[i];
-        }
+    if ((flags & TWEAK_OPEN_WRITE) && !volume_writable(v)) {
+        *err = -TWEAK_ERR_PERM;
+        return 0;
     }
+    KFile *f = file_slot();
     if (!f) {
         *err = -TWEAK_ERR_NOMEM;
         return 0;
     }
+    if (v->kind == VOL_FAT) {
+        FatNode node;
+        int rc = fat_lookup(&v->fat, path, len, &node);
+        if (rc != FAT_OK || node.is_dir) {
+            *err = rc != FAT_OK ? volume_errno(rc) : -TWEAK_ERR_INVAL;
+            return 0;
+        }
+        tweak_memset(f, 0, sizeof(*f));
+        kobj_init(&f->obj, KOBJ_FILE, &g_file_ops, KOBJ_REF_MAX);
+        f->backend = FILE_VOLUME;
+        f->volume = volume;
+        f->node = node;
+        f->size = node.size;
+        f->cap = node.size;
+        *err = 0;
+        return f;
+    }
+    TfsStat st;
+    int rc = (flags & TWEAK_OPEN_CREATE)
+                 ? tfs_create(v->tfs, path, len, TFS_FILE, (flags & TWEAK_OPEN_EXCLUSIVE) != 0, &st)
+                 : tfs_lookup(v->tfs, path, len, &st);
+    if (rc == 0 && st.type != TFS_FILE) {
+        rc = TFS_E_ISDIR;
+    }
+    if (rc == 0 && (flags & TWEAK_OPEN_TRUNCATE) && st.size) {
+        rc = tfs_truncate(v->tfs, st.ino, 0);
+        st.size = 0;
+    }
+    if (rc) {
+        *err = volume_tfs_errno(rc);
+        return 0;
+    }
     tweak_memset(f, 0, sizeof(*f));
     kobj_init(&f->obj, KOBJ_FILE, &g_file_ops, KOBJ_REF_MAX);
-    f->backend = FILE_VOLUME;
+    f->backend = FILE_TFS;
     f->volume = volume;
-    f->node = node;
-    f->size = node.size;
-    f->cap = node.size;
+    f->ino = st.ino;
+    f->size = st.size;
+    f->cap = st.size;
     *err = 0;
     return f;
 }
 
-i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len) {
-    if (offset >= f->size || len == 0) {
+int file_tfs_open(u32 volume, u32 ino) {
+    for (int i = 0; i < FILE_CAP; i++) {
+        const KFile *f = &g_file[i];
+        if (f->obj.refs && f->backend == FILE_TFS && f->volume == volume && f->ino == ino) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Current size: TweakFS files change under other handles. */
+static u64 file_size(KFile *f) {
+    if (f->backend == FILE_TFS) {
+        Volume *v = volume_get(f->volume);
+        TfsStat st;
+        if (v && tfs_stat(v->tfs, f->ino, &st) == 0) {
+            f->size = f->cap = st.size;
+        }
+    }
+    return f->size;
+}
+
+int file_set_size(KFile *f, u64 size) {
+    if (f->backend == FILE_RAM) {
+        if (size > f->cap) {
+            return -TWEAK_ERR_NOMEM;
+        }
+        if (size > f->size) {
+            tweak_memset(f->data + f->size, 0, size - f->size);
+        }
+        f->size = size;
         return 0;
     }
-    if (len > f->size - offset) {
-        len = f->size - offset;
+    if (f->backend != FILE_TFS) {
+        return -TWEAK_ERR_PERM;
+    }
+    Volume *v = volume_get(f->volume);
+    int rc = v ? tfs_truncate(v->tfs, f->ino, size) : TFS_E_IO;
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len) {
+    u64 size = file_size(f);
+    if (offset >= size || len == 0) {
+        return 0;
+    }
+    if (len > size - offset) {
+        len = size - offset;
     }
     if (f->backend == FILE_RAM) {
         tweak_memcpy(buf, f->data + offset, len);
@@ -109,6 +187,10 @@ i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len) {
     Volume *v = volume_get(f->volume);
     if (!v) {
         return -TWEAK_ERR_IO;
+    }
+    if (f->backend == FILE_TFS) {
+        i64 got = tfs_read(v->tfs, f->ino, offset, buf, len);
+        return got < 0 ? volume_tfs_errno((int)got) : got;
     }
     i64 got = fat_read(&v->fat, &f->node, offset, buf, len);
     return got < 0 ? volume_errno((int)got) : got;
@@ -123,7 +205,7 @@ i64 file_read(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
     if (len > FILE_MAX_BYTES) {
         return -TWEAK_ERR_INVAL;
     }
-    if (offset >= f->size || len == 0) {
+    if (offset >= file_size(f) || len == 0) {
         return 0;
     }
     u64 avail = f->size - offset;
@@ -166,8 +248,32 @@ i64 file_write(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
     if (!f) {
         return -TWEAK_ERR_BADH;
     }
+    if (f->backend == FILE_TFS) {
+        /* One transaction per call: copy the whole span in first (1 MiB
+         * at most), so the write is atomic and a bad buffer changes
+         * nothing. */
+        if (len == 0) {
+            return 0;
+        }
+        if (len > FILE_MAX_BYTES) {
+            return -TWEAK_ERR_INVAL;
+        }
+        Volume *v = volume_get(f->volume);
+        u8 *kbuf = kmalloc(len);
+        if (!v || !kbuf) {
+            kfree(kbuf);
+            return v ? -TWEAK_ERR_NOMEM : -TWEAK_ERR_IO;
+        }
+        if (copy_from_user(cr3, kbuf, user, len) != 0) {
+            kfree(kbuf);
+            return -TWEAK_ERR_FAULT;
+        }
+        i64 w = tfs_write(v->tfs, f->ino, offset, kbuf, len);
+        kfree(kbuf);
+        return w < 0 ? volume_tfs_errno((int)w) : w;
+    }
     if (f->backend != FILE_RAM) {
-        return -TWEAK_ERR_PERM; /* volumes are mounted read-only */
+        return -TWEAK_ERR_PERM; /* FAT volumes are mounted read-only */
     }
     if (len == 0) {
         return 0;
@@ -184,8 +290,8 @@ i64 file_write(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
     return (i64)len;
 }
 
-void file_info(const KFile *f, u64 *size, u64 *cap) {
-    *size = f->size;
+void file_info(KFile *f, u64 *size, u64 *cap) {
+    *size = file_size(f);
     *cap = f->cap;
 }
 

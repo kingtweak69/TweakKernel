@@ -17,7 +17,7 @@
  * after the dispatcher lock), as noted in ARCHITECTURE.md.
  */
 
-#define FILE_CAP 16
+#define FILE_CAP 64 /* M9: was 16; a native root keeps more files open */
 #define FILE_MAX_BYTES (1ULL << 20) /* 1 MiB per RAM file */
 #define COMPLETION_CAP 16
 #define COMPLETION_Q 32
@@ -26,7 +26,8 @@
  * mounted volume (FS_OPEN). Volume files keep their FAT node, including its
  * sequential-read cursor, so streaming reads do not rewalk the chain. */
 #define FILE_RAM 0u
-#define FILE_VOLUME 1u
+#define FILE_VOLUME 1u /* FAT, read-only */
+#define FILE_TFS 2u    /* M9: TweakFS; writable when opened for write */
 
 typedef struct KFile {
     KObject obj;
@@ -36,6 +37,7 @@ typedef struct KFile {
     u32 backend;
     u32 volume;
     FatNode node;
+    u32 ino; /* FILE_TFS */
 } KFile;
 
 /* One completion record. Mirrors nothing in Win32 ABI: these are our fields. */
@@ -58,9 +60,14 @@ typedef struct KCompletion {
 KFile *file_create(u64 initial, u64 cap, int *err);
 i64 file_read(KFile *f, u64 cr3, u64 user, u64 len, u64 offset);
 i64 file_write(KFile *f, u64 cr3, u64 user, u64 len, u64 offset);
-void file_info(const KFile *f, u64 *size, u64 *cap);
-/* M7: opens path on a mounted volume. Directories are refused (INVAL). */
-KFile *file_open_volume(u32 volume, const char *path, u64 len, int *err);
+void file_info(KFile *f, u64 *size, u64 *cap);
+/* M7: opens path on a mounted volume. Directories are refused (INVAL).
+ * M9: flags are TWEAK_OPEN_* (WRITE needs a writable volume). */
+KFile *file_open_volume(u32 volume, const char *path, u64 len, u32 flags, int *err);
+/* M9: resizes a RAM file (within its capacity) or a TweakFS file. */
+int file_set_size(KFile *f, u64 size);
+/* M9: is a TweakFS inode open as a file? (removal/replacement is refused) */
+int file_tfs_open(u32 volume, u32 ino);
 /* M7: kernel-buffer read from either backend. Returns bytes or -TWEAK_ERR_*. */
 i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len);
 u32 file_live_count(void);

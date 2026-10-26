@@ -16,6 +16,8 @@
 #include "kernel/platform/pc/pit.h"
 #include "kernel/drivers/nvme.h"
 #include "kernel/platform/pc/ps2.h"
+#include "kernel/platform/pc/rtc.h"
+#include "tweak/clock.h"
 #include "tweak/display.h"
 #include "tweak/input.h"
 #include "tweak/volume.h"
@@ -151,6 +153,11 @@ void kmain(TweakHandoff *handoff) {
 
     klog("M0_OK %s %s idle ticks=%u\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION,
          (unsigned)timer_ticks());
+
+    /* M9: wall clock for file timestamps. */
+    u64 epoch = rtc_read_epoch();
+    clock_set_boot(epoch);
+    klog("rtc: epoch=%u\n", (unsigned)epoch);
 
     /* M7: storage. Must run before the first user address space exists, so
      * every user PML4 inherits the kernel MMIO window. */

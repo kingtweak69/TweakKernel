@@ -13,7 +13,9 @@ and relocates the image, sets up the Windows x64 entry state, and can hand
 the new process to a user-mode loader image that resolves its imports.
 After its boot checks it starts TweakOS Native: a Rust `init` and a session
 shell on the framebuffer with the keyboard, built from `native/` on the
-`tweak-rt` runtime and loaded from disk as static ELF executables.
+`tweak-rt` runtime and loaded from disk as static ELF executables. The native
+root is TweakFS ([docs/TWEAKFS.md](docs/TWEAKFS.md)), TweakOS's own
+copy-on-write filesystem with atomic, crash-safe commits.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
 themselves provide Windows application compatibility.
@@ -36,7 +38,7 @@ required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
-              # build/data.img  (NVMe data disk: FAT32 + FAT16, TweakOS/System, test .exe/.dll)
+              # build/data.img  (NVMe data disk: FAT32 + FAT16 + the TweakFS root)
 make test     # host unit tests (production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU, type into the native session, require the serial proof
@@ -77,7 +79,7 @@ kernel/drivers/       NVMe
 kernel/platform/uefi/ UEFI memory-type normalizer
 include/tweak/        kernel-facing headers
 linker/               kernel ELF and EFI ELF scripts
-scripts/              ISR generator, disk image, QEMU runner
+scripts/              ISR generator, disk images, TweakFS tool, QEMU runner and driver
 tests/                host tests (no libc linked into the kernel)
 user/                 embedded ring-3 acceptance programs and the native ABI stubs
 user/pe/              Windows test programs (clang + lld-link) run from the data disk

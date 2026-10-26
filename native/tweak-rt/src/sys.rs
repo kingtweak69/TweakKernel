@@ -34,6 +34,18 @@ pub const INPUT_OPEN: u64 = 83;
 pub const INPUT_READ: u64 = 84;
 pub const DISPLAY_INFO: u64 = 85;
 pub const DISPLAY_MAP: u64 = 86;
+pub const FILE_WRITE: u64 = 64;
+pub const FS_MKDIR: u64 = 87;
+pub const FS_REMOVE: u64 = 88;
+pub const FS_RENAME: u64 = 89;
+pub const FILE_SET_SIZE: u64 = 90;
+pub const FS_STAT: u64 = 91;
+
+pub const OPEN_WRITE: u64 = 1;
+pub const OPEN_CREATE: u64 = 2;
+pub const OPEN_TRUNCATE: u64 = 4;
+pub const OPEN_EXCLUSIVE: u64 = 8;
+pub const FS_TWEAKFS: u32 = 0x7F5;
 
 pub const WAIT_TIMEOUT: i64 = 0x102;
 pub const WAIT_INFINITE: u64 = !0;
@@ -180,6 +192,17 @@ pub struct DisplayInfo {
     pub bytes: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Stat {
+    pub size: u32,
+    pub kind: u32, // 1 file, 2 directory
+    pub bytes: u64,
+    pub mtime: u64,
+    pub id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Stat>() == 32);
 const _: () = assert!(core::mem::size_of::<Spawn>() == 160);
 const _: () = assert!(core::mem::size_of::<Startup>() == 176);
 const _: () = assert!(core::mem::size_of::<DirEntry>() == 272);

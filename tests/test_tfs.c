@@ -1,0 +1,515 @@
+/* TweakFS host tests: kernel/core/tfs.c on a RAM disk.
+ *
+ * Every operation is checked against a model and followed by a full fsck.
+ * The crash test cuts the power after every possible sector write of an
+ * operation (including inside the superblock write), remounts, and requires
+ * the volume to be consistent and equal to either the state before or the
+ * state after the operation. The image comes from scripts/tweakfs.py (the
+ * independent implementation), and the result is written back so the build
+ * can check it with the same tool. */
+#include "tweak/heap.h"
+#include "tweak/string.h"
+#include "tweak/tfs.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int passed, failed;
+#define CHECK(c)                                                                                                       \
+    do {                                                                                                               \
+        if (c)                                                                                                         \
+            passed++;                                                                                                  \
+        else {                                                                                                         \
+            failed++;                                                                                                  \
+            printf("FAIL line %d: %s\n", __LINE__, #c);                                                                \
+        }                                                                                                              \
+    } while (0)
+
+typedef struct {
+    u8 *img;
+    u64 bytes;
+    long budget;   /* sector writes left; -1 = unlimited */
+    long writes;   /* sectors written */
+    int flushes;
+    int fail_reads;
+} Disk;
+
+static int d_read(void *ctx, u64 lba, u32 n, void *buf) {
+    Disk *d = ctx;
+    if (d->fail_reads || lba * 512 + (u64)n * 512 > d->bytes) return -1;
+    memcpy(buf, d->img + lba * 512, (u64)n * 512);
+    return 0;
+}
+
+static int d_write(void *ctx, u64 lba, u32 n, const void *buf) {
+    Disk *d = ctx;
+    if (lba * 512 + (u64)n * 512 > d->bytes) return -1;
+    for (u32 i = 0; i < n; i++) {
+        if (d->budget == 0) return -1; /* power is gone: nothing more lands */
+        memcpy(d->img + (lba + i) * 512, (const u8 *)buf + i * 512, 512);
+        d->writes++;
+        if (d->budget > 0) d->budget--;
+    }
+    return 0;
+}
+
+static int d_flush(void *ctx) {
+    Disk *d = ctx;
+    d->flushes++;
+    return d->budget == 0 ? -1 : 0;
+}
+
+static u64 fixed_now(void) { return 1761436800ULL; /* 2025-10-26 */ }
+
+static TfsDev dev_of(Disk *d) {
+    TfsDev dev = {d, d_read, d_write, d_flush, fixed_now};
+    return dev;
+}
+
+static Disk g_disk;
+static TfsVol g_v;
+
+static int fsck_ok(TfsVol *v, const char *where) {
+    TfsCheck c;
+    int rc = tfs_fsck(v, &c);
+    if (rc) printf("  fsck after %s: %s\n", where, c.why ? c.why : "?");
+    return rc == 0;
+}
+
+static int slen(const char *s) { return (int)strlen(s); }
+
+static i64 cat(TfsVol *v, const char *path, u8 *buf, u64 cap) {
+    TfsStat st;
+    int rc = tfs_lookup(v, path, (u64)slen(path), &st);
+    if (rc) return rc;
+    return tfs_read(v, st.ino, 0, buf, cap);
+}
+
+static int put(TfsVol *v, const char *path, const void *data, u64 len) {
+    TfsStat st;
+    int rc = tfs_create(v, path, (u64)slen(path), TFS_FILE, 0, &st);
+    if (rc) return rc;
+    if (st.size > len) {
+        rc = tfs_truncate(v, st.ino, len);
+        if (rc) return rc;
+    }
+    i64 w = tfs_write(v, st.ino, 0, data, len);
+    return w < 0 ? (int)w : 0;
+}
+
+static u8 pat(u64 i, u32 seed) { return (u8)((i * 2654435761u + seed) >> 13); }
+
+static void test_basic(void) {
+    TfsVol *v = &g_v;
+    TfsStat st;
+    u8 *buf = malloc(4 << 20);
+    CHECK(fsck_ok(v, "mount"));
+    CHECK(tfs_lookup(v, "", 0, &st) == 0 && st.ino == TFS_ROOT_INO && st.type == TFS_DIR);
+    CHECK(cat(v, "TweakOS/System/hello.txt", buf, 100) == 6 && memcmp(buf, "hello\n", 6) == 0);
+    CHECK(cat(v, "/tweakos/SYSTEM/HELLO.TXT", buf, 100) == 6); /* case-insensitive */
+
+    /* Create, write, read back, extend, overwrite the middle. */
+    CHECK(tfs_create(v, "Home", 4, TFS_DIR, 1, &st) == 0 && st.type == TFS_DIR);
+    CHECK(tfs_create(v, "Home", 4, TFS_DIR, 1, &st) == TFS_E_EXIST);
+    CHECK(tfs_create(v, "Users", 5, TFS_DIR, 1, &st) == TFS_E_EXIST); /* made by mkfs */
+    CHECK(tfs_create(v, "users", 5, TFS_DIR, 0, &st) == 0); /* existing, non-exclusive */
+    CHECK(tfs_create(v, "Users/a.txt", 11, TFS_FILE, 1, &st) == 0 && st.size == 0);
+    u32 a = st.ino;
+    CHECK(tfs_write(v, a, 0, "abc", 3) == 3);
+    CHECK(tfs_read(v, a, 0, buf, 10) == 3 && memcmp(buf, "abc", 3) == 0);
+    CHECK(tfs_write(v, a, 10000, "Z", 1) == 1); /* a hole */
+    CHECK(tfs_stat(v, a, &st) == 0 && st.size == 10001);
+    CHECK(tfs_read(v, a, 0, buf, 20000) == 10001 && buf[5000] == 0 && buf[10000] == 'Z' && buf[2] == 'c');
+    CHECK(tfs_write(v, a, 1, "XY", 2) == 2 && tfs_read(v, a, 0, buf, 4) == 4 && memcmp(buf, "aXY", 3) == 0);
+    CHECK(fsck_ok(v, "small writes"));
+
+    /* A file through the indirect and double-indirect ranges (> 2 MiB). */
+    u64 big = (12 + 512 + 40) * 4096ULL + 777;
+    for (u64 i = 0; i < big; i++) buf[i] = pat(i, 7);
+    CHECK(tfs_create(v, "Users/big.bin", 13, TFS_FILE, 1, &st) == 0);
+    u32 b = st.ino;
+    for (u64 off = 0; off < big; off += 1 << 20) {
+        u64 n = big - off < (1 << 20) ? big - off : (1 << 20);
+        CHECK(tfs_write(v, b, off, buf + off, n) == (i64)n);
+    }
+    memset(buf, 0, big);
+    CHECK(tfs_read(v, b, 0, buf, big) == (i64)big);
+    int same = 1;
+    for (u64 i = 0; i < big; i++) same &= buf[i] == pat(i, 7);
+    CHECK(same);
+    CHECK(fsck_ok(v, "big file"));
+    /* Shrink into the indirect range, then extend: the tail reads zero. */
+    CHECK(tfs_truncate(v, b, 13 * 4096 + 5) == 0);
+    CHECK(tfs_stat(v, b, &st) == 0 && st.size == 13 * 4096 + 5);
+    CHECK(tfs_truncate(v, b, 20 * 4096) == 0);
+    CHECK(tfs_read(v, b, 13 * 4096, buf, 4096) == 4096 && buf[4] == pat(13 * 4096 + 4, 7) && buf[5] == 0 &&
+          buf[4095] == 0);
+    CHECK(fsck_ok(v, "truncate"));
+    TfsCheck c1;
+    CHECK(tfs_fsck(v, &c1) == 0);
+    CHECK(tfs_truncate(v, b, 0) == 0);
+    TfsCheck c2;
+    CHECK(tfs_fsck(v, &c2) == 0 && c2.used_blocks < c1.used_blocks);
+
+    /* Errors. */
+    CHECK(tfs_create(v, "Users/a.txt/x", 13, TFS_FILE, 0, &st) == TFS_E_NOTDIR);
+    CHECK(tfs_create(v, "nope/x", 6, TFS_FILE, 0, &st) == TFS_E_NOENT);
+    CHECK(tfs_create(v, "Users/../x", 10, TFS_FILE, 0, &st) == TFS_E_PATH);
+    CHECK(tfs_create(v, "Users/bad\x01", 10, TFS_FILE, 0, &st) == TFS_E_PATH);
+    CHECK(tfs_create(v, "Users", 5, TFS_FILE, 0, &st) == TFS_E_ISDIR);
+    CHECK(tfs_create(v, "Users/a.txt", 11, TFS_DIR, 0, &st) == TFS_E_EXIST);
+    CHECK(tfs_create(v, "", 0, TFS_DIR, 0, &st) == TFS_E_EXIST);
+    char longn[300];
+    memset(longn, 'n', sizeof(longn));
+    CHECK(tfs_create(v, longn, 256, TFS_FILE, 0, &st) == TFS_E_PATH);
+    CHECK(tfs_create(v, longn, 255, TFS_FILE, 0, &st) == 0); /* the maximum */
+    CHECK(tfs_remove(v, longn, 255, 0, 0) == 0);
+    CHECK(tfs_write(v, TFS_ROOT_INO, 0, "x", 1) == TFS_E_ISDIR);
+    CHECK(tfs_read(v, TFS_ROOT_INO, 0, buf, 1) == TFS_E_ISDIR);
+    CHECK(tfs_remove(v, "Users", 5, 0, 0) == TFS_E_NOTEMPTY);
+    CHECK(tfs_remove(v, "", 0, 0, 0) == TFS_E_BUSY);
+    CHECK(tfs_remove(v, "Users/none", 10, 0, 0) == TFS_E_NOENT);
+    CHECK(fsck_ok(v, "errors"));
+
+    /* Rename: same directory, case-only, across directories, replacing a
+     * file, refusing directory cycles and a directory over a file. */
+    CHECK(tfs_rename(v, "Users/a.txt", 11, "Users/b.txt", 11, 0, 0) == 0);
+    CHECK(tfs_lookup(v, "Users/a.txt", 11, &st) == TFS_E_NOENT && tfs_lookup(v, "Users/b.txt", 11, &st) == 0 &&
+          st.ino == a);
+    CHECK(tfs_rename(v, "Users/b.txt", 11, "Users/B.TXT", 11, 0, 0) == 0);
+    char name[256];
+    int found_upper = 0;
+    TfsStat ud;
+    CHECK(tfs_lookup(v, "Users", 5, &ud) == 0);
+    for (u32 i = 0; tfs_readdir(v, ud.ino, i, &st, name, sizeof(name)) == 1; i++) found_upper |= !strcmp(name, "B.TXT");
+    CHECK(found_upper);
+    CHECK(tfs_create(v, "Users/sub", 9, TFS_DIR, 1, &st) == 0);
+    CHECK(tfs_rename(v, "Users/B.TXT", 11, "Users/sub/c.txt", 15, 0, 0) == 0);
+    CHECK(cat(v, "Users/sub/c.txt", buf, 4) == 4 && buf[0] == 'a');
+    CHECK(put(v, "Users/d.txt", "ddd", 3) == 0);
+    CHECK(tfs_rename(v, "Users/d.txt", 11, "Users/sub/c.txt", 15, 0, 0) == 0); /* replaces */
+    CHECK(cat(v, "Users/sub/c.txt", buf, 10) == 3 && buf[0] == 'd');
+    CHECK(tfs_rename(v, "Users", 5, "Users/sub/x", 11, 0, 0) == TFS_E_PATH); /* into itself */
+    CHECK(tfs_rename(v, "Users/sub", 9, "Users/sub/c.txt", 15, 0, 0) == TFS_E_PATH);
+    CHECK(put(v, "Users/e.txt", "e", 1) == 0);
+    CHECK(tfs_rename(v, "Users/sub", 9, "Users/e.txt", 11, 0, 0) == TFS_E_EXIST);
+    CHECK(tfs_rename(v, "Users/missing", 13, "Users/z", 7, 0, 0) == TFS_E_NOENT);
+    CHECK(tfs_rename(v, "", 0, "Users/z", 7, 0, 0) == TFS_E_BUSY);
+    CHECK(fsck_ok(v, "rename"));
+
+    /* The busy callback protects open inodes. */
+    TfsStat est;
+    CHECK(tfs_lookup(v, "Users/e.txt", 11, &est) == 0);
+    u32 busy_ino = est.ino;
+    int busy(void *ctx, u32 ino);
+    CHECK(tfs_remove(v, "Users/e.txt", 11, busy, &busy_ino) == TFS_E_BUSY);
+    CHECK(tfs_rename(v, "Users/big.bin", 13, "Users/e.txt", 11, busy, &busy_ino) == TFS_E_BUSY);
+    CHECK(tfs_remove(v, "Users/e.txt", 11, 0, 0) == 0);
+
+    /* A directory growing past one block, then emptied and removed. */
+    CHECK(tfs_create(v, "many", 4, TFS_DIR, 1, &st) == 0);
+    char path[300];
+    for (int i = 0; i < 300; i++) {
+        snprintf(path, sizeof(path), "many/file-with-a-longer-name-%03d.txt", i);
+        if (put(v, path, path, (u64)slen(path)) != 0) {
+            CHECK(0);
+            break;
+        }
+    }
+    TfsStat ms;
+    CHECK(tfs_lookup(v, "many", 4, &ms) == 0);
+    u32 count = 0;
+    while (tfs_readdir(v, ms.ino, count, &st, name, sizeof(name)) == 1) count++;
+    CHECK(count == 300);
+    CHECK(cat(v, "many/FILE-WITH-A-LONGER-NAME-123.TXT", buf, 100) == 36 && !memcmp(buf, "many/file-with-a-longer-name-123", 32));
+    for (int i = 0; i < 300; i += 2) {
+        snprintf(path, sizeof(path), "many/file-with-a-longer-name-%03d.txt", i);
+        CHECK(tfs_remove(v, path, (u64)slen(path), 0, 0) == 0);
+    }
+    for (int i = 0; i < 150; i++) {
+        snprintf(path, sizeof(path), "many/new%d", i); /* reuse freed slots */
+        CHECK(put(v, path, "n", 1) == 0);
+    }
+    CHECK(fsck_ok(v, "big directory"));
+    for (u32 i = 0;; i++) {
+        if (tfs_readdir(v, ms.ino, 0, &st, name, sizeof(name)) != 1) break;
+        snprintf(path, sizeof(path), "many/%s", name);
+        if (tfs_remove(v, path, (u64)slen(path), 0, 0) != 0) {
+            CHECK(0);
+            break;
+        }
+    }
+    CHECK(tfs_remove(v, "many", 4, 0, 0) == 0);
+    CHECK(fsck_ok(v, "emptied directory"));
+    free(buf);
+}
+
+int busy(void *ctx, u32 ino) { return *(u32 *)ctx == ino; }
+
+static void test_full(void) {
+    TfsVol *v = &g_v;
+    TfsStat st;
+    u8 *chunk = malloc(1 << 20);
+    memset(chunk, 0xAB, 1 << 20);
+    TfsCheck before;
+    CHECK(tfs_fsck(v, &before) == 0);
+    CHECK(tfs_create(v, "fill", 4, TFS_FILE, 1, &st) == 0);
+    u64 off = 0;
+    i64 rc = 0;
+    while ((rc = tfs_write(v, st.ino, off, chunk, 1 << 20)) > 0) off += 1 << 20;
+    CHECK(rc == TFS_E_NOSPC);
+    /* A failed transaction leaves nothing behind. */
+    CHECK(fsck_ok(v, "disk full"));
+    TfsStat fs;
+    CHECK(tfs_stat(v, st.ino, &fs) == 0 && fs.size == off);
+    /* Smaller writes still fit until the last block. */
+    while (tfs_write(v, st.ino, off, chunk, 4096) == 4096) off += 4096;
+    CHECK(fsck_ok(v, "disk full, small"));
+    CHECK(tfs_remove(v, "fill", 4, 0, 0) == 0);
+    TfsCheck after;
+    CHECK(tfs_fsck(v, &after) == 0 && after.used_blocks == before.used_blocks);
+    free(chunk);
+}
+
+/* Snapshot of everything a test cares about, to compare states. */
+typedef struct {
+    char text[8192];
+    int n;
+} Model;
+
+static void model_dir(TfsVol *v, u32 dir, const char *prefix, Model *m) {
+    char name[256];
+    TfsStat st;
+    for (u32 i = 0; tfs_readdir(v, dir, i, &st, name, sizeof(name)) == 1; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", prefix, name);
+        if (st.type == TFS_DIR) {
+            m->n += snprintf(m->text + m->n, sizeof(m->text) - (size_t)m->n, "D %s\n", path);
+            model_dir(v, st.ino, path, m);
+        } else {
+            static u8 buf[256 << 10];
+            i64 got = tfs_read(v, st.ino, 0, buf, sizeof(buf));
+            u32 sum = got > 0 ? tfs_crc32(buf, (u64)got) : 0;
+            m->n += snprintf(m->text + m->n, sizeof(m->text) - (size_t)m->n, "F %s %llu %08x\n", path,
+                             (unsigned long long)st.size, sum);
+        }
+    }
+}
+
+static void model(TfsVol *v, Model *m) {
+    m->n = 0;
+    m->text[0] = 0;
+    model_dir(v, TFS_ROOT_INO, "", m);
+}
+
+typedef int (*Op)(TfsVol *v);
+static int op_create(TfsVol *v) {
+    TfsStat st;
+    return tfs_create(v, "crash/new.bin", 13, TFS_FILE, 1, &st);
+}
+static int op_bigwrite(TfsVol *v) {
+    static u8 data[60000];
+    for (u32 i = 0; i < sizeof(data); i++) data[i] = pat(i, 3);
+    TfsStat st;
+    int rc = tfs_lookup(v, "crash/existing.bin", 18, &st);
+    if (rc) return rc;
+    i64 w = tfs_write(v, st.ino, 1000, data, sizeof(data));
+    return w < 0 ? (int)w : 0;
+}
+static int op_rename(TfsVol *v) { return tfs_rename(v, "crash/existing.bin", 18, "crash/moved/renamed.bin", 23, 0, 0); }
+static int op_remove(TfsVol *v) { return tfs_remove(v, "crash/existing.bin", 18, 0, 0); }
+static int op_truncate(TfsVol *v) {
+    TfsStat st;
+    int rc = tfs_lookup(v, "crash/existing.bin", 18, &st);
+    return rc ? rc : tfs_truncate(v, st.ino, 5000);
+}
+static int op_mkdir(TfsVol *v) {
+    TfsStat st;
+    return tfs_create(v, "crash/moved/deeper", 18, TFS_DIR, 1, &st);
+}
+
+static void test_crash(void) {
+    /* Base state for every crash run. */
+    TfsVol *v = &g_v;
+    TfsStat st;
+    CHECK(tfs_create(v, "crash", 5, TFS_DIR, 1, &st) == 0);
+    CHECK(tfs_create(v, "crash/moved", 11, TFS_DIR, 1, &st) == 0);
+    static u8 seed[70000];
+    for (u32 i = 0; i < sizeof(seed); i++) seed[i] = pat(i, 99);
+    CHECK(put(v, "crash/existing.bin", seed, sizeof(seed)) == 0);
+    u8 *base = malloc(g_disk.bytes);
+    memcpy(base, g_disk.img, g_disk.bytes);
+
+    struct {
+        const char *name;
+        Op op;
+    } ops[] = {{"create", op_create}, {"write", op_bigwrite}, {"rename", op_rename},
+               {"remove", op_remove}, {"truncate", op_truncate}, {"mkdir", op_mkdir}};
+    for (u32 k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+        /* Reference: the full operation, to know the "after" state and how
+         * many sector writes it takes. */
+        Disk ref = {malloc(g_disk.bytes), g_disk.bytes, -1, 0, 0, 0};
+        memcpy(ref.img, base, g_disk.bytes);
+        TfsDev rd = dev_of(&ref);
+        TfsVol *rv = calloc(1, sizeof(TfsVol));
+        CHECK(tfs_mount(rv, &rd, 0, g_disk.bytes / 512, 1) == 0);
+        Model before, after, got;
+        model(rv, &before);
+        CHECK(ops[k].op(rv) == 0);
+        model(rv, &after);
+        long total = ref.writes;
+        tfs_unmount(rv);
+        int bad = 0, olds = 0, news = 0;
+        for (long cut = 0; cut <= total; cut++) {
+            Disk d = {ref.img, g_disk.bytes, cut, 0, 0, 0};
+            memcpy(d.img, base, g_disk.bytes);
+            TfsDev dd = dev_of(&d);
+            TfsVol *cv = calloc(1, sizeof(TfsVol));
+            if (tfs_mount(cv, &dd, 0, g_disk.bytes / 512, 1) != 0) {
+                bad++;
+                free(cv);
+                continue;
+            }
+            int rc = ops[k].op(cv);
+            tfs_unmount(cv);
+            /* Power returns: mount what is on the disk. */
+            d.budget = -1;
+            memset(cv, 0, sizeof(*cv));
+            if (tfs_mount(cv, &dd, 0, g_disk.bytes / 512, 1) != 0 || !fsck_ok(cv, ops[k].name)) {
+                bad++;
+                free(cv);
+                continue;
+            }
+            model(cv, &got);
+            if (!strcmp(got.text, before.text)) olds++;
+            else if (!strcmp(got.text, after.text)) news++;
+            else bad++;
+            /* With every write landed the new state must be there (the
+             * flush after the last write still fails: the power is cut). */
+            if (cut == total && strcmp(got.text, after.text)) bad++;
+            if (cut < total && rc == 0) bad++; /* a lost write must be reported */
+            tfs_unmount(cv);
+            free(cv);
+        }
+        printf("  crash %-8s %ld cut points: %d old, %d new, %d bad\n", ops[k].name, total + 1, olds, news, bad);
+        CHECK(bad == 0 && olds > 0 && news > 0);
+        free(ref.img);
+        free(rv);
+    }
+    memcpy(g_disk.img, base, g_disk.bytes);
+    free(base);
+}
+
+static void test_mount_and_corruption(void) {
+    Disk d = {malloc(g_disk.bytes), g_disk.bytes, -1, 0, 0, 0};
+    TfsDev dev = dev_of(&d);
+    TfsVol *v = calloc(1, sizeof(TfsVol));
+    /* Read-only mounts refuse every change. */
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 0) == 0);
+    TfsStat st;
+    CHECK(tfs_create(v, "x", 1, TFS_FILE, 0, &st) == TFS_E_ROFS && tfs_remove(v, "crash/existing.bin", 18, 0, 0) == TFS_E_ROFS);
+    tfs_unmount(v);
+    /* Both superblocks damaged: not TweakFS. One damaged: the other wins. */
+    d.img[100] ^= 1;
+    d.img[4096 + 100] ^= 1;
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == TFS_E_NOTTFS);
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    TfsSuper s0, s1;
+    memcpy(&s0, d.img, 4096);
+    memcpy(&s1, d.img + 4096, 4096);
+    int newer = s1.generation > s0.generation ? 1 : 0;
+    d.img[newer * 4096 + 300] ^= 1; /* corrupt the newer one */
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 &&
+          v->sb.generation == (newer ? s0.generation : s1.generation));
+    tfs_unmount(v);
+    /* fsck notices damage it should: a bitmap bit, a shared block, a bad
+     * directory entry. */
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0);
+    TfsCheck c;
+    CHECK(tfs_fsck(v, &c) == 0);
+    u64 last = v->blocks - 1; /* free in a mostly empty volume */
+    u64 bmb = v->sb.bmap.direct[last / (4096 * 8)];
+    tfs_unmount(v);
+    d.img[bmb * 4096 + (last % 32768) / 8] ^= (u8)(1 << (last % 8));
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && tfs_fsck(v, &c) != 0 && c.why);
+    tfs_unmount(v);
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0);
+    TfsStat hs;
+    CHECK(tfs_lookup(v, "TweakOS/System/hello.txt", 24, &hs) == 0);
+    TfsInode hello;
+    u64 itab_blk = v->sb.itab.direct[hs.ino / 16];
+    memcpy(&hello, d.img + itab_blk * 4096 + (hs.ino % 16) * 256, 256);
+    TfsInode corrupt = hello;
+    corrupt.direct[0] = v->sb.itab.direct[0]; /* share the inode table's block */
+    tfs_unmount(v);
+    memcpy(d.img + itab_blk * 4096 + (hs.ino % 16) * 256, &corrupt, 256);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && tfs_fsck(v, &c) != 0);
+    tfs_unmount(v);
+    corrupt = hello;
+    corrupt.direct[0] = v->blocks + 5; /* out of range */
+    memcpy(d.img + itab_blk * 4096 + (hs.ino % 16) * 256, &corrupt, 256);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0);
+    u8 b[16];
+    CHECK(tfs_read(v, hs.ino, 0, b, 6) == TFS_E_CORRUPT && tfs_fsck(v, &c) != 0);
+    tfs_unmount(v);
+    /* I/O errors stop writes and leave the disk consistent. */
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0);
+    d.budget = 3;
+    CHECK(put(v, "io.txt", "x", 1) == TFS_E_IO && !v->writable);
+    CHECK(tfs_create(v, "io2", 3, TFS_FILE, 0, &st) == TFS_E_ROFS);
+    d.budget = -1;
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && fsck_ok(v, "io error"));
+    tfs_unmount(v);
+    free(v);
+    free(d.img);
+}
+
+static void watchdog(int sig) {
+    (void)sig;
+    static const char msg[] = "FAIL: TweakFS host harness watchdog (hang)\n";
+    (void)!write(1, msg, sizeof(msg) - 1);
+    _exit(2);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        printf("usage: %s in.img out.img\n", argv[0]);
+        return 2;
+    }
+    signal(SIGALRM, watchdog);
+    alarm(600);
+    static u8 arena[64 << 20] __attribute__((aligned(16)));
+    heap_init(arena, sizeof(arena), sizeof(arena), 0);
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) return 2;
+    fseek(f, 0, SEEK_END);
+    g_disk.bytes = (u64)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    g_disk.img = malloc(g_disk.bytes);
+    if (fread(g_disk.img, 1, g_disk.bytes, f) != g_disk.bytes) return 2;
+    fclose(f);
+    g_disk.budget = -1;
+    TfsDev dev = dev_of(&g_disk);
+    CHECK(tfs_mount(&g_v, &dev, 0, g_disk.bytes / 512, 1) == 0);
+    test_basic();
+    test_full();
+    test_crash();
+    tfs_unmount(&g_v);
+    test_mount_and_corruption();
+    CHECK(tfs_mount(&g_v, &dev, 0, g_disk.bytes / 512, 1) == 0);
+    CHECK(put(&g_v, "Users/written-by-c.txt", "written by the C implementation\n", 32) == 0);
+    tfs_unmount(&g_v);
+    f = fopen(argv[2], "wb");
+    if (!f || fwrite(g_disk.img, 1, g_disk.bytes, f) != g_disk.bytes) return 2;
+    fclose(f);
+    printf("TweakFS host: %d passed, %d failed\n", passed, failed);
+    return failed != 0;
+}

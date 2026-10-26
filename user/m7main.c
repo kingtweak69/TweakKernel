@@ -28,7 +28,7 @@ static void test_volumes(void) {
           m7_streq(v.label, "TWEAKGAMES") && v.partition == 1 && v.cluster_bytes == 512);
     CHECK(tweak_volume_info(1, &v, sizeof(v)) == 0 && v.fs_type == 16 && m7_streq(v.label, "TWEAKDATA2") &&
           v.partition == 2);
-    CHECK(tweak_volume_info(2, &v, sizeof(v)) == -TWEAK_ERR_NOENT);
+    CHECK(tweak_volume_info(3, &v, sizeof(v)) == -TWEAK_ERR_NOENT); /* 2 is the TweakFS root (M9) */
     CHECK(tweak_volume_info(0, &v, 16) == -TWEAK_ERR_INVAL);
     CHECK(tweak_volume_info(0, (TweakVolumeInfo *)0x10, sizeof(v)) == -TWEAK_ERR_FAULT);
     say("m7: volumes\n");
@@ -67,7 +67,8 @@ static void test_files(void) {
     CHECK(open0(GAMES "Data/readme.txt/x") == -TWEAK_ERR_INVAL);    /* a file used as a directory */
     CHECK(tweak_fs_open(0, "", 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_fs_open(0, "a\0b", 3, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_fs_open(0, "readme.txt", 10, 1) == -TWEAK_ERR_INVAL); /* flags */
+    CHECK(tweak_fs_open(0, "readme.txt", 10, 0x10) == -TWEAK_ERR_INVAL); /* flags */
+    CHECK(tweak_fs_open(0, "SHORT.TXT", 9, 1) == -TWEAK_ERR_PERM);      /* M9: write on read-only FAT */
     CHECK(tweak_fs_open(9, "readme.txt", 10, 0) == -TWEAK_ERR_NOENT); /* no volume 9 */
     CHECK(tweak_fs_open(0, (const char *)0x10, 10, 0) == -TWEAK_ERR_FAULT);
 
@@ -124,10 +125,8 @@ static void test_directories(void) {
     /* The FAT32 root: label skipped, Games first. */
     CHECK(tweak_fs_readdir(0, "", 0, 0, &e, sizeof(e)) == 1 && m7_streq(e.name, "Games") &&
           (e.attr & TWEAK_FATTR_DIRECTORY));
-    /* M8 adds the TweakOS system directory before the fixtures. */
-    CHECK(tweak_fs_readdir(0, "", 0, 1, &e, sizeof(e)) == 1 && m7_streq(e.name, "TweakOS"));
-    CHECK(tweak_fs_readdir(0, "", 0, 2, &e, sizeof(e)) == 1 && m7_streq(e.name, "SHORT.TXT"));
-    CHECK(tweak_fs_readdir(0, "", 0, 3, &e, sizeof(e)) == 0);
+    CHECK(tweak_fs_readdir(0, "", 0, 1, &e, sizeof(e)) == 1 && m7_streq(e.name, "SHORT.TXT"));
+    CHECK(tweak_fs_readdir(0, "", 0, 2, &e, sizeof(e)) == 0);
     const char *file = GAMES "Data/readme.txt";
     CHECK(tweak_fs_readdir(0, file, m4_len(file), 0, &e, sizeof(e)) == -TWEAK_ERR_INVAL);
     CHECK(tweak_fs_readdir(0, "Nope", 4, 0, &e, sizeof(e)) == -TWEAK_ERR_NOENT);

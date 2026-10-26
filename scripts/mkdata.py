@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the M7 data disk: a GPT disk with a FAT32 and a FAT16 partition.
+"""Build the data disk: GPT with a FAT32, a FAT16 and a TweakFS partition.
 
 The kernel's NVMe driver, partition scanner and FAT driver read this disk at
 boot; the host suite reads the same file. Contents are deterministic.
@@ -14,13 +14,19 @@ usage: mkdata.py OUT.img NAME=HOSTFILE ...
 import struct
 import sys
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tweakfs  # noqa: E402
 
 SECTOR = 512
-DISK_MIB = 64
+DISK_MIB = 128
 P1_LBA, P1_MIB = 2048, 40     # FAT32, 512-byte clusters (> 65525 clusters)
 P2_LBA, P2_MIB = 2048 + 40 * 2048, 8  # FAT16, 1 KiB clusters
+P3_LBA, P3_MIB = 2048 + 48 * 2048, 64  # TweakFS: the TweakOS Native root
 
 BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+TWEAKFS_TYPE = "54574B46-5331-4F53-8000-54574B4F5331"  # TweakFS v1 (TweakOS)
 
 
 def guid(text: str) -> bytes:
@@ -275,9 +281,9 @@ class Fat:
 
 def gpt(disk_sectors: int, parts: list) -> tuple:
     entries = bytearray(128 * 128)
-    for i, (lba, sectors, name) in enumerate(parts):
+    for i, (lba, sectors, name, ptype) in enumerate(parts):
         e = memoryview(entries)[i * 128:(i + 1) * 128]
-        e[0:16] = guid(BASIC_DATA)
+        e[0:16] = guid(ptype)
         e[16:32] = struct.pack("<IHH8s", 0x7EA0C0DE + i, 0x7E4B, 0x4D07, b"TWEAKM7" + bytes([i]))
         struct.pack_into("<QQQ", e, 32, lba, lba + sectors - 1, 0)
         e[56:56 + 72] = name.encode("utf-16-le").ljust(72, b"\0")
@@ -310,10 +316,14 @@ def main() -> None:
     p1 = Fat(P1_MIB * 2048, 1, True, "TWEAKGAMES")
     p2 = Fat(P2_MIB * 2048, 2, False, "TWEAKDATA2")
     vols = {1: p1, 2: p2}
+    root_items = [("Users/", None), ("TweakOS/Config/", None)]
     for arg in sys.argv[2:]:
         name, _, host = arg.partition("=")
         part, _, path = name.partition(":")
         data = open(host, "rb").read()
+        if int(part) == 3:
+            root_items.append((path, data))
+            continue
         vols[int(part)].add(tuple(x for x in path.split("/") if x), data)
 
     # Deterministic fixtures the kernel and host tests check byte for byte.
@@ -332,8 +342,9 @@ def main() -> None:
 
     img = bytearray(disk_sectors * SECTOR)
     mbr, primary, entries, backup = gpt(disk_sectors, [
-        (P1_LBA, P1_MIB * 2048, "TweakGames"),
-        (P2_LBA, P2_MIB * 2048, "TweakData2"),
+        (P1_LBA, P1_MIB * 2048, "TweakGames", BASIC_DATA),
+        (P2_LBA, P2_MIB * 2048, "TweakData2", BASIC_DATA),
+        (P3_LBA, P3_MIB * 2048, "TweakOS", TWEAKFS_TYPE),
     ])
     img[0:SECTOR] = mbr
     img[SECTOR:2 * SECTOR] = primary
@@ -344,6 +355,8 @@ def main() -> None:
     v2 = p2.finish()
     img[P1_LBA * SECTOR:P1_LBA * SECTOR + len(v1)] = v1
     img[P2_LBA * SECTOR:P2_LBA * SECTOR + len(v2)] = v2
+    v3 = tweakfs.mkfs(P3_MIB * 256, "TWEAKOS", root_items)
+    img[P3_LBA * SECTOR:P3_LBA * SECTOR + len(v3)] = v3
     with open(out, "wb") as f:
         f.write(img)
 

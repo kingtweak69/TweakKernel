@@ -329,7 +329,7 @@ static int read_all_big(FatVol *v, FatNode *n) {
 
 static void mount_both(Blob *disk, Dev *d, PartInfo *parts, FatVol *v1, FatVol *v2) {
     int n = part_scan(dev_read, d, disk->size / 512, parts, PART_MAX);
-    CHECK(n == 2);
+    CHECK(n == 3); /* FAT32, FAT16, TweakFS (M9) */
     CHECK(fat_mount(v1, dev_read, d, parts[0].lba, parts[0].sectors) == FAT_OK);
     CHECK(fat_mount(v2, dev_read, d, parts[1].lba, parts[1].sectors) == FAT_OK);
 }
@@ -338,7 +338,7 @@ static void test_part_fat(void) {
     Dev d = {&g_disk, -1, 0};
     PartInfo parts[PART_MAX];
     int n = part_scan(dev_read, &d, g_disk.size / 512, parts, PART_MAX);
-    CHECK(n == 2 && parts[0].scheme == PART_GPT && parts[0].lba == 2048 && parts[0].sectors == 40 * 2048);
+    CHECK(n == 3 && parts[0].scheme == PART_GPT && parts[0].lba == 2048 && parts[0].sectors == 40 * 2048);
     CHECK(parts[0].index == 1 && parts[1].index == 2 && parts[1].lba == 2048 + 40 * 2048);
     CHECK(part_scan(dev_read, &d, g_disk.size / 512, parts, 1) == 1); /* cap respected */
     static FatVol v1, v2;
@@ -509,7 +509,7 @@ static void test_fat_corrupt(void) {
     d.fail_after = 0;
     CHECK(part_scan(dev_read, &d, g_disk.size / 512, parts, PART_MAX) == FAT_E_IO);
     d.fail_after = -1;
-    CHECK(part_scan(dev_read, &d, g_disk.size / 512, parts, PART_MAX) == 2);
+    CHECK(part_scan(dev_read, &d, g_disk.size / 512, parts, PART_MAX) == 3);
     d.fail_after = 0;
     CHECK(fat_mount(&v1, dev_read, &d, parts[0].lba, parts[0].sectors) == FAT_E_IO);
     d.fail_after = -1;
@@ -667,7 +667,7 @@ static int ram_read(BlockDev *dev, u64 lba, u32 count, void *buf) {
     return dev_read(d, lba, count, buf);
 }
 static Dev g_ramdev_ctx = {&g_disk, -1, 0};
-static BlockDev g_ramdev = {"ram0", 0, ram_read, &g_ramdev_ctx};
+static BlockDev g_ramdev = {"ram0", 0, ram_read, 0, 0, &g_ramdev_ctx};
 
 static i64 fs_open(Process *p, u8 *ub, u64 vol, const char *path) {
     uput(p, ub, path, strlen(path));
@@ -691,7 +691,7 @@ static void test_sys_storage(void) {
     uget(p, out, &vi, sizeof(vi));
     CHECK(vi.fs_type == 32 && strcmp(vi.label, "TWEAKGAMES") == 0 && vi.flags == TWEAK_VOLUME_READONLY &&
           vi.device == 0 && vi.partition == 1 && vi.sectors == 40 * 2048);
-    CHECK(SYS3(TWEAK_SYS_VOLUME_INFO, 2, out, sizeof(vi)) == -TWEAK_ERR_NOENT);
+    CHECK(SYS3(TWEAK_SYS_VOLUME_INFO, 3, out, sizeof(vi)) == -TWEAK_ERR_NOENT); /* 2: TweakFS (M9) */
     CHECK(SYS3(TWEAK_SYS_VOLUME_INFO, 1ULL << 40, out, sizeof(vi)) == -TWEAK_ERR_NOENT);
     CHECK(SYS3(TWEAK_SYS_VOLUME_INFO, 0, TWEAK_KERNEL_VMA, sizeof(vi)) == -TWEAK_ERR_FAULT);
 
@@ -976,7 +976,7 @@ int main(int argc, char **argv) {
     arch_paging_init(kernel);
     arch_paging_use_hhdm();
     g_ramdev.sectors = g_disk.size / 512;
-    CHECK(blk_register(&g_ramdev) == 0 && volume_scan(&g_ramdev, 0) == 2 && volume_count() == 2);
+    CHECK(blk_register(&g_ramdev) == 0 && volume_scan(&g_ramdev, 0) == 3 && volume_count() == 3);
     g_baseline_frames = sim_live;
     jmp_buf halt;
     sim_halt_jmp = &halt;

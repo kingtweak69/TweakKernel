@@ -15,7 +15,9 @@ use alloc::vec::Vec;
 use tweak_rt::process::Command;
 use tweak_rt::{log, pipe};
 
-const SYSTEM: &str = "0:/TweakOS/System/";
+fn system_dir() -> String {
+    alloc::format!("{}:/TweakOS/System/", tweak_rt::fs::root_volume())
+}
 
 fn self_test() -> bool {
     let (rd, wr) = match pipe::pipe() {
@@ -25,10 +27,12 @@ fn self_test() -> bool {
             return false;
         }
     };
-    let path = alloc::format!("{}hello", SYSTEM);
+    let path = alloc::format!("{}hello", system_dir());
+    let root_env = alloc::format!("TWEAKOS_ROOT={}", tweak_rt::fs::root_volume());
     let child = Command::new(&path)
         .arg("world")
         .env("TWEAKOS=native")
+        .env(&root_env)
         .handle(1, wr.0.raw())
         .spawn();
     drop(wr); // the child holds the only write end now, so EOF means it exited
@@ -86,11 +90,15 @@ fn main() -> i32 {
         return 1;
     }
     log!("init: self-test ok");
-    let shell = alloc::format!("{}tsh", SYSTEM);
+    let shell = alloc::format!("{}tsh", system_dir());
+    let root = tweak_rt::fs::root_volume();
+    let root_env = alloc::format!("TWEAKOS_ROOT={}", root);
+    let home = alloc::format!("HOME={}:/Users", root);
     for attempt in 1..=3 {
         match Command::new(&shell)
             .env("TWEAKOS=native")
-            .env("HOME=0:/")
+            .env(&root_env)
+            .env(&home)
             .spawn()
         {
             Ok(c) => {

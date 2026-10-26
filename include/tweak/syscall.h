@@ -108,7 +108,13 @@
 #define TWEAK_SYS_INPUT_READ 84u
 #define TWEAK_SYS_DISPLAY_INFO 85u
 #define TWEAK_SYS_DISPLAY_MAP 86u
-#define TWEAK_SYS_COUNT 87u
+/* M9: TweakFS writes (still ABI 2). */
+#define TWEAK_SYS_FS_MKDIR 87u
+#define TWEAK_SYS_FS_REMOVE 88u
+#define TWEAK_SYS_FS_RENAME 89u
+#define TWEAK_SYS_FILE_SET_SIZE 90u
+#define TWEAK_SYS_FS_STAT 91u
+#define TWEAK_SYS_COUNT 92u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -133,6 +139,11 @@
 #define TWEAK_ERR_NOTSUP 10
 /* M7: a device read failed, or a volume's metadata contradicts itself. */
 #define TWEAK_ERR_IO 11
+/* M9: the name already exists; the volume is full; a directory to remove
+ * is not empty. */
+#define TWEAK_ERR_EXIST 12
+#define TWEAK_ERR_NOSPC 13
+#define TWEAK_ERR_NOTEMPTY 14
 
 /* ABI_INFO selectors. ABI_INFO(0) equals TWEAK_SYS_ABI, which stays 2. */
 #define TWEAK_ABI_INFO_VERSION 0u
@@ -164,6 +175,7 @@
 #define TWEAK_FEATURE_PIPE (1u << 23)     /* M8: PIPE_* */
 #define TWEAK_FEATURE_INPUT (1u << 24)    /* M8: INPUT_* (keyboard) */
 #define TWEAK_FEATURE_DISPLAY (1u << 25)  /* M8: DISPLAY_* (framebuffer) */
+#define TWEAK_FEATURE_FS_WRITE (1u << 26) /* M9: writable volumes (TweakFS) */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -343,6 +355,7 @@ _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_FS_FAT12 12u
 #define TWEAK_FS_FAT16 16u
 #define TWEAK_FS_FAT32 32u
+#define TWEAK_FS_TWEAKFS 0x7F5u /* M9 */
 typedef struct {            /* VOLUME_INFO, 64 bytes, version 1 */
     u32 size;
     u32 version;
@@ -477,5 +490,22 @@ typedef struct {
     u64 bytes;
 } TweakDisplayInfo;
 _Static_assert(sizeof(TweakDisplayInfo) == 32, "TweakDisplayInfo v1 is 32 bytes");
+
+/* ---- M9 ---- */
+
+/* FS_OPEN flags. Without WRITE a handle gets READ|QUERY (as in M7). */
+#define TWEAK_OPEN_WRITE 1u     /* handle also gets WRITE (writable volume) */
+#define TWEAK_OPEN_CREATE 2u    /* create the file if it is missing */
+#define TWEAK_OPEN_TRUNCATE 4u  /* set the size to 0 */
+#define TWEAK_OPEN_EXCLUSIVE 8u /* with CREATE: fail with EXIST if present */
+
+typedef struct {            /* FS_STAT, 32 bytes */
+    u32 size;
+    u32 type;               /* 1 file, 2 directory */
+    u64 bytes;              /* file size, 0 for a directory */
+    u64 mtime;              /* seconds since the Unix epoch (0: unknown) */
+    u64 id;                 /* stable per-volume file id */
+} TweakStat;
+_Static_assert(sizeof(TweakStat) == 32, "TweakStat v1 is 32 bytes");
 
 int tweak_syscall_supported(u64 id);

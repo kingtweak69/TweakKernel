@@ -57,6 +57,8 @@ KERNEL_SRCS := \
 	kernel/core/input.c \
 	kernel/core/display.c \
 	kernel/core/native.c \
+	kernel/core/tfs.c \
+	kernel/core/clock.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
@@ -64,6 +66,7 @@ KERNEL_SRCS := \
 	kernel/platform/pc/pci.c \
 	kernel/platform/pc/ps2.c \
 	kernel/platform/pc/ps2_set1.c \
+	kernel/platform/pc/rtc.c \
 	kernel/drivers/nvme.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
@@ -189,7 +192,7 @@ PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_
 CARGO := cargo
 NATIVE_BINS := init tsh hello
 NATIVE_OUT := $(BUILD)/native
-NATIVE_SRCS := $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
+NATIVE_SRCS := $(ROOT)/native/VERSION $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
 	kernel/font/font8x8_basic.h
 $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target
@@ -199,16 +202,17 @@ $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 .PHONY: native
 native: $(NATIVE_OUT)/.built
 
-$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
 		"1:/Games/Tweak Test/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"1:/Games/Legacy/old32.exe=$(PE_DIR)/old32.exe" \
-		"1:/TweakOS/System/init=$(NATIVE_OUT)/init" \
-		"1:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
-		"1:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
-		"1:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll"
+		"3:/TweakOS/System/init=$(NATIVE_OUT)/init" \
+		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
+		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
@@ -247,6 +251,7 @@ M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
 	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -277,6 +282,7 @@ M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
 	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -296,6 +302,7 @@ M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
 	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -325,3 +332,31 @@ test-sanitize: test-sanitize-m8
 test-sanitize-m8: $(BUILD)/user_blobs.c $(BUILD)/data.img
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m8-host $(M8_HOST_SRCS)
 	$(BUILD)/san-m8-host $(M8_TEST_ARGS)
+
+# M9: TweakFS. test_tfs runs the filesystem alone (with crash injection) on an
+# image built by scripts/tweakfs.py and writes its result back for the same
+# tool to check; test_m9 drives the TweakFS syscalls.
+TFS_TEST_SRCS := tests/test_tfs.c tests/stubs.c kernel/core/tfs.c kernel/core/heap.c kernel/core/string.c
+$(BUILD)/tfs-test.img: scripts/tweakfs.py | $(BUILD)
+	printf 'hello\n' > $(BUILD)/tfs-hello.txt
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py mkfs $@ 8192 TESTROOT "TweakOS/System/hello.txt=$(BUILD)/tfs-hello.txt" "Users/"
+$(BUILD)/tfs-host-tests: $(TFS_TEST_SRCS) $(wildcard include/tweak/*.h) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ $(TFS_TEST_SRCS)
+M9_HOST_SRCS := $(subst tests/test_m8.c,tests/test_m9.c,$(M8_HOST_SRCS)) kernel/platform/pc/rtc.c
+$(BUILD)/m9-host-tests: $(M9_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M9_HOST_SRCS)
+.PHONY: test-tfs test-m9
+test-tfs: $(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img
+	$(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img $(BUILD)/tfs-test-out.img
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py check $(BUILD)/tfs-test-out.img
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py cat $(BUILD)/tfs-test-out.img Users/written-by-c.txt)" = "written by the C implementation"
+test-m9: $(BUILD)/m9-host-tests $(BUILD)/data.img
+	$(BUILD)/m9-host-tests $(BUILD)/data.img
+test: test-tfs test-m9
+test-sanitize: test-sanitize-m9
+.PHONY: test-sanitize-m9
+test-sanitize-m9: $(BUILD)/user_blobs.c $(BUILD)/data.img $(BUILD)/tfs-test.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-tfs-host $(TFS_TEST_SRCS)
+	$(BUILD)/san-tfs-host $(BUILD)/tfs-test.img $(BUILD)/san-tfs-test-out.img | tail -1
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m9-host $(M9_HOST_SRCS)
+	$(BUILD)/san-m9-host $(BUILD)/data.img

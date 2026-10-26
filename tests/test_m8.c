@@ -386,12 +386,15 @@ static int ram_read(BlockDev *dev, u64 lba, u32 count, void *buf) {
     return 0;
 }
 static Ram g_ram = {&g_disk};
-static BlockDev g_ramdev = {"ram0", 0, ram_read, &g_ram};
+static BlockDev g_ramdev = {"ram0", 0, ram_read, 0, 0, &g_ram};
 
+/* Native system files live on the TweakFS root (volume 2) since M9; the
+ * Windows fixtures stay on the FAT32 volume 0. */
 static i64 fs_open(Process *p, u8 *ub, const char *path) {
     (void)p;
     memcpy(ub, path, strlen(path));
-    return SYS4(TWEAK_SYS_FS_OPEN, 0, ub, strlen(path), 0);
+    u64 vol = strncmp(path, "TweakOS/", 8) == 0 ? 2 : 0;
+    return SYS4(TWEAK_SYS_FS_OPEN, vol, ub, strlen(path), 0);
 }
 
 static Thread *first_thread_of(Process *c) {
@@ -761,7 +764,7 @@ int main(int argc, char **argv) {
     arch_paging_use_hhdm();
     input_init();
     g_ramdev.sectors = g_disk.size / 512;
-    CHECK(blk_register(&g_ramdev) == 0 && volume_scan(&g_ramdev, 0) == 2);
+    CHECK(blk_register(&g_ramdev) == 0 && volume_scan(&g_ramdev, 0) == 3);
     g_baseline_frames = sim_live;
     jmp_buf halt;
     sim_halt_jmp = &halt;
