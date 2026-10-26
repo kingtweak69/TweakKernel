@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tweak/kobject.h"
+#include "tweak/pe.h"
 
 /* Native virtual-memory regions (M4).
  *
@@ -30,7 +31,11 @@
 #define SECTION_CAP 16
 #define SECTION_MAX_BYTES (4ULL << 20)
 
-enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3 };
+/* VR_IMAGE (M7): a private, per-process copy of a PE image made by
+ * IMAGE_MAP. Its frames belong to the process like VR_PRIVATE frames (freed
+ * by teardown), VM_PROTECT works on it (so a loader can make the IAT
+ * writable and back), and only IMAGE_UNMAP releases it. */
+enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3, VR_IMAGE = 4 };
 
 typedef struct Section {
     KObject obj;
@@ -45,6 +50,11 @@ typedef struct Section {
      * while no single page is ever both. NULL for ordinary sections. */
     u32 *wpage;
     u32 *xpage;
+    /* M7: parsed headers of a PE image section (IMAGE_CREATE), else NULL.
+     * The frames hold the image laid out at its preferred base, never
+     * relocated and never mapped writable, so every IMAGE_MAP copies the
+     * same pristine bytes. */
+    PeImage *pe;
 } Section;
 
 typedef struct {
@@ -81,5 +91,13 @@ void vm_teardown(VmSpace *vm);
 
 /* image != 0 creates an image section (per-page W^X; see above). */
 Section *section_create(u64 size, int image, int *err);
+/* M7: an image section sized for a PE (up to PE_IMAGE_MAX) that takes
+ * ownership of pe (a kmalloc'd PeImage). Frames start zeroed. */
+Section *section_create_pe(PeImage *pe, int *err);
+/* M7: maps a private copy of a PE image section. base 0 means the preferred
+ * base if that range is free, else any 64 KiB-aligned range (relocating). A
+ * nonzero base must be 64 KiB aligned. Pages get their section protection. */
+int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out);
+int vm_unmap_image(VmSpace *vm, u64 base);
 u32 section_live_count(void);
 u64 section_live_pages(void);

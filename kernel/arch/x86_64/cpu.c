@@ -130,6 +130,17 @@ void arch_outl(u16 port, u32 value) {
     __asm__ volatile("outl %0, %1" ::"a"(value), "Nd"(port));
 }
 
+u32 arch_inl(u16 port) {
+    u32 v;
+    __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+int arch_map_mmio(u64 virt, u64 phys) {
+    /* PCD|PWT: uncached. leaf_flags adds NX to the writable leaf. */
+    return arch_map4k(virt, phys, TWEAK_VMM_WRITE | TWEAK_VMM_PWT | TWEAK_VMM_PCD);
+}
+
 static void cpuid(u32 leaf, u32 *a, u32 *b, u32 *c, u32 *d) {
     __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(0));
 }

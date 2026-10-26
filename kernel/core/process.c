@@ -762,7 +762,9 @@ static int load_image(Process *p, const void *image, u64 size) {
     return 0;
 }
 
-Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want) {
+/* Claims a slot and builds an empty address space: identity, handles, CR3
+ * and the region table, no image and no thread. */
+static Process *proc_alloc(const char *name, int spawned, int want) {
     int slot = want;
     if (want < 0) {
         for (int i = 0; i < PROC_CAP && slot < 0; i++) {
@@ -773,7 +775,7 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     } else if (want >= PROC_CAP || g_proc[want].state != PSTATE_FREE || g_proc[want].obj.refs != 0) {
         return 0;
     }
-    if (slot < 0 || image == 0 || g_next_pid == 0 || g_next_pid > TWEAK_PID_MAX) {
+    if (slot < 0 || g_next_pid == 0 || g_next_pid > TWEAK_PID_MAX) {
         return 0;
     }
     Process *p = &g_proc[slot];
@@ -789,8 +791,43 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     arch_user_charge(&p->pages);
     p->cr3 = arch_user_pml4_new();
     arch_user_charge(0);
+    if (!p->cr3 || vm_init(&p->vm, p->cr3, &p->pages) != 0) {
+        if (p->cr3) {
+            arch_user_as_destroy(p->cr3);
+        }
+        tweak_memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    return p;
+}
+
+/* Undoes a creation that never ran: no thread survives, nothing is counted. */
+static void proc_abandon(Process *p) {
+    for (int i = 0; i < THREAD_CAP; i++) {
+        Thread *t = &g_thread[i];
+        if (t->proc == p && t->state != PROC_UNUSED) {
+            kfree(t->kstack);
+            tweak_memset(t, 0, sizeof(*t));
+        }
+    }
+    vm_teardown(&p->vm);
+    if (p->cr3) {
+        arch_user_charge(0);
+        arch_user_as_destroy(p->cr3);
+    }
+    tweak_memset(p, 0, sizeof(*p));
+}
+
+Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want) {
+    if (image == 0) {
+        return 0;
+    }
+    Process *p = proc_alloc(name, spawned, want);
+    if (!p) {
+        return 0;
+    }
     Thread *t = 0;
-    int ok = p->cr3 && vm_init(&p->vm, p->cr3, &p->pages) == 0 && load_image(p, image, size) == 0;
+    int ok = load_image(p, image, size) == 0;
     u64 stack_lo = TWEAK_USER_STACK_TOP - ((u64)TWEAK_USER_STACK_PAGES * TWEAK_PAGE_SIZE);
     for (u64 va = stack_lo; ok && va < TWEAK_USER_STACK_TOP; va += TWEAK_PAGE_SIZE) {
         ok = proc_map_page(p, va, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX) != 0;
@@ -799,15 +836,63 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
         ok = thread_spawn(p, p->entry, TWEAK_USER_STACK_TOP, 0, 0, 0, &t) == 0;
     }
     if (!ok) {
-        if (p->cr3) {
-            arch_user_charge(0);
-            arch_user_as_destroy(p->cr3);
-        }
-        tweak_memset(p, 0, sizeof(*p));
+        proc_abandon(p);
         return 0;
     }
     klog("proc: create pid=%u name=%s cr3=%p entry=%p\n", (unsigned)p->pid, p->name, (void *)p->cr3,
          (void *)p->entry);
+    return p;
+}
+
+/* M7: a process whose first thread starts in a PE image. Windows x64 entry
+ * conventions: RSP is 8 mod 16 (as if just called) with 32 bytes of home
+ * space above the null return address. Without a loader the thread starts
+ * at the executable's entry point; with one it starts at the loader's entry
+ * with the executable's base in rcx and the loader's base in rdx (also in
+ * rdi/rsi for System V code), and the loader resolves imports and TLS. */
+Process *proc_create_image(const char *name, Section *exe, Section *ldr, int *err) {
+    *err = -TWEAK_ERR_NOMEM;
+    if (thread_records_live() >= THREAD_CAP) {
+        return 0;
+    }
+    Process *p = proc_alloc(name, 1, -1);
+    if (!p) {
+        return 0;
+    }
+    u64 exe_base = 0;
+    u64 ldr_base = 0;
+    int rc = vm_map_image(&p->vm, exe, 0, &exe_base);
+    if (rc == 0 && ldr) {
+        rc = vm_map_image(&p->vm, ldr, 0, &ldr_base);
+    }
+    u64 reserve = (exe->pe->stack_reserve + 0xFFFFULL) & ~0xFFFFULL;
+    if (reserve < PROC_IMAGE_STACK_MIN) {
+        reserve = PROC_IMAGE_STACK_MIN;
+    }
+    if (reserve > PROC_IMAGE_STACK_MAX) {
+        reserve = PROC_IMAGE_STACK_MAX;
+    }
+    u64 stack = 0;
+    if (rc == 0) {
+        rc = vm_reserve(&p->vm, 0, reserve, TWEAK_PROT_READ | TWEAK_PROT_WRITE, TWEAK_VM_COMMIT, &stack);
+    }
+    Thread *t = 0;
+    if (rc == 0) {
+        p->entry = ldr ? ldr_base + ldr->pe->entry_rva : exe_base + exe->pe->entry_rva;
+        rc = thread_spawn(p, p->entry, stack + reserve - 0x28, exe_base, 0, 0, &t);
+    }
+    if (rc) {
+        proc_abandon(p);
+        *err = rc;
+        return 0;
+    }
+    t->frame->rcx = exe_base;
+    t->frame->rdx = ldr_base;
+    t->frame->rsi = ldr_base;
+    p->image_base = exe_base;
+    *err = 0;
+    klog("proc: create pid=%u name=%s image=%p entry=%p%s\n", (unsigned)p->pid, p->name, (void *)exe_base,
+         (void *)p->entry, ldr ? " via loader" : "");
     return p;
 }
 

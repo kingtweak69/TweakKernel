@@ -302,7 +302,7 @@ int vm_protect(VmSpace *vm, u64 addr, u64 size, u32 prot, u32 *old) {
     if (i < 0) {
         return -TWEAK_ERR_FAULT;
     }
-    if (vm->r[i].kind != VR_PRIVATE) {
+    if (vm->r[i].kind != VR_PRIVATE && vm->r[i].kind != VR_IMAGE) {
         return -TWEAK_ERR_INVAL;
     }
     /* Validate every page before changing any: protection is all-or-nothing. */
@@ -358,9 +358,10 @@ int vm_query(VmSpace *vm, u64 addr, void *info48) {
     const VmRegion *r = &vm->r[i];
     info->region_base = r->base;
     info->region_size = r->size;
-    info->type = r->kind == VR_FIXED ? TWEAK_VM_TYPE_FIXED
-                 : r->kind == VR_VIEW ? TWEAK_VM_TYPE_SECTION
-                                      : TWEAK_VM_TYPE_PRIVATE;
+    info->type = r->kind == VR_FIXED   ? TWEAK_VM_TYPE_FIXED
+                 : r->kind == VR_VIEW  ? TWEAK_VM_TYPE_SECTION
+                 : r->kind == VR_IMAGE ? TWEAK_VM_TYPE_IMAGE
+                                       : TWEAK_VM_TYPE_PRIVATE;
     u64 leaf = 0;
     int present = arch_user_probe(vm->root, page, &leaf, 0) == 0;
     info->state = present ? TWEAK_VM_STATE_COMMITTED : TWEAK_VM_STATE_RESERVED;
@@ -400,13 +401,16 @@ static void section_destroy(KObject *o) {
     if (s->xpage) {
         kfree(s->xpage);
     }
+    if (s->pe) {
+        kfree(s->pe);
+    }
     tweak_memset(s, 0, sizeof(*s));
 }
 
 static const KObjectOps g_section_ops = {section_destroy, 0, 0};
 
-Section *section_create(u64 size, int image, int *err) {
-    if (size == 0 || size > SECTION_MAX_BYTES) {
+static Section *section_alloc(u64 size, int image, u64 max, int *err) {
+    if (size == 0 || size > max) {
         *err = -TWEAK_ERR_INVAL;
         return 0;
     }
@@ -457,6 +461,161 @@ Section *section_create(u64 size, int image, int *err) {
     g_section_pages += pages;
     *err = 0;
     return s;
+}
+
+Section *section_create(u64 size, int image, int *err) {
+    return section_alloc(size, image, SECTION_MAX_BYTES, err);
+}
+
+Section *section_create_pe(PeImage *pe, int *err) {
+    Section *s = section_alloc(pe->size_of_image, 1, PE_IMAGE_MAX, err);
+    if (s) {
+        s->pe = pe;
+    }
+    return s;
+}
+
+/* ------------------------------------------------------------ PE images */
+
+#define IMAGE_ALIGN 0x10000ULL /* Windows allocation granularity */
+
+/* Lowest free 64 KiB-aligned range at or above the default base. */
+static int image_fit(const VmSpace *vm, u64 size, u64 *out) {
+    u64 pos = TWEAK_VM_DEFAULT;
+    for (u32 i = 0; i <= vm->count; i++) {
+        pos = (pos + IMAGE_ALIGN - 1) & ~(IMAGE_ALIGN - 1);
+        if (pos >= TWEAK_VM_LIMIT || size > TWEAK_VM_LIMIT - pos) {
+            return -1;
+        }
+        if (!overlaps(vm, pos, size)) {
+            *out = pos;
+            return 0;
+        }
+        /* Skip past the lowest region that overlaps [pos, pos+size). */
+        u64 next = ~0ULL;
+        for (u32 k = 0; k < vm->count; k++) {
+            const VmRegion *r = &vm->r[k];
+            if (pos < r->base + r->size && r->base < pos + size && r->base + r->size < next) {
+                next = r->base + r->size;
+            }
+        }
+        pos = next;
+    }
+    return -1;
+}
+
+typedef struct {
+    u64 *frames;
+    u64 pages;
+} FrameSet;
+
+static u8 *frameset_page(void *ctx, u64 index) {
+    FrameSet *f = ctx;
+    return index < f->pages && f->frames[index] ? arch_page_pointer(f->frames[index], 1) : 0;
+}
+
+int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
+    if (!s || !s->pe) {
+        return -TWEAK_ERR_INVAL;
+    }
+    const PeImage *pe = s->pe;
+    u64 size = pe->size_of_image;
+    u64 at = 0;
+    if (vm->count >= VM_REGION_MAX) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    if (base) {
+        if ((base & (IMAGE_ALIGN - 1)) || range_ok(base, &size, PE_IMAGE_MAX)) {
+            return -TWEAK_ERR_INVAL;
+        }
+        if (base != pe->image_base && !pe_relocatable(pe)) {
+            return -TWEAK_ERR_STATE;
+        }
+        if (overlaps(vm, base, size)) {
+            return -TWEAK_ERR_STATE;
+        }
+        at = base;
+    } else {
+        u64 pref = pe->image_base;
+        u64 psize = size;
+        if (range_ok(pref, &psize, PE_IMAGE_MAX) == 0 && !overlaps(vm, pref, size)) {
+            at = pref;
+        } else if (!pe_relocatable(pe)) {
+            return -TWEAK_ERR_STATE; /* fixed-base image and its range is taken */
+        } else if (image_fit(vm, size, &at)) {
+            return -TWEAK_ERR_NOMEM;
+        }
+    }
+    u64 n = size / PAGE;
+    FrameSet fs = {kmalloc(n * sizeof(u64)), n};
+    if (!fs.frames) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    tweak_memset(fs.frames, 0, n * sizeof(u64));
+    int rc = 0;
+    for (u64 i = 0; i < n && rc == 0; i++) {
+        if (pe_page_prot(pe, i) == 0) {
+            continue; /* gap between sections: left unmapped */
+        }
+        fs.frames[i] = pmm_alloc();
+        if (!fs.frames[i]) {
+            rc = -TWEAK_ERR_NOMEM;
+        } else {
+            tweak_memcpy(arch_page_pointer(fs.frames[i], 1), arch_page_pointer(s->frames[i], 1), PAGE);
+        }
+    }
+    if (rc == 0 && pe_relocate(pe, at, frameset_page, &fs) != PE_OK) {
+        rc = -TWEAK_ERR_INVAL; /* malformed relocations: refuse, never half-relocate */
+    }
+    u64 mapped = 0;
+    for (u64 i = 0; i < n && rc == 0; i++, mapped = i) {
+        if (!fs.frames[i]) {
+            continue;
+        }
+        u64 flags = 0;
+        prot_flags(pe_page_prot(pe, i), &flags);
+        arch_user_charge(vm->pages);
+        int bad = arch_user_map4k(vm->root, at + i * PAGE, fs.frames[i], flags);
+        arch_user_charge(0);
+        if (bad) {
+            rc = -TWEAK_ERR_NOMEM;
+            break;
+        }
+        (*vm->pages)++;
+        fs.frames[i] = 0; /* owned by the address space now */
+    }
+    VmRegion nr = {at, size, VR_IMAGE, 0, 0, 0};
+    if (rc == 0 && insert(vm, &nr) < 0) {
+        rc = -TWEAK_ERR_NOMEM;
+        mapped = n;
+    }
+    if (rc) {
+        /* Unmap what was mapped (frees those frames), then free the rest. */
+        decommit_range(vm, at, mapped * PAGE);
+        for (u64 i = 0; i < n; i++) {
+            if (fs.frames[i]) {
+                pmm_free(fs.frames[i]);
+            }
+        }
+        kfree(fs.frames);
+        return rc;
+    }
+    kfree(fs.frames);
+    *out = at;
+    return 0;
+}
+
+int vm_unmap_image(VmSpace *vm, u64 base) {
+    int i = find(vm, base);
+    if (i < 0 || vm->r[i].base != base) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (vm->r[i].kind != VR_IMAGE) {
+        return -TWEAK_ERR_INVAL;
+    }
+    decommit_range(vm, vm->r[i].base, vm->r[i].size);
+    remove_at(vm, i);
+    return 0;
 }
 
 static void unmap_view(VmSpace *vm, u64 base, u32 pages) {

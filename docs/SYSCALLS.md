@@ -455,3 +455,91 @@ typedef struct { u32 size, version, op, flags;                        /* IO REQU
 * **Namespace.** Global, flat, case-sensitive; names 1–63 bytes of printable
   ASCII; a name holds no reference and vanishes with the object, so a lookup
   is never stale and an id is never resurrected.
+
+## M7 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M7 appends calls 71–78; 0–70 keep their
+numbers and contracts. `ABI_INFO(1)` returns 79, and `ABI_INFO(2)` adds
+`STORAGE (1<<20)` (volumes, `FS_OPEN`, `FS_READDIR`) and `PE_IMAGE (1<<21)`
+(`IMAGE_*`, `PROCESS_CREATE_IMAGE`).
+
+### New errors
+
+| Value | Name | Meaning |
+|---|---|---|
+| -9 | `TWEAK_ERR_NOENT` | The volume, path component or directory entry does not exist |
+| -10 | `TWEAK_ERR_NOTSUP` | Well-formed input the kernel deliberately does not run: a 32-bit PE32 image, or a PE for another machine |
+| -11 | `TWEAK_ERR_IO` | A device read failed, or a volume's metadata contradicts itself (bad cluster chain, entry outside the volume) |
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 71 | `VOLUME_INFO` | volume index, buffer, size (≥ 64) | 0; writes `TweakVolumeInfo`; NOENT past the last volume |
+| 72 | `FS_OPEN` | volume, path, length (1..260), flags (0) | file handle (READ, QUERY); INVAL for a directory |
+| 73 | `FS_READDIR` | volume, directory path, length (0..260, 0 = root), index, buffer, size (≥ 272) | 1 and writes `TweakDirEntry`; 0 past the end |
+| 74 | `IMAGE_CREATE` | file handle (READ), from either backend | image section handle (READ, EXEC, QUERY) |
+| 75 | `IMAGE_QUERY` | image (QUERY), buffer, size (≥ 64) | 0; writes `TweakImageInfo` |
+| 76 | `IMAGE_MAP` | image (READ+EXEC), base or 0, flags (0) | base of a private, relocated copy |
+| 77 | `IMAGE_UNMAP` | base returned by IMAGE_MAP | 0 |
+| 78 | `PROCESS_CREATE_IMAGE` | exe image (READ+EXEC), name, length (1..15), loader image or 0, flags (0) | process handle (WAIT, QUERY, MANAGE) |
+
+Existing file calls work on volume files: `FILE_READ` streams through the
+FAT driver (the whole destination is validated before any device I/O),
+`FILE_QUERY` reports size = capacity = the file size, `FILE_WRITE` is PERM
+(volumes are mounted read-only), and `IO_SUBMIT` reads complete
+synchronously as for RAM files.
+
+### Structures
+
+```c
+typedef struct { u32 size, version, fs_type, flags;   /* VOLUME_INFO, 64 bytes */
+    u64 sectors, cluster_bytes; u32 device, partition; char label[24]; } TweakVolumeInfo;
+    /* fs_type 12/16/32; flags 1 = READONLY; partition is the 1-based table index, 0 = whole disk */
+
+typedef struct { u32 size, attr; u64 file_size; char name[256]; } TweakDirEntry;  /* 272 bytes */
+    /* attr is the FAT attribute byte (0x10 directory); name is UTF-8 */
+
+typedef struct { u32 size, version; u64 image_base, image_size,   /* IMAGE_QUERY, 64 bytes */
+    stack_reserve, stack_commit; u32 entry_rva, flags;
+    u16 subsystem, sections, characteristics, dll_characteristics; u32 reserved; } TweakImageInfo;
+    /* flags: 1 DLL, 2 RELOCATABLE, 4 IMPORTS, 8 TLS, 16 CLR (.NET), 32 DELAY_IMPORTS */
+```
+
+`VM_QUERY` reports a mapped image as type `IMAGE (4)`.
+
+### Contracts
+
+* **Paths.** Relative to the volume root; `\` and `/` both separate; empty
+  components and `.` are skipped; matching is case-insensitive for ASCII and
+  exact otherwise, against the long name or the 8.3 alias. Paths are UTF-8
+  (BMP only). Drive letters, prefixes and current directories are user-space
+  policy. There is no access control between processes yet: any process may
+  read any file on any volume.
+* **Images.** `IMAGE_CREATE` accepts PE32+ for x86-64 only. It refuses a
+  section that is both writable and executable, `SectionAlignment` below
+  4 KiB, `SizeOfImage` above 256 MiB, more than 96 sections, and any header
+  field that points outside the file or the image (INVAL). A PE32 or
+  non-x86-64 image is NOTSUP. The image is laid out once into the section's
+  frames at its preferred base and never modified afterwards.
+* **Mapping.** `IMAGE_MAP` copies the image into private pages of the caller:
+  headers READ, each section its own protection, gaps unmapped. Base 0 picks
+  the preferred base if that range is free, else the lowest free 64 KiB-aligned
+  range at or above `0x10000000`; a nonzero base must be 64 KiB aligned. Any
+  base other than the preferred one applies the image's base relocations
+  (DIR64 and HIGHLOW); an image without them is STATE there, and malformed
+  relocations fail the whole map. `VM_PROTECT` works on image pages (so a
+  loader can make the IAT writable and back), still never W+X; `VM_COMMIT`,
+  `VM_DECOMMIT` and `VM_RELEASE` are INVAL on them. Imports, TLS, exception
+  data and .NET metadata are recorded, not processed.
+* **Processes.** `PROCESS_CREATE_IMAGE` refuses a DLL or an exe without an
+  entry point (INVAL). Without a loader it refuses an exe with imports or a
+  TLS directory (STATE): the kernel resolves neither. It maps the exe (and
+  the loader, if given), reserves and commits a stack of the exe's
+  `SizeOfStackReserve` (clamped to 64 KiB..8 MiB), and starts one thread with
+  Windows x64 entry conventions: RSP ≡ 8 (mod 16), a null return address, and
+  32 bytes of home space above it. Without a loader the thread starts at the
+  exe's entry; with one it starts at the loader's entry with `rcx` = exe base
+  and `rdx` = loader base (also `rdi`/`rsi`). The kernel never builds a PEB or
+  TEB; that is the loader's job. The child is linked to the caller like a
+  `SPAWN` child and counts toward the same process and thread limits.

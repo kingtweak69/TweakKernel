@@ -8,6 +8,7 @@
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
+#include "tweak/volume.h"
 
 /* Acceptance harness. Frozen marker strings below are historical evidence
  * formats checked by scripts/qemu.sh and must not be reworded. */
@@ -26,6 +27,8 @@ extern const unsigned int user_m4_parent_elf_len, user_m4_child_elf_len, user_m4
 extern const unsigned int user_m4_compat_elf_len;
 extern const unsigned char user_m5_main_elf[];
 extern const unsigned int user_m5_main_elf_len;
+extern const unsigned char user_m7_main_elf[];
+extern const unsigned int user_m7_main_elf_len;
 
 static int g_preempts;
 static int g_pf;
@@ -54,6 +57,10 @@ static int g_m4_exited;
 static int g_m5_done;
 static int g_m5_exited;
 static u64 g_m5_pages;
+static int g_m7_started;
+static int g_m7_done;
+static int g_m7_exited;
+static u64 g_m7_pages;
 static int g_orphan_ok;
 static u64 g_reuse_pid;
 static int g_reuse_slot = -1;
@@ -224,12 +231,44 @@ int accept_idle(void) {
             klog("m5: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M5_OK TweakKernel 0.6.0-m5\n");
+            /* M7 needs a data volume (QEMU attaches one as NVMe). */
+            if (volume_count() == 0) {
+                klog("m7: skipped, no data volume\n");
+                return 0;
+            }
+            g_m7_started = 1;
+            g_m7_pages = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+            klog("m7: start volumes=%u free-pages=%u heap-pages=%u\n", volume_count(), (unsigned)pmm_free_pages(),
+                 (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            if (!proc_create("m7-main", user_m7_main_elf, user_m7_main_elf_len, 1, -1)) {
+                panic("M7 acceptance process creation failed");
+            }
+            return 1;
         } else {
             klog("m5: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
                  threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m5_pages);
         }
     }
-    if (!g_m5_done) {
+    if (g_m7_started && g_m7_exited && !g_m7_done) {
+        u32 procs = proc_records_live();
+        u32 threads = thread_records_live();
+        u32 objs = sync_live_events() + sync_live_semaphores() + sync_live_mutexes() + section_live_count() +
+                   port_live_count() + file_live_count() + completion_live_count() + namespace_live();
+        u64 spages = section_live_pages();
+        u64 now = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
+        u64 slack = (heap_committed() >> 21) + 2;
+        int pages_ok = now <= g_m7_pages && g_m7_pages - now <= slack;
+        if (procs == 0 && threads == 0 && objs == 0 && spages == 0 && !g_leak && pages_ok) {
+            g_m7_done = 1;
+            klog("m7: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
+                 (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
+            klog("M7_OK TweakKernel 0.7.0-m7\n");
+        } else {
+            klog("m7: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
+                 threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m7_pages);
+        }
+    }
+    if (!g_m5_done || (g_m7_started && !g_m7_done)) {
         klog("acceptance: incomplete, no runnable process\n");
     }
     return 0;
@@ -338,6 +377,9 @@ void accept_exit_call(const Process *p, u64 num, i64 status) {
     }
     if (status == 0 && !tweak_strcmp(p->name, "m5-main")) {
         g_m5_exited = 1;
+    }
+    if (status == 0 && !tweak_strcmp(p->name, "m7-main")) {
+        g_m7_exited = 1;
     }
     if (status == 0 && tweak_strcmp(p->name, "tweak-init") == 0) {
         g_init_exit = 1;

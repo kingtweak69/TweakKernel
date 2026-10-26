@@ -69,6 +69,7 @@ typedef struct Process {
     char name[16];
     u64 cr3;
     u64 entry;
+    u64 image_base; /* M7: base of the main PE image, 0 for ELF processes */
     u32 pages; /* leaf + table pages charged to this address space */
     u32 nthreads; /* non-terminated threads */
     int parent_slot;
@@ -125,6 +126,12 @@ u32 thread_records_live(void);
 
 /* Creation. 0 or -TWEAK_ERR_*. Complete unwind on failure. */
 Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want_slot);
+/* M7: stack bounds for PE processes (the exe's SizeOfStackReserve, clamped;
+ * committed up front because there is no guard-page growth yet). */
+#define PROC_IMAGE_STACK_MIN (64ULL << 10)
+#define PROC_IMAGE_STACK_MAX (8ULL << 20)
+struct Section;
+Process *proc_create_image(const char *name, struct Section *exe, struct Section *ldr, int *err);
 int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread **out);
 
 /* Termination. process_kill stops every thread of p, tears down VM, the

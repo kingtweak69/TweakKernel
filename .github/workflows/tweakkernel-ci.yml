@@ -25,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential python3 qemu-system-x86 ovmf
+          sudo apt-get install -y build-essential python3 qemu-system-x86 ovmf clang lld llvm
 
       - name: Build kernel and UEFI disk image
         run: make -j"$(nproc)"
@@ -60,5 +60,8 @@ jobs:
             build/kernel.elf
             build/BOOTX64.EFI
             build/disk.img
+            build/data.img
+            build/pe/*.exe
+            build/pe/*.dll
             build/serial.log
             build/debugcon.log

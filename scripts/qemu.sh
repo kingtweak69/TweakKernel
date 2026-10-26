@@ -1,14 +1,15 @@
 #!/bin/sh
-# Boot the TweakKernel disk image under QEMU and require the M0-M4 serial proof.
+# Boot the TweakKernel disk image under QEMU and require the M0-M7 serial proof.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
+DATA="$BUILD/data.img"
 LOG="$BUILD/serial.log"
 TIMEOUT="${QEMU_TIMEOUT:-45}"
 
-if [ ! -f "$IMG" ]; then
-    echo "missing $IMG; run make first" >&2
+if [ ! -f "$IMG" ] || [ ! -f "$DATA" ]; then
+    echo "missing $IMG or $DATA; run make first" >&2
     exit 1
 fi
 
@@ -72,6 +73,8 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -device qemu-xhci,id=xhci \
     -drive id=disk,if=none,format=raw,file="$IMG" \
     -device usb-storage,drive=disk,bootindex=0 \
+    -drive id=data,if=none,format=raw,readonly=on,file="$DATA" \
+    -device nvme,serial=tweakm7,drive=data \
     -serial file:"$LOG" \
     -debugcon file:"$BUILD/debugcon.log"
 QEMU_RC=$?
@@ -85,7 +88,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.6.0-m5" \
+    "TweakKernel 0.7.0-m7" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -151,14 +154,34 @@ for needle in \
     "m5: file" \
     "m5: completion" \
     "m5: accounting procs=0 threads=0 objects=0 section-pages=0" \
-    "M5_OK TweakKernel 0.6.0-m5"
+    "M5_OK TweakKernel 0.6.0-m5" \
+    "nvme: nvme0" \
+    "vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES" \
+    "vol: 1 nvme0 part 2 fat16 label=TWEAKDATA2" \
+    "storage: nvme=1 disks=1 volumes=2" \
+    "m7: volumes" \
+    "m7: files" \
+    "m7: fragmented read" \
+    "m7: directories" \
+    "image: rejected (32-bit PE" \
+    "m7: image rejected" \
+    "m7: image map and relocate" \
+    "pe: hello from a windows exe" \
+    "status=119 name=Hello World.ex" \
+    "m7: windows exe ran" \
+    "ldr: imports bound" \
+    "pe: imports resolved by the loader" \
+    "status=120 name=imports.exe" \
+    "m7: imports via loader" \
+    "m7: accounting procs=0 threads=0 objects=0 section-pages=0" \
+    "M7_OK TweakKernel 0.7.0-m7"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m7: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -261,6 +284,26 @@ if [ -n "$m5_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+m7_line=$(first_line "M7_OK TweakKernel 0.7.0-m7")
+if [ -n "$m7_line" ]; then
+    if [ "$(grep -c "M7_OK" "$LOG")" -ne 1 ]; then
+        echo "M7_OK printed more than once" >&2
+        fail=1
+    fi
+    prev=0
+    for earlier in "M5_OK TweakKernel 0.6.0-m5" "m7: volumes" "m7: files" "m7: fragmented read" \
+        "m7: directories" "m7: image rejected" "m7: image map and relocate" "pe: hello from a windows exe" \
+        "m7: windows exe ran" "ldr: imports bound" "m7: imports via loader" "m7: done" \
+        "status=0 name=m7-main" "m7: accounting"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m7_line" ] || [ "$n" -lt "$prev" ]; then
+            echo "M7_OK is not after (in order): $earlier" >&2
+            fail=1
+        fi
+        [ -n "$n" ] && prev=$n
+    done
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -270,5 +313,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M5 acceptance passed (QEMU status $QEMU_RC)"
+echo "M7 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

@@ -47,10 +47,17 @@ KERNEL_SRCS := \
 	kernel/core/vm.c \
 	kernel/core/syscall.c \
 	kernel/core/accept.c \
+	kernel/core/pe.c \
+	kernel/core/fat.c \
+	kernel/core/part.c \
+	kernel/core/volume.c \
+	kernel/core/image.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
 	kernel/platform/pc/pic.c \
 	kernel/platform/pc/pit.c \
+	kernel/platform/pc/pci.c \
+	kernel/drivers/nvme.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
 	kernel/arch/x86_64/paging.c \
@@ -72,7 +79,7 @@ BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
 
 .PHONY: all test qemu check clean
 
-all: $(BUILD)/disk.img
+all: $(BUILD)/disk.img $(BUILD)/data.img
 
 $(BUILD)/tweak_build.h: | $(BUILD)
 	@id=$$(git -C $(ROOT) rev-parse --short HEAD 2>/dev/null || echo nogit); \
@@ -85,7 +92,8 @@ $(BUILD)/isr.S $(BUILD)/isr_table.h: scripts/gen_isr.py | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h $(wildcard $(ROOT)/include/tweak/*.h)
+$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h $(wildcard $(ROOT)/include/tweak/*.h) \
+		$(wildcard $(ROOT)/kernel/drivers/*.h) $(wildcard $(ROOT)/kernel/platform/pc/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -102,20 +110,22 @@ USER_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone \
 USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
 	-T $(ROOT)/user/user.ld
 
-$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h | $(BUILD)
+$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h \
+		user/m7lib.h | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
 M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3ro.elf m3nx.elf m3div.elf m3fp.elf)
 M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf m4compat.elf)
 M5_IMAGES := $(addprefix $(BUILD)/user/,m5main.elf)
+M7_IMAGES := $(addprefix $(BUILD)/user/,m7main.elf)
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
-		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) scripts/embed_user.py
+		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M7_IMAGES) scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
 		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
-		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES)
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M7_IMAGES)
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)
@@ -137,6 +147,42 @@ $(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
 $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
 	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
 
+# M7: Windows test images, built by a real Windows toolchain (clang for
+# x86_64-pc-windows-msvc, lld-link, llvm-dlltool), and the NVMe data disk.
+PE_CC := clang
+PE_LINK := lld-link
+PE_DLLTOOL := llvm-dlltool
+PE_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror
+PE_LDFLAGS := /nologo /nodefaultlib /dynamicbase
+PE_DIR := $(BUILD)/pe
+PE_DEPS := user/pe/tkpe.h | $(BUILD)
+
+$(PE_DIR)/%.obj: user/pe/%.c $(PE_DEPS)
+	@mkdir -p $(PE_DIR)
+	$(PE_CC) --target=x86_64-pc-windows-msvc $(PE_CFLAGS) -c $< -o $@
+$(PE_DIR)/old32.obj: user/pe/old32.c $(PE_DEPS)
+	@mkdir -p $(PE_DIR)
+	$(PE_CC) --target=i686-pc-windows-msvc $(PE_CFLAGS) -c $< -o $@
+$(PE_DIR)/hello.exe: $(PE_DIR)/hello.obj
+	$(PE_LINK) $(PE_LDFLAGS) /entry:mainCRTStartup /subsystem:console /out:$@ $<
+$(PE_DIR)/kernel32.lib: user/pe/kernel32.def | $(BUILD)
+	@mkdir -p $(PE_DIR)
+	$(PE_DLLTOOL) -m i386:x86-64 -d $< -l $@
+$(PE_DIR)/imports.exe: $(PE_DIR)/imports.obj $(PE_DIR)/kernel32.lib
+	$(PE_LINK) $(PE_LDFLAGS) /entry:mainCRTStartup /subsystem:console /out:$@ $^
+$(PE_DIR)/tkldr.dll: $(PE_DIR)/tkldr.obj
+	$(PE_LINK) $(PE_LDFLAGS) /dll /entry:LdrEntry /out:$@ $<
+$(PE_DIR)/old32.exe: $(PE_DIR)/old32.obj
+	$(PE_LINK) /nologo /nodefaultlib /machine:x86 /entry:mainCRTStartup /subsystem:console /out:$@ $<
+
+PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
+$(BUILD)/data.img: $(PE_IMAGES) scripts/mkdata.py
+	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
+		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
+		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
+		"1:/Games/Tweak Test/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"1:/Games/Legacy/old32.exe=$(PE_DIR)/old32.exe"
+
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
 		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
@@ -148,7 +194,7 @@ $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.
 test: $(BUILD)/kernel.elf $(BUILD)/host-tests
 	$(BUILD)/host-tests $(BUILD)/kernel.elf
 
-qemu: $(BUILD)/disk.img
+qemu: $(BUILD)/disk.img $(BUILD)/data.img
 	sh $(ROOT)/scripts/qemu.sh
 
 check: test qemu
@@ -172,6 +218,7 @@ test: test-m3
 
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -200,6 +247,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -214,3 +262,22 @@ test-sanitize: test-sanitize-m5
 test-sanitize-m5: $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m5-host $(M5_HOST_SRCS)
 	$(BUILD)/san-m5-host
+
+M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c \
+	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
+	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
+	$(BUILD)/user_blobs.c
+M7_TEST_ARGS := $(BUILD)/data.img $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
+$(BUILD)/m7-host-tests: $(M7_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M7_HOST_SRCS)
+.PHONY: test-m7
+test-m7: $(BUILD)/m7-host-tests $(BUILD)/data.img
+	$(BUILD)/m7-host-tests $(M7_TEST_ARGS)
+test: test-m7
+test-sanitize: test-sanitize-m7
+.PHONY: test-sanitize-m7
+test-sanitize-m7: $(BUILD)/user_blobs.c $(BUILD)/data.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m7-host $(M7_HOST_SRCS)
+	$(BUILD)/san-m7-host $(M7_TEST_ARGS)

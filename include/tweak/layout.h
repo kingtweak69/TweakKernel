@@ -13,12 +13,18 @@
 #define TWEAK_HHDM_SIZE (4ULL << 30)
 #define TWEAK_HEAP_BASE 0xFFFF808000000000ULL
 #define TWEAK_HEAP_SIZE (64ULL << 20)
+/* M7: uncached device-register window (PML4[258]). Populated at boot, before
+ * the first user address space copies the kernel half. */
+#define TWEAK_MMIO_BASE 0xFFFF810000000000ULL
+#define TWEAK_MMIO_SIZE (1ULL << 30)
 #define TWEAK_IDENT_LIMIT (4ULL << 30)
 #define TWEAK_PMM_MAX_PHYS (4ULL << 30)
 
 #define TWEAK_VMM_PRESENT (1ULL << 0)
 #define TWEAK_VMM_WRITE (1ULL << 1)
 #define TWEAK_VMM_USER (1ULL << 2)
+#define TWEAK_VMM_PWT (1ULL << 3)
+#define TWEAK_VMM_PCD (1ULL << 4)
 #define TWEAK_VMM_PS (1ULL << 7)
 #define TWEAK_VMM_NX (1ULL << 63)
 

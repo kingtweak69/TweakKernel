@@ -7,6 +7,10 @@ get/set context, a named object namespace, image sections with per-page
 W^X for PE mapping, a file object model with a RAM backend, I/O completion
 queues with an async submit path, XSAVE/AVX extended state (with an FXSAVE
 fallback), and real SMP primitives with a documented locking architecture.
+It reads NVMe disks (GPT, read-only FAT12/16/32 with long names) and starts
+processes directly from Windows PE32+ executables on them: the kernel maps
+and relocates the image, sets up the Windows x64 entry state, and can hand
+the new process to a user-mode loader image that resolves its imports.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
 themselves provide Windows application compatibility.
@@ -22,10 +26,12 @@ on top of that.
 
 Host tools: a C11 compiler, binutils (`ld`, `objcopy` with either the
 `efi-app-x86_64` alias or the underlying `pei-x86-64` target), Python 3, and
-GNU make. QEMU and OVMF are required only to boot.
+GNU make. The Windows test images need clang, lld (`lld-link`) and llvm
+(`llvm-dlltool`). QEMU and OVMF are required only to boot.
 
 ```sh
 make          # build/disk.img  (BOOTX64.EFI + KERNEL.ELF on a GPT/FAT16 ESP)
+              # build/data.img  (NVMe data disk: FAT32 + FAT16, Windows test .exe/.dll)
 make test     # host unit tests (production-code harnesses)
 make test-sanitize  # every host suite again under ASan + UBSan + LSan
 make qemu     # boot under QEMU and require the serial proof
@@ -40,12 +46,13 @@ make clean
 `OVMF_CODE`, `OVMF_VARS`, and `QEMU_TIMEOUT` (seconds, default 45).
 
 On a Debian-like machine the packages are `build-essential`, `qemu-system-x86`,
-`ovmf`, and `python3`.
+`ovmf`, `python3`, `clang`, `lld`, and `llvm`.
 
 ## What boots
 
 QEMU is q35, 512 MiB, one `qemu64` CPU, no NIC, std VGA, the disk on USB
-storage so OVMF can treat it as a removable ESP. Serial is COM1
+storage so OVMF can treat it as a removable ESP, and `build/data.img` as a
+read-only NVMe namespace. Serial is COM1
 (`build/serial.log`). Port `0xE9` is mirrored to `build/debugcon.log`.
 
 Acceptance is a serial log that contains the boot jump, the version banner,
@@ -59,13 +66,15 @@ that does not contain `PANIC:` or any failure text. See [docs/ACCEPTANCE.md](doc
 boot/uefi/            UEFI application (PE32+), ELF load, page tables, handoff
 kernel/core/          architecture-neutral kernel
 kernel/arch/x86_64/   paging, GDT, IDT, context switch, early entry
-kernel/platform/pc/   8259 PIC, PIT, COM1
+kernel/platform/pc/   8259 PIC, PIT, COM1, PCI configuration space
+kernel/drivers/       NVMe
 kernel/platform/uefi/ UEFI memory-type normalizer
 include/tweak/        kernel-facing headers
 linker/               kernel ELF and EFI ELF scripts
 scripts/              ISR generator, disk image, QEMU runner
 tests/                host tests (no libc linked into the kernel)
 user/                 embedded ring-3 acceptance programs and the native ABI stubs
+user/pe/              Windows test programs (clang + lld-link) run from the data disk
 docs/                 architecture, syscalls, acceptance, reports
 ```
 

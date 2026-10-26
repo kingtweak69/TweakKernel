@@ -719,3 +719,93 @@ kernel only after `m4-parent` exits 0 and no process, thread, event,
 semaphore, section or port remains, section frames are zero, every process
 freed exactly the pages it held, and free pages plus heap pages equal their
 value before M4 (the heap may grow; it never shrinks).
+
+## M7: storage and Windows images
+
+Version `0.7.0-m7`. M7 gives the kernel a disk, a filesystem and the ability
+to start a process from a Windows PE32+ executable on that disk. It is
+numbered after the branch (`develop/m7-acceptance`); the SMP work planned as
+M6 above is still planned and M7 does not depend on it. Everything stays
+UP and non-preemptible.
+
+### Layers
+
+```text
+kernel/platform/pc/pci.c   legacy 0xCF8/0xCFC config access, bus scan, BARs
+kernel/drivers/nvme.c      NVMe 1.x controller, polled, read-only -> BlockDev
+kernel/core/part.c         GPT (header + entry CRCs) / MBR / whole-disk scan
+kernel/core/fat.c          FAT12/16/32 read-only, VFAT long names
+kernel/core/volume.c       block-device registry, volume table (mounted at boot)
+kernel/core/io.c           KFile gains a VOLUME backend beside the RAM one
+kernel/core/pe.c           PE32+ parse/validate, layout, base relocation
+kernel/core/image.c        image section from a file (IMAGE_CREATE)
+kernel/core/vm.c           VR_IMAGE regions: private relocated copies
+kernel/core/process.c      proc_create_image: exe (+ loader) + stack + thread
+```
+
+`pe.c`, `part.c` and `fat.c` are pure: they see only a read callback and a
+page callback, so the host suite runs them on byte arrays, corrupted copies
+and fuzzed input with the sanitizers on.
+
+### Device access
+
+The NVMe driver maps BAR0 into a new uncached kernel window
+(`TWEAK_MMIO_BASE`, PML4[258], PCD|PWT, NX). It is populated during boot,
+before the first user PML4 copies the kernel half, so every address space
+sees it. One admin and one I/O queue pair, 16 entries each, completion by
+phase-bit polling with INTx masked; each command moves at most 8 sectors
+through one 4 KiB DMA bounce page (PRP1 only). The device can only reach
+frames the driver allocated for it. The 64-bit BAR may sit above 4 GiB
+(QEMU places it at 0xC0_0000_0000); only DMA buffers must be in the
+physical allocator's range.
+
+A syscall that reads a volume file polls the device inside the syscall with
+interrupts masked, so a slow or hung device stalls the CPU for up to the
+polling budget. That is acceptable for one CPU and boot-time-sized data; the
+fix is interrupt-driven completion (MSI-X), which needs the APIC work.
+
+### Filesystem semantics
+
+Paths are relative to one volume; `\` and `/` both separate; matching is
+ASCII-case-insensitive against the long name or the 8.3 alias, as Windows
+does on FAT. The driver checks every on-disk number before use: cluster
+links must stay inside the volume, a free or bad cluster inside a chain is
+corruption, a chain shorter than its file size is corruption, directories
+are bounded at 65 536 entries, and BPB fields must agree with the partition.
+A cluster loop inside a file is bounded by the file size (it yields wrong
+data, never a hang). Each open file keeps its FAT node and a sequential-read
+cursor, so streaming reads cost one FAT step per cluster.
+
+### Images and processes
+
+`IMAGE_CREATE` reads up to 64 KiB of headers, validates them (`pe.h`), and
+copies headers and each section's file bytes into a fresh image section at
+the image's preferred base. Those frames are never mapped writable and never
+relocated, so the section is a pristine, shareable copy.
+
+`IMAGE_MAP` gives each mapping private frames: it copies the pristine pages,
+applies base relocations if the base differs, then maps each page with its
+section's protection (headers R, gaps unmapped). The region is `VR_IMAGE`:
+its frames are charged to and freed with the process like private memory,
+`VM_PROTECT` works on it (W^X still holds), and only `IMAGE_UNMAP` removes
+it. There is no copy-on-write, so two processes running the same exe each
+pay for every page; that is the main memory cost of this design and the
+first optimisation once CoW exists.
+
+`PROCESS_CREATE_IMAGE` builds an empty address space (`proc_alloc`), maps the
+exe and an optional loader image, commits the stack, and starts one thread
+with Windows x64 entry conventions. With a loader the thread starts in the
+loader with the exe base in `rcx`. This is where TweakWin's ntdll plugs in:
+the kernel provides the process, the mapped images and the entry state; the
+loader builds the PEB/TEB, resolves imports, runs TLS callbacks and DllMain,
+and calls the entry point. `user/pe/tkldr.dll` is a 100-line stand-in that
+binds three KERNEL32 functions to prove the path.
+
+### What M7 does not do
+
+No writes to any disk; no exFAT/NTFS; no AHCI/USB storage (the boot disk is
+still read only by firmware); no demand paging (an image is read completely
+at IMAGE_CREATE and copied completely at IMAGE_MAP); no copy-on-write or
+shared image pages; no per-file access control; no 32-bit (WoW64) images;
+no import, TLS, SEH or .NET processing in the kernel; NVMe polled with a
+queue depth of one.

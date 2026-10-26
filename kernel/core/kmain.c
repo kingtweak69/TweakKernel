@@ -14,6 +14,8 @@
 #include "kernel/core/fbcon.h"
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
+#include "kernel/drivers/nvme.h"
+#include "tweak/volume.h"
 #include "tweak_build.h"
 
 static u64 g_heap_mapped;
@@ -146,5 +148,14 @@ void kmain(TweakHandoff *handoff) {
 
     klog("M0_OK %s %s idle ticks=%u\n", TWEAK_KERNEL_NAME, TWEAK_KERNEL_VERSION,
          (unsigned)timer_ticks());
+
+    /* M7: storage. Must run before the first user address space exists, so
+     * every user PML4 inherits the kernel MMIO window. */
+    u32 ctrls = nvme_init();
+    u32 vols = 0;
+    for (u32 i = 0; i < blk_count(); i++) {
+        vols += volume_scan(blk_get(i), i);
+    }
+    klog("storage: nvme=%u disks=%u volumes=%u\n", ctrls, blk_count(), vols);
     process_enter();
 }

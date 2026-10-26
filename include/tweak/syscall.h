@@ -90,7 +90,16 @@
 #define TWEAK_SYS_COMPLETION_GET 68u
 #define TWEAK_SYS_IO_SUBMIT 69u
 #define TWEAK_SYS_IO_CANCEL 70u
-#define TWEAK_SYS_COUNT 71u
+/* M7: storage, filesystems and Windows (PE32+) images (still ABI 2). */
+#define TWEAK_SYS_VOLUME_INFO 71u
+#define TWEAK_SYS_FS_OPEN 72u
+#define TWEAK_SYS_FS_READDIR 73u
+#define TWEAK_SYS_IMAGE_CREATE 74u
+#define TWEAK_SYS_IMAGE_QUERY 75u
+#define TWEAK_SYS_IMAGE_MAP 76u
+#define TWEAK_SYS_IMAGE_UNMAP 77u
+#define TWEAK_SYS_PROCESS_CREATE_IMAGE 78u
+#define TWEAK_SYS_COUNT 79u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -108,6 +117,13 @@
 /* M4: the object or range exists but its state forbids the operation
  * (still running, range in use, W^X alias conflict, not in an exception). */
 #define TWEAK_ERR_STATE 8
+/* M7: the named path, volume or directory entry does not exist. */
+#define TWEAK_ERR_NOENT 9
+/* M7: well-formed input the kernel deliberately does not support
+ * (a 32-bit PE32 image, a PE for another machine). */
+#define TWEAK_ERR_NOTSUP 10
+/* M7: a device read failed, or a volume's metadata contradicts itself. */
+#define TWEAK_ERR_IO 11
 
 /* ABI_INFO selectors. ABI_INFO(0) equals TWEAK_SYS_ABI, which stays 2. */
 #define TWEAK_ABI_INFO_VERSION 0u
@@ -133,6 +149,8 @@
 #define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
 #define TWEAK_FEATURE_FILE (1u << 18)
 #define TWEAK_FEATURE_COMPLETION (1u << 19)
+#define TWEAK_FEATURE_STORAGE (1u << 20)  /* M7: volumes, FS_OPEN, FS_READDIR */
+#define TWEAK_FEATURE_PE_IMAGE (1u << 21) /* M7: IMAGE_*, PROCESS_CREATE_IMAGE */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -178,6 +196,7 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 #define TWEAK_VM_TYPE_FIXED 1u
 #define TWEAK_VM_TYPE_PRIVATE 2u
 #define TWEAK_VM_TYPE_SECTION 3u
+#define TWEAK_VM_TYPE_IMAGE 4u /* M7: private copy of a PE image (IMAGE_MAP) */
 typedef struct {
     u64 base;
     u64 size;
@@ -304,5 +323,65 @@ typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
 } TweakIoRequest;
 _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_IO_REQUEST_VERSION 1u
+
+/* ---- M7 ---- */
+
+#define TWEAK_FS_FAT12 12u
+#define TWEAK_FS_FAT16 16u
+#define TWEAK_FS_FAT32 32u
+typedef struct {            /* VOLUME_INFO, 64 bytes, version 1 */
+    u32 size;
+    u32 version;
+    u32 fs_type;            /* TWEAK_FS_* */
+    u32 flags;              /* TWEAK_VOLUME_* */
+    u64 sectors;            /* 512-byte sectors in the volume */
+    u64 cluster_bytes;
+    u32 device;             /* block device index */
+    u32 partition;          /* 1-based table index, 0 = whole disk */
+    char label[24];         /* NUL-terminated volume label */
+} TweakVolumeInfo;
+_Static_assert(sizeof(TweakVolumeInfo) == 64, "TweakVolumeInfo v1 is 64 bytes");
+#define TWEAK_VOLUME_VERSION 1u
+#define TWEAK_VOLUME_READONLY 1u
+
+#define TWEAK_FS_PATH_MAX 260u
+#define TWEAK_FS_NAME_MAX 255u
+#define TWEAK_FATTR_READONLY 0x01u
+#define TWEAK_FATTR_HIDDEN 0x02u
+#define TWEAK_FATTR_SYSTEM 0x04u
+#define TWEAK_FATTR_DIRECTORY 0x10u
+#define TWEAK_FATTR_ARCHIVE 0x20u
+typedef struct {            /* FS_READDIR entry, 272 bytes, version 1 */
+    u32 size;
+    u32 attr;               /* TWEAK_FATTR_* (the FAT attribute byte) */
+    u64 file_size;
+    char name[256];         /* UTF-8, NUL-terminated */
+} TweakDirEntry;
+_Static_assert(sizeof(TweakDirEntry) == 272, "TweakDirEntry v1 is 272 bytes");
+
+/* IMAGE_QUERY, 64 bytes, version 1. */
+#define TWEAK_IMAGE_VERSION 1u
+#define TWEAK_IMAGE_DLL 1u          /* IMAGE_FILE_DLL */
+#define TWEAK_IMAGE_RELOCATABLE 2u  /* has base relocations */
+#define TWEAK_IMAGE_IMPORTS 4u      /* has an import directory */
+#define TWEAK_IMAGE_TLS 8u          /* has a TLS directory */
+#define TWEAK_IMAGE_CLR 16u         /* .NET (CLR) metadata present */
+#define TWEAK_IMAGE_DELAY_IMPORTS 32u
+typedef struct {
+    u32 size;
+    u32 version;
+    u64 image_base;          /* preferred base */
+    u64 image_size;          /* SizeOfImage, page-rounded */
+    u64 stack_reserve;
+    u64 stack_commit;
+    u32 entry_rva;           /* 0 when the image has no entry point */
+    u32 flags;               /* TWEAK_IMAGE_* */
+    u16 subsystem;           /* IMAGE_SUBSYSTEM_* (2 GUI, 3 console) */
+    u16 sections;
+    u16 characteristics;
+    u16 dll_characteristics;
+    u32 reserved;
+} TweakImageInfo;
+_Static_assert(sizeof(TweakImageInfo) == 64, "TweakImageInfo v1 is 64 bytes");
 
 int tweak_syscall_supported(u64 id);

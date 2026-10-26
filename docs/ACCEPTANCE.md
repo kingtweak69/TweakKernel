@@ -194,3 +194,47 @@ features in ring 3 on real hardware. XSAVE/AVX is host-simulated and reasoned
 for hardware: qemu64 has no XSAVE, so the kernel takes the FXSAVE fallback
 (the `fpu:` boot line reports which). The QEMU default timeout is 45 s;
 M5_OK appears after about 15–22 s under TCG.
+
+## M7 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. QEMU now also attaches
+`build/data.img` as a read-only NVMe namespace (`-device nvme`). The data disk
+is built by `scripts/mkdata.py`: a GPT disk with a FAT32 volume (512-byte
+clusters, long names, a deleted entry, a cluster-fragmented file, a UTF-8
+name) and a FAT16 volume, holding four Windows images built by clang
+(`x86_64-pc-windows-msvc`, `i686-pc-windows-msvc`) and lld-link from
+`user/pe/`. The runner requires every M0–M5 marker unchanged, then the
+markers below in this order, exactly one `M7_OK`, and no `m7: FAIL`,
+`acceptance: incomplete`, `PANIC:` or page leak. The banner is now
+`TweakKernel 0.7.0-m7`.
+
+| Marker | Evidence (ring 3 unless stated) |
+|---|---|
+| `nvme: nvme0 ...` | Kernel: PCI probe found the controller, admin and I/O queues created, namespace 1 identified (512-byte LBAs) |
+| `vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES` / `vol: 1 ... fat16 label=TWEAKDATA2` | Kernel: GPT read (both CRCs checked), both FAT volumes mounted |
+| `storage: nvme=1 disks=1 volumes=2` | Kernel, before the first user address space exists |
+| `m7: volumes` | ABI count 79 and the M7 feature bits; VOLUME_INFO for both volumes, NOENT past the end, size and pointer checks |
+| `m7: files` | A file read back byte for byte; `\` vs `/`, case-insensitive names, an 8.3 alias, a UTF-8 long name; NOENT, a directory or a file-as-directory INVAL, bad flags/volume/pointer; write refused with PERM; a FAT16 file |
+| `m7: fragmented read` | A 300 KiB file whose clusters are interleaved with another file is read in 64 KiB and odd-sized chunks, forwards and backwards, and matches its generator |
+| `m7: directories` | FS_READDIR lists `.`, `..` and four files in order with sizes and attributes, skips a deleted entry and the volume label |
+| `image: rejected (32-bit PE ...` / `m7: image rejected` | The i386 `old32.exe` is NOTSUP and a text file INVAL; a plain section is not an image |
+| `m7: image map and relocate` | `Hello World.exe` maps at its preferred base 0x140000000, a second copy at another 64 KiB-aligned base; an exported self-pointer equals its own address in both (DIR64 applied); headers R, .text RX; RX→RW→RX allowed, W+X refused; VM_RELEASE refused; IMAGE_UNMAP frees the range |
+| `pe: hello from a windows exe` | Printed by `Hello World.exe` itself after checking its DOS header via `__ImageBase`, a relocated pointer, zeroed .bss, writable .data and RSP ≡ 8 (mod 16) at entry |
+| `status=119 name=Hello World.ex` / `m7: windows exe ran` | The PE process exits 0x77 through EXIT_INFO; the image object is reused for a second process; argument checks |
+| `ldr: imports bound` / `pe: imports resolved by the loader` | `imports.exe` (KERNEL32 imports) is refused without a loader (STATE), then started through `tkldr.dll`, which binds the IAT under VM_PROTECT and calls the entry point |
+| `status=120 name=imports.exe` / `m7: imports via loader` | The imported `ExitProcess` exits 0x78 |
+| `m7: accounting procs=0 threads=0 objects=0 section-pages=0` | Kernel: no process, thread, file, section or other object remains; every reap balanced; free + heap pages equal their pre-M7 value |
+| `M7_OK TweakKernel 0.7.0-m7` | Kernel, after `m7-main` exited 0 and the accounting above |
+
+Without a data volume the kernel logs `m7: skipped, no data volume` after
+`M5_OK` and halts; `make qemu` always attaches one.
+
+Host evidence: `tests/test_m7.c` (407 checks) runs the PE, partition and FAT
+code on the same artefacts the QEMU run uses and on corrupted copies of them:
+25 malformed-header cases, relocation failures, 20 000 random PE header
+mutants, broken GPT CRCs, MBR and superfloppy layouts, FAT chain damage,
+out-of-volume directory entries, injected device errors and 400 random FAT
+metadata mutants. It then drives the production syscall layer with the disk
+as a RAM block device, including allocation failure at every step of
+IMAGE_CREATE, IMAGE_MAP and PROCESS_CREATE_IMAGE with exact frame
+accounting. The NVMe driver itself is exercised only under QEMU.

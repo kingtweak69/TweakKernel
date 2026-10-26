@@ -19,6 +19,7 @@ u64 arch_read_cr4(void);
 u8 arch_inb(u16 port);
 void arch_outb(u16 port, u8 value);
 void arch_outl(u16 port, u32 value);
+u32 arch_inl(u16 port);
 
 void arch_cpu_describe(char vendor[13], u32 *family, u32 *model);
 
@@ -26,6 +27,8 @@ void arch_paging_init(u64 pml4_phys);
 int arch_map4k(u64 virt, u64 phys, u64 flags);
 int arch_map2m(u64 virt, u64 phys, u64 flags);
 int arch_unmap4k(u64 virt);
+/* Uncached (PCD|PWT), writable, NX kernel mapping for device registers. */
+int arch_map_mmio(u64 virt, u64 phys);
 /* Returns 0 on success and writes the physical address. flags_out may be 0. */
 int arch_translate(u64 virt, u64 *phys_out, u64 *flags_out);
 

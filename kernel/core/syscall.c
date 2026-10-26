@@ -6,8 +6,10 @@
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/image.h"
 #include "tweak/io.h"
 #include "tweak/kobject.h"
+#include "tweak/volume.h"
 #include "tweak/usercopy.h"
 #include "tweak/userva.h"
 
@@ -905,7 +907,7 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
-               TWEAK_FEATURE_COMPLETION;
+               TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1224,6 +1226,222 @@ static i64 sys_io_cancel(Process *p, i64 id, u64 request_id) {
 }
 
 /* -------------------------------------------------------------- dispatch */
+
+/* ------------------------------------------------------- M7: storage */
+
+static i64 sys_volume_info(Process *p, u64 index, u64 ptr, u64 size) {
+    if (size < sizeof(TweakVolumeInfo)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = index <= 0xFFFFFFFFull ? volume_get((u32)index) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    TweakVolumeInfo info;
+    tweak_memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    info.version = TWEAK_VOLUME_VERSION;
+    info.fs_type = v->fat.type;
+    info.flags = TWEAK_VOLUME_READONLY;
+    info.sectors = v->fat.sectors;
+    info.cluster_bytes = (u64)v->fat.spc * FAT_SECTOR;
+    info.device = v->dev_index;
+    info.partition = v->part.index;
+    tweak_strcpy(info.label, v->fat.label, sizeof(info.label));
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* Copies a path (0..TWEAK_FS_PATH_MAX bytes, no NUL) into buf. */
+static int fs_copy_path(Process *p, u64 ptr, u64 len, char *buf, int allow_empty) {
+    if ((len == 0 && !allow_empty) || len > TWEAK_FS_PATH_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (len && copy_from_user(p->cr3, buf, ptr, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    for (u64 i = 0; i < len; i++) {
+        if (buf[i] == 0) {
+            return -TWEAK_ERR_INVAL;
+        }
+    }
+    buf[len] = 0;
+    return 0;
+}
+
+static i64 sys_fs_open(Process *p, u64 volume, u64 ptr, u64 len, u64 flags) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (flags != 0 || volume > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 0);
+    if (rc) {
+        return rc;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    KFile *f = file_open_volume((u32)volume, path, len, &err);
+    if (!f) {
+        return err;
+    }
+    return publish(p, HANDLE_FILE, &f->obj, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u64 buf, u64 size) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (size < sizeof(TweakDirEntry) || index > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 1);
+    if (rc) {
+        return rc;
+    }
+    FatNode dir;
+    rc = fat_lookup(&v->fat, path, len, &dir);
+    if (rc != FAT_OK) {
+        return volume_errno(rc);
+    }
+    if (!dir.is_dir) {
+        return -TWEAK_ERR_INVAL;
+    }
+    TweakDirEntry ent;
+    tweak_memset(&ent, 0, sizeof(ent));
+    FatNode node;
+    rc = fat_readdir(&v->fat, &dir, (u32)index, &node, ent.name, sizeof(ent.name));
+    if (rc < 0) {
+        return volume_errno(rc);
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    ent.size = sizeof(ent);
+    ent.attr = node.attr;
+    ent.file_size = node.size;
+    return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+}
+
+/* ------------------------------------------------------- M7: PE images */
+
+static int image_lookup(Process *p, i64 id, u32 rights, Section **out) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_SECTION, rights, &e);
+    if (rc) {
+        return rc;
+    }
+    Section *s = e.obj;
+    if (!s->pe) {
+        return -TWEAK_ERR_INVAL; /* an ordinary section, not a PE image */
+    }
+    *out = s;
+    return 0;
+}
+
+static i64 sys_image_create(Process *p, i64 id) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, HANDLE_RIGHT_READ, &e);
+    if (rc) {
+        return rc;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Section *s = image_create(file_of(&e), &err);
+    if (!s) {
+        return err;
+    }
+    return publish(p, HANDLE_SECTION, &s->obj, s->pe->size_of_image,
+                   HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_image_query(Process *p, i64 id, u64 ptr, u64 size) {
+    if (size < sizeof(TweakImageInfo)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Section *s = 0;
+    int rc = image_lookup(p, id, HANDLE_RIGHT_QUERY, &s);
+    if (rc) {
+        return rc;
+    }
+    TweakImageInfo info;
+    image_info(s, &info);
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_image_map(Process *p, i64 id, u64 base, u64 flags) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Section *s = 0;
+    int rc = image_lookup(p, id, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &s);
+    if (rc) {
+        return rc;
+    }
+    u64 at = 0;
+    rc = vm_map_image(&p->vm, s, base, &at);
+    return rc ? rc : (i64)at;
+}
+
+static i64 sys_process_create_image(Process *parent, i64 id, u64 ptr, u64 len, i64 loader, u64 flags) {
+    if (flags != 0 || len == 0 || len >= 16) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[16];
+    if (copy_from_user(parent->cr3, name, ptr, len) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    for (u64 i = 0; i < len; i++) {
+        if (!name[i]) {
+            return -TWEAK_ERR_INVAL;
+        }
+    }
+    name[len] = 0;
+    Section *exe = 0;
+    Section *ldr = 0;
+    int rc = image_lookup(parent, id, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &exe);
+    if (rc == 0 && loader) {
+        rc = image_lookup(parent, loader, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &ldr);
+    }
+    if (rc) {
+        return rc;
+    }
+    if ((exe->pe->characteristics & PE_FILE_DLL) || exe->pe->entry_rva == 0 || (ldr && ldr->pe->entry_rva == 0)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    /* Imports and TLS need a user-mode loader; the kernel resolves neither. */
+    if (!ldr && (exe->pe->dir[PE_DIR_IMPORT].size || exe->pe->dir[PE_DIR_TLS].size)) {
+        return -TWEAK_ERR_STATE;
+    }
+    if (handle_reserve(&parent->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Process *child = proc_create_image(name, exe, ldr, &err);
+    if (!child) {
+        return err;
+    }
+    child->parent_slot = proc_index(parent);
+    child->parent_pid = parent->pid;
+    i64 hid = -1;
+    if (kobj_ref(&child->obj) == 0) {
+        hid = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
+                             HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        if (hid < 0) {
+            kobj_unref(&child->obj);
+        }
+    }
+    if (hid < 0) {
+        child->spawned = 0;
+        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return hid;
+}
 
 static InterruptFrame *end_process(Process *p, InterruptFrame *frame, u64 num, i64 status, u32 reason) {
     accept_exit_call(p, num, status);
@@ -1585,6 +1803,30 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_IO_CANCEL:
         ret = sys_io_cancel(p, (i64)a0, a1);
+        break;
+    case TWEAK_SYS_VOLUME_INFO:
+        ret = sys_volume_info(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_FS_OPEN:
+        ret = sys_fs_open(p, a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_READDIR:
+        ret = sys_fs_readdir(p, a0, a1, a2, a3, a4, a5);
+        break;
+    case TWEAK_SYS_IMAGE_CREATE:
+        ret = sys_image_create(p, (i64)a0);
+        break;
+    case TWEAK_SYS_IMAGE_QUERY:
+        ret = sys_image_query(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_IMAGE_MAP:
+        ret = sys_image_map(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_IMAGE_UNMAP:
+        ret = vm_unmap_image(&p->vm, a0);
+        break;
+    case TWEAK_SYS_PROCESS_CREATE_IMAGE:
+        ret = sys_process_create_image(p, (i64)a0, a1, a2, (i64)a3, a4);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

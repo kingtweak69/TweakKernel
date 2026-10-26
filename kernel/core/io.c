@@ -1,15 +1,19 @@
 #include "tweak/io.h"
+#include "tweak/arch.h"
 #include "tweak/heap.h"
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/syscall.h"
 #include "tweak/usercopy.h"
 #include "tweak/userva.h"
+#include "tweak/volume.h"
 
 /* See include/tweak/io.h for the model. Files and completion queues live in
  * bounded static pools, like events and semaphores. */
 
 static KFile g_file[FILE_CAP];
+/* Bounce buffer between a volume read and the user copy (UP: one caller). */
+static u8 g_bounce[4096];
 static KCompletion g_completion[COMPLETION_CAP];
 
 /* --------------------------------------------------------------- files */
@@ -49,8 +53,65 @@ KFile *file_create(u64 initial, u64 cap, int *err) {
     f->data = data;
     f->size = initial;
     f->cap = cap;
+    f->backend = FILE_RAM;
     *err = 0;
     return f;
+}
+
+KFile *file_open_volume(u32 volume, const char *path, u64 len, int *err) {
+    Volume *v = volume_get(volume);
+    if (!v) {
+        *err = -TWEAK_ERR_NOENT;
+        return 0;
+    }
+    FatNode node;
+    int rc = fat_lookup(&v->fat, path, len, &node);
+    if (rc != FAT_OK) {
+        *err = volume_errno(rc);
+        return 0;
+    }
+    if (node.is_dir) {
+        *err = -TWEAK_ERR_INVAL;
+        return 0;
+    }
+    KFile *f = 0;
+    for (int i = 0; i < FILE_CAP && !f; i++) {
+        if (g_file[i].obj.refs == 0) {
+            f = &g_file[i];
+        }
+    }
+    if (!f) {
+        *err = -TWEAK_ERR_NOMEM;
+        return 0;
+    }
+    tweak_memset(f, 0, sizeof(*f));
+    kobj_init(&f->obj, KOBJ_FILE, &g_file_ops, KOBJ_REF_MAX);
+    f->backend = FILE_VOLUME;
+    f->volume = volume;
+    f->node = node;
+    f->size = node.size;
+    f->cap = node.size;
+    *err = 0;
+    return f;
+}
+
+i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len) {
+    if (offset >= f->size || len == 0) {
+        return 0;
+    }
+    if (len > f->size - offset) {
+        len = f->size - offset;
+    }
+    if (f->backend == FILE_RAM) {
+        tweak_memcpy(buf, f->data + offset, len);
+        return (i64)len;
+    }
+    Volume *v = volume_get(f->volume);
+    if (!v) {
+        return -TWEAK_ERR_IO;
+    }
+    i64 got = fat_read(&v->fat, &f->node, offset, buf, len);
+    return got < 0 ? volume_errno((int)got) : got;
 }
 
 /* Reads [offset, offset+len) of the file, clamped to the current size, into
@@ -69,10 +130,33 @@ i64 file_read(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
     if (len > avail) {
         len = avail;
     }
-    if (copy_to_user(cr3, user, f->data + offset, len) != 0) {
+    if (f->backend == FILE_RAM) {
+        if (copy_to_user(cr3, user, f->data + offset, len) != 0) {
+            return -TWEAK_ERR_FAULT;
+        }
+        return (i64)len;
+    }
+    /* Volume file: validate the whole destination first so a bad buffer
+     * fails before any device I/O, then stream through the bounce buffer. */
+    if (user_span_ok(user, len) != 0 || arch_user_accessible(cr3, user, len, 1) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    return (i64)len;
+    u64 done = 0;
+    while (done < len) {
+        u64 n = len - done < sizeof(g_bounce) ? len - done : sizeof(g_bounce);
+        i64 got = file_read_kernel(f, offset + done, g_bounce, n);
+        if (got < 0) {
+            return got;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (copy_to_user(cr3, user + done, g_bounce, (u64)got) != 0) {
+            return -TWEAK_ERR_FAULT;
+        }
+        done += (u64)got;
+    }
+    return (i64)done;
 }
 
 /* Writes user memory into [offset, offset+len), growing the file up to its
@@ -81,6 +165,9 @@ i64 file_read(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
 i64 file_write(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
     if (!f) {
         return -TWEAK_ERR_BADH;
+    }
+    if (f->backend != FILE_RAM) {
+        return -TWEAK_ERR_PERM; /* volumes are mounted read-only */
     }
     if (len == 0) {
         return 0;

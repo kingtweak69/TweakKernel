@@ -185,6 +185,15 @@ TWEAKSYS tweak_completion_post, 67
 TWEAKSYS tweak_completion_get, 68
 TWEAKSYS tweak_io_submit, 69
 TWEAKSYS tweak_io_cancel, 70
+/* M7 */
+TWEAKSYS tweak_volume_info, 71
+TWEAKSYS tweak_fs_open, 72
+TWEAKSYS tweak_fs_readdir, 73
+TWEAKSYS tweak_image_create, 74
+TWEAKSYS tweak_image_query, 75
+TWEAKSYS tweak_image_map, 76
+TWEAKSYS tweak_image_unmap, 77
+TWEAKSYS tweak_process_create_image, 78
 
 .global tweak_thread_exit
 tweak_thread_exit:
