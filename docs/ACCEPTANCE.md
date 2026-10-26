@@ -335,3 +335,27 @@ detected, and `tweakfs.py` checks and lists the C-written v2 image and
 reads from its snapshot. `tests/test_m9.c` (102 checks) covers the M10
 calls: errors, the record, the open-file guard, scheduling, and deletes.
 
+## M11 acceptance
+
+`make qemu` now boots the data disk four times (banner `TweakKernel
+0.11.0-m11`). The first two boots are the M10 runs. At the end of the
+second, the session takes snapshot `good`, starts a one-boot trial with
+it, and then breaks the system the way a bad update would, by overwriting
+the session shell with a text file.
+
+| Boot | Evidence | What it shows |
+|---|---|---|
+| 2 | `snap trial good` → `trial armed`, `snap` shows `trial fallback: 1 more unconfirmed boot allowed`; afterwards `tweakfs.py snaps` shows `(trial fallback, 1 boots left)` | A trial is recorded on disk |
+| 3 | `vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back`, `init: cannot start ...tsh`, `init: no session, idling`, and no `boot confirmed` | The broken boot is counted and never confirmed |
+| 4 | `vol: 2 unconfirmed trial, rollback to snapshot 3: done`, then `init: session started`, `tsh: ready` | The kernel fell back while mounting and the system works again |
+| 4 | `snap trial good 2`, `snap confirm` (`tfs: volume 2 boot confirmed, trial ended`), `snap confirm` again (`no trial to confirm`) | Confirming ends a trial |
+| after | `tweakfs.py check` passes; `TweakOS/System/tsh` is an ELF file again; no trial or rollback pending | |
+
+Host evidence: `tests/test_tfs.c` (551 checks) covers trials: argument
+errors, read-only mounts not counting, unconfirmed boots falling back on
+the right mount and only once, a confirmed trial keeping the changes, any
+rollback ending a trial, a scheduled rollback winning over a trial, and the
+fallback guarded against deletion. The power-cut test adds arming a trial
+(eleven operation types). `tests/test_m9.c` (118 checks) covers the flag
+rules, the list flags and `FS_BOOT_CONFIRM`.
+

@@ -1563,6 +1563,8 @@ static void snap_info(const TfsVol *v, const TfsSnap *s, TfsSnapInfo *out) {
     out->blocks = s->blocks;
     tweak_memcpy(out->name, s->name, s->name_len < 64 ? s->name_len : 63);
     out->scheduled = v->sb.rollback_to == s->id;
+    out->trial = v->sb.trial_snap == s->id;
+    out->trial_left = out->trial ? v->sb.trial_left : 0;
 }
 
 int tfs_snap_list(TfsVol *v, u32 index, TfsSnapInfo *out) {
@@ -1709,8 +1711,8 @@ int tfs_snap_delete(TfsVol *v, u64 id) {
     if (rc) {
         return rc;
     }
-    if (v->sb.rollback_to == id) {
-        return TFS_E_BUSY; /* cancel the scheduled rollback first */
+    if (v->sb.rollback_to == id || v->sb.trial_snap == id) {
+        return TFS_E_BUSY; /* cancel the scheduled rollback or the trial first */
     }
     rc = begin(v);
     if (rc) {
@@ -1827,6 +1829,8 @@ int tfs_snap_rollback(TfsVol *v, u64 id) {
         v->sb.itab = s.itab;
         v->sb.inode_hint = s.inode_hint;
         v->sb.rollback_to = 0;
+        v->sb.trial_snap = 0; /* the state a trial was testing is gone */
+        v->sb.trial_left = 0;
     }
     return finish(v, rc);
 }
@@ -1851,6 +1855,40 @@ int tfs_snap_schedule(TfsVol *v, u64 id) {
     return commit(v);
 }
 
+int tfs_snap_trial(TfsVol *v, u64 id, u32 boots) {
+    if (id) {
+        if (boots == 0 || boots > TFS_TRIAL_MAX) {
+            return TFS_E_PATH;
+        }
+        u64 slot;
+        TfsSnap s;
+        int rc = snap_find(v, id, 0, 0, &slot, &s);
+        if (rc) {
+            return rc;
+        }
+    } else {
+        boots = 0;
+    }
+    if (v->sb.trial_snap == id && v->sb.trial_left == boots) {
+        return 0;
+    }
+    int rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    v->sb.trial_snap = id;
+    v->sb.trial_left = boots;
+    return commit(v);
+}
+
+int tfs_boot_confirm(TfsVol *v) {
+    if (!v->sb.trial_snap) {
+        return 0;
+    }
+    int rc = tfs_snap_trial(v, 0, 0);
+    return rc ? rc : 1;
+}
+
 /* -------------------------------------------------------------- mount */
 
 static int super_ok(const TfsSuper *s, u64 blocks) {
@@ -1867,12 +1905,13 @@ static int super_ok(const TfsSuper *s, u64 blocks) {
         return 0;
     }
     /* v2 fields: none in v1; a held map as large as the bitmap. */
-    if (s->version == 1 && (s->held.type || s->snaps.type || s->snap_count || s->rollback_to || s->snap_next)) {
+    if (s->version == 1 && (s->held.type || s->snaps.type || s->snap_count || s->rollback_to || s->snap_next ||
+                            s->trial_snap || s->trial_left)) {
         return 0;
     }
     if ((s->held.type && (s->held.type != TFS_FILE || s->held.size != s->bmap.size)) ||
         (s->snaps.type && (s->snaps.type != TFS_FILE || s->snaps.size % TFS_BLOCK)) || s->snap_count > TFS_SNAP_MAX ||
-        (s->snap_count && (!s->held.type || !s->snaps.type))) {
+        (s->snap_count && (!s->held.type || !s->snaps.type)) || s->trial_left > TFS_TRIAL_MAX) {
         return 0;
     }
     return 1;
@@ -1917,11 +1956,28 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
     /* A rollback scheduled by the last boot happens before anything reads
      * the volume. On failure the volume stays as it was (still scheduled
      * unless the snapshot is gone). */
-    if (v->writable && v->sb.rollback_to) {
-        v->boot_rollback = v->sb.rollback_to;
-        int rc = tfs_snap_rollback(v, v->boot_rollback);
+    /* A trial with no boots left was never confirmed: it falls back. Else
+     * this boot uses one up (committed before anything runs, so a boot that
+     * hangs or crashes still counts). */
+    v->boot_trial_left = -1;
+    u64 back = v->sb.rollback_to;
+    if (v->writable && !back && v->sb.trial_snap) {
+        if (v->sb.trial_left == 0) {
+            back = v->sb.trial_snap;
+            v->boot_trial_failed = 1;
+        } else if (begin(v) == 0) {
+            v->sb.trial_left--;
+            if (commit(v) == 0) {
+                v->boot_trial_left = (int)v->sb.trial_left;
+            }
+        }
+    }
+    if (v->writable && back) {
+        v->boot_rollback = back;
+        int rc = tfs_snap_rollback(v, back);
         if (rc == TFS_E_NOENT) {
             tfs_snap_schedule(v, 0);
+            tfs_snap_trial(v, 0, 0);
         }
         v->boot_rollback_rc = rc;
         if (inode_get(v, TFS_ROOT_INO, &root) != 0 || root.type != TFS_DIR) {
@@ -2135,7 +2191,7 @@ static int check_snaps(Fsck *c, u8 *held, TfsCheck *out) {
     if (!sc.used) {
         return TFS_E_NOMEM;
     }
-    int rc = 0, sched = 0;
+    int rc = 0, sched = 0, trial = 0;
     u64 count = 0;
     TfsSnap s, t;
     for (u64 i = 0; !rc && i < snap_slots(v); i++) {
@@ -2145,6 +2201,7 @@ static int check_snaps(Fsck *c, u8 *held, TfsCheck *out) {
         }
         count++;
         sched |= s.id == v->sb.rollback_to;
+        trial |= s.id == v->sb.trial_snap;
         if (s.id >= v->sb.snap_next || s.name_len == 0 || s.name_len > TFS_SNAP_NAME_MAX ||
             !name_ok(s.name, s.name_len) || s.generation > v->sb.generation) {
             c->why = "bad snapshot record", rc = TFS_E_CORRUPT;
@@ -2176,6 +2233,9 @@ static int check_snaps(Fsck *c, u8 *held, TfsCheck *out) {
     }
     if (!rc && v->sb.rollback_to && !sched) {
         c->why = "rollback scheduled to a missing snapshot", rc = TFS_E_CORRUPT;
+    }
+    if (!rc && ((v->sb.trial_snap && !trial) || (!v->sb.trial_snap && v->sb.trial_left))) {
+        c->why = "trial names a missing snapshot", rc = TFS_E_CORRUPT;
     }
     out->snapshots = count;
     return rc;

@@ -16,8 +16,9 @@ shell on the framebuffer with the keyboard, built from `native/` on the
 `tweak-rt` runtime and loaded from disk as static ELF executables. The native
 root is TweakFS ([docs/TWEAKFS.md](docs/TWEAKFS.md)), TweakOS's own
 copy-on-write filesystem with atomic, crash-safe commits and free
-whole-volume snapshots that can be rolled back to at once or at the next
-boot.
+whole-volume snapshots that can be rolled back to at once, at the next
+boot, or automatically when a change (such as an update) leaves the system
+unable to finish booting.
 These primitives are deliberately NT-friendly so the future TweakWin
 personality can map onto them cheaply; they are not Win32 and do not by
 themselves provide Windows application compatibility.

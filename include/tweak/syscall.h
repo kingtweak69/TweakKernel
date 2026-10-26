@@ -119,7 +119,9 @@
 #define TWEAK_SYS_FS_SNAPSHOT_LIST 93u
 #define TWEAK_SYS_FS_SNAPSHOT_DELETE 94u
 #define TWEAK_SYS_FS_SNAPSHOT_ROLLBACK 95u
-#define TWEAK_SYS_COUNT 96u
+/* M11: boot trials (still ABI 2). */
+#define TWEAK_SYS_FS_BOOT_CONFIRM 96u
+#define TWEAK_SYS_COUNT 97u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -182,6 +184,7 @@
 #define TWEAK_FEATURE_DISPLAY (1u << 25)  /* M8: DISPLAY_* (framebuffer) */
 #define TWEAK_FEATURE_FS_WRITE (1u << 26) /* M9: writable volumes (TweakFS) */
 #define TWEAK_FEATURE_FS_SNAPSHOT (1u << 27) /* M10: FS_SNAPSHOT_* */
+#define TWEAK_FEATURE_BOOT_TRIAL (1u << 28)  /* M11: ROLLBACK_TRIAL, FS_BOOT_CONFIRM */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -516,8 +519,11 @@ _Static_assert(sizeof(TweakStat) == 32, "TweakStat v1 is 32 bytes");
 
 /* FS_SNAPSHOT_ROLLBACK flags. */
 #define TWEAK_ROLLBACK_AT_BOOT 1u /* at the next mount instead of now; id 0 cancels */
+#define TWEAK_ROLLBACK_TRIAL 2u   /* M11: only if no boot is confirmed within a4 (1..8) boots; id 0 ends it */
+#define TWEAK_TRIAL_MAX 8u
 
 #define TWEAK_SNAPSHOT_SCHEDULED 1u /* TweakSnapshot.flags: rollback at the next mount */
+#define TWEAK_SNAPSHOT_TRIAL 2u     /* M11: fallback of the running trial; bits 8-15 = boots left */
 
 typedef struct {            /* FS_SNAPSHOT_LIST, 104 bytes */
     u32 size;

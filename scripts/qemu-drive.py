@@ -8,8 +8,10 @@ screenshot of the framebuffer (build/screen.ppm and build/screen.png), checks
 that the screen shows console text, and quits QEMU.
 
 usage: qemu-drive.py MONITOR_SOCKET SERIAL_LOG OUT_DIR TIMEOUT_SECONDS [SCRIPT]
-SCRIPT is `session` (the first boot, default) or `reboot` (the second boot
-of the same disk, after the session scheduled a rollback).
+SCRIPT names the boot of the same disk: `session` (the first, default),
+`reboot` (after the session scheduled a rollback; it starts a boot trial and
+breaks the shell), `broken` (the trial boot that cannot start a session) and
+`recovered` (the boot that falls back).
 Exit status 0 when every step passed.
 """
 
@@ -79,8 +81,30 @@ REBOOT = [
     ("snap", "tsh|   1  base"),
     ("snap delete base", "tsh| snapshot base deleted"),
     ("snap", "tsh| no snapshots"),
+    # M11: a boot trial, then an "update" that breaks the session shell.
+    ("snap create good", "tsh| snapshot good taken (id 3)"),
+    ("snap trial good", "tsh| trial armed: unless a boot is confirmed within 1 boot, the next one restores good"),
+    ("snap", "trial fallback: 1 more unconfirmed boot allowed"),
+    ("cp /TweakOS/System/version.txt /TweakOS/System/tsh", "tsh| copied"),
     ("echo TweakOS Native reboot ok", "tsh| TweakOS Native reboot ok"),
 ]
+
+# The fallback boot: the kernel restored `good` while mounting.
+RECOVERED = [
+    ("snap", "tsh|   3  good"),
+    ("snap trial good 2", "within 2 boots, the next one restores good"),
+    ("snap confirm", "tsh| boot confirmed"),
+    ("snap confirm", "tsh| no trial to confirm"),
+    ("echo TweakOS Native recovered", "tsh| TweakOS Native recovered"),
+]
+
+# (log line that means the boot is as far as it gets, commands)
+SCRIPTS = {
+    "session": ("tsh: ready", None),
+    "reboot": ("tsh: ready", REBOOT),
+    "broken": ("init: no session, idling", []),
+    "recovered": ("tsh: ready", RECOVERED),
+}
 
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", "/": "slash", "\\": "backslash",
@@ -184,15 +208,16 @@ def write_png(path: str, w: int, h: int, rgb: bytes) -> None:
 def main() -> int:
     mon_path, log_path, out_dir, timeout = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
     which = sys.argv[5] if len(sys.argv) > 5 else "session"
-    script = {"session": SCRIPT, "reboot": REBOOT}[which]
+    ready, script = SCRIPTS[which]
+    script = SCRIPT if script is None else script
     deadline = time.time() + timeout
     mon = Monitor(mon_path, deadline)
-    pos = wait_for(log_path, "tsh: ready", deadline)
+    pos = wait_for(log_path, ready, deadline)
     if pos < 0:
-        print("drive: the session never became ready", file=sys.stderr)
+        print(f"drive: never saw {ready!r}", file=sys.stderr)
         mon.cmd("quit")
         return 1
-    print(f"drive: session ready after {timeout - (deadline - time.time()):.1f}s")
+    print(f"drive: {which} ready after {timeout - (deadline - time.time()):.1f}s")
     ok = True
     for command, expect in script:
         for ch in command + "\n":

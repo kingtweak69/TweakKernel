@@ -45,7 +45,10 @@ pub const FS_SNAPSHOT_LIST: u64 = 93;
 pub const FS_SNAPSHOT_DELETE: u64 = 94;
 pub const FS_SNAPSHOT_ROLLBACK: u64 = 95;
 pub const ROLLBACK_AT_BOOT: u64 = 1;
+pub const ROLLBACK_TRIAL: u64 = 2;
+pub const FS_BOOT_CONFIRM: u64 = 96;
 pub const SNAPSHOT_SCHEDULED: u32 = 1;
+pub const SNAPSHOT_TRIAL: u32 = 2;
 
 pub const OPEN_WRITE: u64 = 1;
 pub const OPEN_CREATE: u64 = 2;

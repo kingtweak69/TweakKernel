@@ -79,5 +79,7 @@ jobs:
             build/screen.png
             build/serial.log
             build/serial-reboot.log
+            build/serial-trial.log
+            build/serial-recovered.log
             build/run-data.img
             build/debugcon.log

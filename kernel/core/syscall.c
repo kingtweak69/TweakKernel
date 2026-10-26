@@ -915,7 +915,7 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
                TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
                TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE |
-               TWEAK_FEATURE_FS_SNAPSHOT;
+               TWEAK_FEATURE_FS_SNAPSHOT | TWEAK_FEATURE_BOOT_TRIAL;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1481,6 +1481,26 @@ static i64 sys_fs_stat(Process *p, u64 volume, u64 ptr, u64 len, u64 buf, u64 si
 
 /* ---------------------------------------------- M10: TweakFS snapshots */
 
+/* M11: the running boot is good; ends a trial. 1 if one ran, else 0. */
+static i64 sys_fs_boot_confirm(u64 volume) {
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (v->kind != VOL_TFS || !v->tfs->sb.trial_snap) {
+        return 0;
+    }
+    if (!volume_writable(v)) {
+        return -TWEAK_ERR_PERM;
+    }
+    int rc = tfs_boot_confirm(v->tfs);
+    if (rc < 0) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u boot confirmed, trial ended\n", (unsigned)volume);
+    return 1;
+}
+
 static i64 sys_fs_snapshot_create(Process *p, u64 volume, u64 ptr, u64 len) {
     char name[TWEAK_FS_PATH_MAX + 1];
     Volume *v;
@@ -1519,7 +1539,8 @@ static i64 sys_fs_snapshot_list(Process *p, u64 volume, u64 index, u64 buf, u64 
     TweakSnapshot out;
     tweak_memset(&out, 0, sizeof(out));
     out.size = sizeof(out);
-    out.flags = si.scheduled ? TWEAK_SNAPSHOT_SCHEDULED : 0;
+    out.flags = (si.scheduled ? TWEAK_SNAPSHOT_SCHEDULED : 0) |
+                (si.trial ? TWEAK_SNAPSHOT_TRIAL | (si.trial_left << 8) : 0);
     out.id = si.id;
     out.generation = si.generation;
     out.time = si.time;
@@ -1539,14 +1560,24 @@ static i64 sys_fs_snapshot_delete(u64 volume, u64 id) {
     return rc ? volume_tfs_errno(rc) : 0;
 }
 
-static i64 sys_fs_snapshot_rollback(u64 volume, u64 id, u64 flags) {
-    if (flags & ~(u64)TWEAK_ROLLBACK_AT_BOOT) {
+static i64 sys_fs_snapshot_rollback(u64 volume, u64 id, u64 flags, u64 boots) {
+    if ((flags & ~(u64)(TWEAK_ROLLBACK_AT_BOOT | TWEAK_ROLLBACK_TRIAL)) ||
+        flags == (TWEAK_ROLLBACK_AT_BOOT | TWEAK_ROLLBACK_TRIAL) ||
+        ((flags & TWEAK_ROLLBACK_TRIAL) && id && (boots == 0 || boots > TWEAK_TRIAL_MAX))) {
         return -TWEAK_ERR_INVAL;
     }
     Volume *v;
     int rc = tfs_volume(volume, &v);
     if (rc) {
         return rc;
+    }
+    if (flags & TWEAK_ROLLBACK_TRIAL) {
+        rc = tfs_snap_trial(v->tfs, id, (u32)boots);
+        if (rc == 0 && id) {
+            klog("tfs: volume %u trial armed, fallback snapshot %u within %u boots\n", (unsigned)volume, (unsigned)id,
+                 (unsigned)boots);
+        }
+        return rc ? volume_tfs_errno(rc) : 0;
     }
     if (flags & TWEAK_ROLLBACK_AT_BOOT) {
         rc = tfs_snap_schedule(v->tfs, id);
@@ -2340,7 +2371,10 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = sys_fs_snapshot_delete(a0, a1);
         break;
     case TWEAK_SYS_FS_SNAPSHOT_ROLLBACK:
-        ret = sys_fs_snapshot_rollback(a0, a1, a2);
+        ret = sys_fs_snapshot_rollback(a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_BOOT_CONFIRM:
+        ret = sys_fs_boot_confirm(a0);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

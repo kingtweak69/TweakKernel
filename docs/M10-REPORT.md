@@ -56,7 +56,6 @@ calls 92–95 appended.
 
 1. TweakPkg on `tweak-rt`: take a snapshot before every install or
    upgrade, and schedule the rollback if the next boot fails to confirm.
-2. A boot-success handshake: init marks the boot good, the kernel
-   schedules the rollback before init otherwise.
+2. A boot-success handshake (done in M11 as boot trials).
 3. TweakShell on TweakKernel.
 4. Read-only access to snapshot contents (`2:/.snapshots/NAME/...`).

@@ -56,6 +56,8 @@ All integers little-endian. Blocks are 4096 bytes; block numbers are 64-bit.
 | 96 | 8 | v2: next snapshot id (ids start at 1 and are never reused) |
 | 104 | 8 | v2: snapshot to roll back to at the next mount, 0 none |
 | 112 | 4 | v2: number of snapshots |
+| 120 | 8 | v2: fallback snapshot of a boot trial, 0 none |
+| 128 | 4 | v2: boots the trial may still start (0..8) |
 | 256 | 256 | inode of the **inode table** |
 | 512 | 256 | inode of the **free-block bitmap** |
 | 768 | 256 | v2: inode of the **held map** (type 0 when there are no snapshots) |
@@ -159,6 +161,15 @@ blocks plus the held blocks. So:
   read-only mount leaves it set. The scheduled snapshot cannot be deleted
   until the rollback happens or is cancelled.
 
+- **Boot trial**: the superblock names a fallback snapshot and a number of
+  boots *n* (1..8). Each writable mount with boots left takes one, in a
+  transaction committed before anything runs, so a boot that hangs, crashes
+  or loses power still counts. A mount that finds none left rolls back to
+  the fallback. Confirming a boot (the session calls it once it is up)
+  ends the trial and keeps the changes. A scheduled rollback takes priority
+  at the same mount, and any rollback ends a trial. The fallback snapshot
+  cannot be deleted while the trial runs.
+
 A rollback replaces inode numbers wholesale, so the kernel refuses it while
 any file on the volume is open; the boot-time form has no open files by
 construction.
@@ -168,7 +179,7 @@ tree (on its own: snapshots share blocks with each other and with the live
 tree), records are valid and unique, the count matches, the held map marks
 exactly the union of the snapshots' blocks, the bitmap marks exactly the
 live tree's blocks plus the held ones, and a scheduled rollback names an
-existing snapshot.
+existing snapshot, and a trial names an existing snapshot.
 
 ## Transactions
 

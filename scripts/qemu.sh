@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the TweakKernel disk image under QEMU, drive the native session, and
-# require the M0-M10 serial proof; then boot the same disks a second time to
-# check what persisted and the rollback scheduled for that boot.
+# require the M0-M11 serial proof; then boot the same disks three more times:
+# the scheduled rollback, a boot trial that cannot start a session, and the
+# boot that falls back.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
@@ -108,7 +109,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.10.0-m10" \
+    "TweakKernel 0.11.0-m11" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -407,7 +408,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.10.0-m10" \
+    "TweakKernel 0.11.0-m11" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -429,11 +430,15 @@ if ! python3 "$ROOT/scripts/tweakfs.py" check "$RUNDATA" --offset "$TFS_LBA"; th
     echo "TweakFS check after the second boot failed" >&2
     fail=1
 fi
-if [ -n "$(python3 "$ROOT/scripts/tweakfs.py" snaps "$RUNDATA" --offset "$TFS_LBA")" ] ||
-    python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q temp.txt; then
-    echo "TweakFS: after the second boot, temp.txt and the snapshot should be gone" >&2
+if python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q temp.txt; then
+    echo "TweakFS: after the second boot, temp.txt should be gone" >&2
     fail=1
 fi
+SNAPS=$(python3 "$ROOT/scripts/tweakfs.py" snaps "$RUNDATA" --offset "$TFS_LBA" 2>&1 || true)
+case "$SNAPS" in
+    "3 good "*"(trial fallback, 1 boots left)") ;;
+    *) echo "TweakFS: expected only snapshot good as a trial fallback, got: $SNAPS" >&2; fail=1 ;;
+esac
 NOTES=$(python3 "$ROOT/scripts/tweakfs.py" cat "$RUNDATA" --offset "$TFS_LBA" Users/test/notes.txt 2>&1 || true)
 if [ "$NOTES" != "$(printf 'hello tweakfs\nsecond line')" ]; then
     echo "TweakFS: notes.txt changed across the reboot: $NOTES" >&2
@@ -448,5 +453,68 @@ if [ "$fail" -ne 0 ]; then
     tail -n 80 "$LOG2" >&2 || true
     exit 1
 fi
-echo "M10 acceptance passed (two boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+
+# M11: the trial boot. The "update" replaced the session shell with a text
+# file, so init cannot start a session and nothing confirms the boot.
+LOG3="$BUILD/serial-trial.log"
+LOG4="$BUILD/serial-recovered.log"
+rm -f "$LOG3" "$LOG4"
+boot "$LOG3" broken
+for needle in \
+    "vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back" \
+    "init: cannot start" \
+    "init: no session, idling"
+do
+    if ! grep -qF "$needle" "$LOG3"; then
+        echo "missing serial marker (trial boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -qF "tfs: volume 2 boot confirmed" "$LOG3" || [ "$DRIVE_RC" -ne 0 ]; then
+    echo "the broken trial boot was confirmed or never got as far as init (drive $DRIVE_RC)" >&2
+    fail=1
+fi
+# The next boot falls back to `good` while mounting, before init runs.
+boot "$LOG4" recovered
+for needle in \
+    "vol: 2 unconfirmed trial, rollback to snapshot 3: done" \
+    "init: session started" \
+    "tsh: ready" \
+    "tfs: volume 2 trial armed, fallback snapshot 3 within 2 boots" \
+    "tfs: volume 2 boot confirmed, trial ended" \
+    "tsh| no trial to confirm" \
+    "tsh| TweakOS Native recovered"
+do
+    if ! grep -qF "$needle" "$LOG4"; then
+        echo "missing serial marker (recovered boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:" "$LOG3" "$LOG4" || grep -q "panic: " "$LOG3" "$LOG4"; then
+    echo "a trial boot panicked" >&2
+    fail=1
+fi
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$RUNDATA" --offset "$TFS_LBA"; then
+    echo "TweakFS check after the recovered boot failed" >&2
+    fail=1
+fi
+if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$RUNDATA" --offset "$TFS_LBA" TweakOS/System/tsh | head -c 4 | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
+    echo "TweakFS: the session shell was not restored" >&2
+    fail=1
+fi
+case "$(python3 "$ROOT/scripts/tweakfs.py" snaps "$RUNDATA" --offset "$TFS_LBA" 2>&1 || true)" in
+    *"trial"*|*"rollback"*) echo "TweakFS: a trial or rollback is still pending" >&2; fail=1 ;;
+esac
+if [ "$DRIVE_RC" -ne 0 ] || { [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; }; then
+    echo "recovered boot failed (drive $DRIVE_RC, QEMU $QEMU_RC)" >&2
+    fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+    echo "----- serial log (trial boot) -----" >&2
+    tail -n 40 "$LOG3" >&2 || true
+    echo "----- serial log (recovered boot) -----" >&2
+    tail -n 60 "$LOG4" >&2 || true
+    exit 1
+fi
+echo "M11 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

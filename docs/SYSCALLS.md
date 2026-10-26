@@ -698,3 +698,25 @@ typedef struct {
 * A scheduled rollback happens while the kernel mounts the volume, before
   init starts, and is logged as `vol: N scheduled rollback to snapshot ID:
   done`.
+
+## M11 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M11 adds boot trials: call 96 is
+appended, and `FS_SNAPSHOT_ROLLBACK` gains a flag. `ABI_INFO(1)` returns 97
+and `ABI_INFO(2)` adds `BOOT_TRIAL (1<<28)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 95 | `FS_SNAPSHOT_ROLLBACK` (extended) | volume, id, flags: 2 TRIAL, boots (1..8) | 0; TRIAL: unless a boot is confirmed within `boots` boots, the boot after them rolls back to `id`; id 0 ends a trial. AT_BOOT together with TRIAL is INVAL |
+| 96 | `FS_BOOT_CONFIRM` | volume | 1 when a trial was running (it ends, the changes stay), 0 otherwise (also on FAT) |
+
+`TweakSnapshot.flags` gains `TWEAK_SNAPSHOT_TRIAL (2)` for the trial's
+fallback, with the boots it still allows in bits 8–15. The fallback cannot
+be deleted (STATE) while the trial runs.
+
+The kernel logs `vol: N trial boot, fallback snapshot ID, K more boots
+before it falls back` for each counted boot, `vol: N unconfirmed trial,
+rollback to snapshot ID: done` when it falls back, and `tfs: volume N boot
+confirmed, trial ended`. In TweakOS Native the session shell confirms the
+boot once it is running with a keyboard.
+

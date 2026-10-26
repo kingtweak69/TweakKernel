@@ -311,8 +311,8 @@ static void model(TfsVol *v, Model *m) {
     model_dir(v, TFS_ROOT_INO, "", m);
     TfsSnapInfo si;
     for (u32 i = 0; tfs_snap_list(v, i, &si) == 1; i++) {
-        m->n += snprintf(m->text + m->n, sizeof(m->text) - (size_t)m->n, "S %s%s\n", si.name,
-                         si.scheduled ? " scheduled" : "");
+        m->n += snprintf(m->text + m->n, sizeof(m->text) - (size_t)m->n, "S %s%s%s %u\n", si.name,
+                         si.scheduled ? " scheduled" : "", si.trial ? " trial" : "", si.trial_left);
     }
 }
 
@@ -367,6 +367,11 @@ static int op_snap_schedule(TfsVol *v) {
     return id ? tfs_snap_schedule(v, id) : TFS_E_NOENT;
 }
 
+static int op_snap_trial(TfsVol *v) {
+    u64 id = snap_id(v, "crashbase");
+    return id ? tfs_snap_trial(v, id, 3) : TFS_E_NOENT;
+}
+
 static void test_crash(void) {
     /* Base state for every crash run. */
     TfsVol *v = &g_v;
@@ -391,7 +396,7 @@ static void test_crash(void) {
     } ops[] = {{"create", op_create}, {"write", op_bigwrite}, {"rename", op_rename},
                {"remove", op_remove}, {"truncate", op_truncate}, {"mkdir", op_mkdir},
                {"snap", op_snap_create}, {"unsnap", op_snap_delete}, {"rollback", op_snap_rollback},
-               {"schedule", op_snap_schedule}};
+               {"schedule", op_snap_schedule}, {"trial", op_snap_trial}};
     for (u32 k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
         /* Reference: the full operation, to know the "after" state and how
          * many sector writes it takes. */
@@ -675,6 +680,73 @@ static void test_snapshots(void) {
     free(buf);
 }
 
+static void remount(TfsVol *v, int writable) {
+    TfsDev dev = dev_of(&g_disk);
+    tfs_unmount(v);
+    if (tfs_mount(v, &dev, 0, g_disk.bytes / 512, writable) != 0) {
+        printf("FAIL: remount\n");
+        failed++;
+    }
+}
+
+/* Boot trials: unconfirmed boots fall back, a confirmed boot ends it. */
+static void test_trials(void) {
+    TfsVol *v = &g_v;
+    TfsStat st;
+    TfsSnapInfo si;
+    u8 buf[64];
+    CHECK(put(v, "trial.txt", "known good", 10) == 0);
+    u64 id = 0;
+    CHECK(tfs_snap_create(v, "good", 4, &id) == 0);
+    CHECK(put(v, "trial.txt", "the update", 10) == 0);
+    CHECK(tfs_snap_trial(v, id, 0) == TFS_E_PATH && tfs_snap_trial(v, id, TFS_TRIAL_MAX + 1) == TFS_E_PATH);
+    CHECK(tfs_snap_trial(v, 999, 1) == TFS_E_NOENT);
+    CHECK(tfs_boot_confirm(v) == 0); /* nothing to confirm */
+
+    /* Two boots allowed, neither confirms: the third mount falls back. */
+    CHECK(tfs_snap_trial(v, id, 2) == 0);
+    CHECK(tfs_snap_find(v, "good", 4, &si) == 0 && si.trial && si.trial_left == 2 && !si.scheduled);
+    CHECK(tfs_snap_delete(v, id) == TFS_E_BUSY);
+    CHECK(fsck_ok(v, "trial armed"));
+    remount(v, 0); /* read-only mounts do not count */
+    CHECK(v->boot_trial_left == -1 && v->sb.trial_left == 2);
+    remount(v, 1);
+    CHECK(v->boot_trial_left == 1 && !v->boot_rollback && cat(v, "trial.txt", buf, 64) == 10 && !memcmp(buf, "the update", 10));
+    remount(v, 1);
+    CHECK(v->boot_trial_left == 0 && !v->boot_rollback);
+    CHECK(fsck_ok(v, "trial boots"));
+    remount(v, 1);
+    CHECK(v->boot_trial_failed && v->boot_rollback == id && v->boot_rollback_rc == 0 && v->boot_trial_left == -1);
+    CHECK(cat(v, "trial.txt", buf, 64) == 10 && !memcmp(buf, "known good", 10));
+    CHECK(v->sb.trial_snap == 0 && v->sb.trial_left == 0);
+    CHECK(fsck_ok(v, "trial fell back"));
+    remount(v, 1);
+    CHECK(!v->boot_rollback && v->boot_trial_left == -1); /* once */
+
+    /* A confirmed trial keeps the new state. */
+    CHECK(put(v, "trial.txt", "update two", 10) == 0);
+    CHECK(tfs_snap_trial(v, id, 1) == 0);
+    remount(v, 1);
+    CHECK(v->boot_trial_left == 0);
+    CHECK(tfs_boot_confirm(v) == 1 && tfs_boot_confirm(v) == 0);
+    remount(v, 1);
+    CHECK(!v->boot_rollback && v->boot_trial_left == -1 && cat(v, "trial.txt", buf, 64) == 10 &&
+          !memcmp(buf, "update two", 10));
+
+    /* Any rollback ends a trial; ending one explicitly works too. */
+    CHECK(tfs_snap_trial(v, id, 3) == 0 && tfs_snap_rollback(v, id) == 0 && v->sb.trial_snap == 0);
+    CHECK(tfs_snap_trial(v, id, 3) == 0 && tfs_snap_trial(v, 0, 0) == 0 && v->sb.trial_snap == 0);
+    /* A scheduled rollback wins over a trial at the same mount. */
+    u64 id2 = 0;
+    CHECK(tfs_snap_create(v, "other", 5, &id2) == 0);
+    CHECK(tfs_snap_trial(v, id, 1) == 0 && tfs_snap_schedule(v, id2) == 0);
+    remount(v, 1);
+    CHECK(v->boot_rollback == id2 && !v->boot_trial_failed && v->sb.trial_snap == 0 && v->sb.rollback_to == 0);
+    CHECK(tfs_lookup(v, "trial.txt", 9, &st) == 0);
+    CHECK(tfs_snap_delete(v, id) == 0 && tfs_snap_delete(v, id2) == 0 && tfs_remove(v, "trial.txt", 9, 0, 0) == 0);
+    CHECK(fsck_ok(v, "trials done"));
+}
+
 /* Random operations against a model, with snapshots taken, rolled back to
  * and deleted along the way; fsck after every step. */
 static void test_snapshot_fuzz(void) {
@@ -773,6 +845,7 @@ int main(int argc, char **argv) {
     test_full();
     test_snapshots();
     test_snapshot_fuzz();
+    test_trials();
     test_crash();
     tfs_unmount(&g_v);
     test_mount_and_corruption();

@@ -214,11 +214,13 @@ class Reader:
         (_, self.version, _, self.blocks, _, self.free, _, _) = struct.unpack_from("<8sIIQQQII", sb, 0)
         self.label = sb[64:96].split(b"\0")[0].decode()
         self.snap_next, self.rollback_to, self.snap_count = struct.unpack_from("<QQI", sb, 96)
+        self.trial_snap, self.trial_left = struct.unpack_from("<QI", sb, 120)
         self.itab = self.parse_inode(sb[256:512])
         self.bmap = self.parse_inode(sb[512:768])
         self.held = self.parse_inode(sb[768:1024])
         self.snaps_ino = self.parse_inode(sb[1024:1280])
-        if self.version == 1 and (self.held["type"] or self.snaps_ino["type"] or self.snap_count or self.rollback_to):
+        if self.version == 1 and (self.held["type"] or self.snaps_ino["type"] or self.snap_count or self.rollback_to
+                                  or self.trial_snap or self.trial_left):
             raise SystemExit("v1 superblock with v2 fields")
         self.live_itab = self.itab
 
@@ -382,6 +384,9 @@ class Reader:
             raise SystemExit("snapshot count is wrong")
         if self.rollback_to and self.rollback_to not in ids:
             raise SystemExit("rollback scheduled to a missing snapshot")
+        if (self.trial_snap and self.trial_snap not in ids) or (not self.trial_snap and self.trial_left) \
+                or self.trial_left > 8:
+            raise SystemExit("bad trial")
         if snaps and not self.held["type"]:
             raise SystemExit("snapshots without a held map")
         heldmap = self.read(self.held) if self.held["type"] else b""
@@ -449,6 +454,8 @@ def main():
     elif cmd == "snaps":
         for sid, name, gen, t, blocks, _ in r.snapshots():
             mark = "  (rollback at next mount)" if sid == r.rollback_to else ""
+            if sid == r.trial_snap:
+                mark += f"  (trial fallback, {r.trial_left} boots left)"
             print(f"{sid} {name} generation={gen} blocks={blocks}{mark}")
     else:
         raise SystemExit(__doc__)

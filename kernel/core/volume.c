@@ -86,8 +86,13 @@ u32 volume_scan(BlockDev *dev, u32 dev_index) {
             klog("vol: %u %s part %u tweakfs label=%s blocks=%u generation=%u %s snapshots=%u\n", g_nvol, dev->name,
                  parts[i].index, v->tfs->sb.label, (unsigned)v->tfs->blocks, (unsigned)v->tfs->sb.generation,
                  v->tfs->writable ? "rw" : "ro", (unsigned)v->tfs->sb.snap_count);
+            if (v->tfs->boot_trial_left >= 0) {
+                klog("vol: %u trial boot, fallback snapshot %u, %u more boots before it falls back\n", g_nvol,
+                     (unsigned)v->tfs->sb.trial_snap, (unsigned)v->tfs->boot_trial_left);
+            }
             if (v->tfs->boot_rollback) {
-                klog("vol: %u scheduled rollback to snapshot %u: %s\n", g_nvol, (unsigned)v->tfs->boot_rollback,
+                klog("vol: %u %s rollback to snapshot %u: %s\n", g_nvol,
+                     v->tfs->boot_trial_failed ? "unconfirmed trial," : "scheduled", (unsigned)v->tfs->boot_rollback,
                      v->tfs->boot_rollback_rc ? tfs_strerror(v->tfs->boot_rollback_rc) : "done");
             }
         } else {

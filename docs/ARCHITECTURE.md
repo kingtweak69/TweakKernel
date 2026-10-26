@@ -935,3 +935,19 @@ scripts/qemu.sh            two boots of the same disk
 The free list of a transaction is now hashed, since rollback and delete
 release many blocks in one transaction.
 
+## M11: boot trials
+
+Version `0.11.0-m11`. Snapshots become automatic recovery: before a risky
+change, userland names a fallback snapshot and the number of boots the
+change may take to prove itself. The kernel counts every boot while
+mounting, before anything runs. A boot that hangs, panics or loses power
+counts the same as one that fails cleanly. If no boot confirms in time, the
+next mount rolls back. Confirming is the session's job: `tsh` confirms once
+it is up with a keyboard, since a usable session is what "the boot worked"
+means for TweakOS Native today. A package manager would arm a trial right
+after installing, so a bad update undoes itself without the user doing
+anything.
+
+The trial lives in two superblock fields (fallback id, boots left). It needs
+no new structures, and every change to it is an ordinary atomic commit.
+

@@ -31,7 +31,9 @@
  * held. Rolling back points the live inode table at a snapshot's; deleting
  * a snapshot recomputes `held` and frees what nothing references any more.
  * A rollback can also be scheduled for the next mount (a bad update undone
- * before anything runs). A volume becomes v2 with its first snapshot; a v1
+ * before anything runs), or made conditional: a trial names a fallback
+ * snapshot and a number of boots; each mount uses one up, a confirmed boot
+ * ends the trial, and a mount with none left rolls back. A volume becomes v2 with its first snapshot; a v1
  * driver refuses it.
  *
  * Concurrency: UP, non-preemptible; one volume's state is touched by one
@@ -44,6 +46,7 @@
 #define TFS_VERSION 2u     /* written by this driver once snapshots exist; 1 is read too */
 #define TFS_SNAP_MAX 64u
 #define TFS_SNAP_NAME_MAX 63u
+#define TFS_TRIAL_MAX 8u
 #define TFS_INODE_BYTES 256u
 #define TFS_INODES_PER_BLOCK (TFS_BLOCK / TFS_INODE_BYTES)
 #define TFS_PTRS (TFS_BLOCK / 8u)
@@ -103,7 +106,10 @@ typedef struct {
     u64 rollback_to;  /* v2: snapshot to roll back to at the next mount, 0 none */
     u32 snap_count;   /* v2: live records in the snapshot table */
     u32 reserved_v2;
-    u8 reserved0[136];
+    u64 trial_snap;   /* v2: fallback snapshot of an unconfirmed trial, 0 none */
+    u32 trial_left;   /* v2: boots the trial may still start before it falls back */
+    u32 reserved_v2b;
+    u8 reserved0[120];
     TfsInode itab;  /* the inode table, a file of 256-byte inodes */
     TfsInode bmap;  /* the free-block bitmap, one bit per block */
     TfsInode held;  /* v2: blocks reachable from any snapshot, one bit per block (type 0: none) */
@@ -173,9 +179,12 @@ typedef struct {
     u8 *cache_data[4];
     u32 cache_next;
     u64 commits;
-    /* the rollback scheduled for this mount: its id and result */
+    /* the rollback this mount performed (scheduled or a failed trial): its
+     * id and result; and whether this boot is a trial (boots left) */
     u64 boot_rollback;
     int boot_rollback_rc;
+    int boot_trial_failed;
+    int boot_trial_left; /* -1: not a trial boot */
 } TfsVol;
 
 typedef struct {
@@ -213,6 +222,8 @@ typedef struct {
     u64 blocks;
     char name[64];
     int scheduled; /* the rollback scheduled for the next mount */
+    int trial;     /* the fallback of the running trial */
+    u32 trial_left;
 } TfsSnapInfo;
 int tfs_snap_create(TfsVol *v, const char *name, u64 len, u64 *id);
 /* The index-th snapshot in table order: 1 and *out filled, 0 past the end. */
@@ -224,6 +235,12 @@ int tfs_snap_delete(TfsVol *v, u64 id);
 int tfs_snap_rollback(TfsVol *v, u64 id);
 /* Rolls back at the next mount (0 cancels). */
 int tfs_snap_schedule(TfsVol *v, u64 id);
+/* Starts a trial: the next `boots` mounts (1..TFS_TRIAL_MAX) run normally,
+ * each using one up; the mount after them rolls back to `id` unless a boot
+ * was confirmed first. id 0 ends a trial. Any rollback also ends it. */
+int tfs_snap_trial(TfsVol *v, u64 id, u32 boots);
+/* The running boot is good: ends the trial. 1 if one was running, else 0. */
+int tfs_boot_confirm(TfsVol *v);
 
 /* Full consistency check of the committed state: every reachable block is
  * in range, used once and marked in the bitmap; the bitmap marks nothing

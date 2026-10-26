@@ -469,6 +469,8 @@ impl Shell {
             .line("  snap [N:] [list | create <n> | delete <n> | rollback <n> [--boot] | cancel]");
         self.con
             .line("                  snapshots of the root (or volume N) and rolling back");
+        self.con
+            .line("  snap trial <n> [boots] | trial off | confirm   boot trial with fallback <n>");
         self.con.line("  uptime  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -505,6 +507,14 @@ impl Shell {
                             ""
                         }
                     );
+                    if let Some(left) = s.trial {
+                        out!(
+                            &mut self.con,
+                            "     trial fallback: {} more unconfirmed boot{} allowed\n",
+                            left,
+                            if left == 1 { "" } else { "s" }
+                        );
+                    }
                 }
             }),
             ("create" | "take", Some(n)) => fs::create_snapshot(vol, n)
@@ -521,9 +531,31 @@ impl Shell {
             ("cancel", _) => {
                 fs::rollback_at_boot(vol, None).map(|_| self.con.line("no rollback scheduled"))
             }
+            ("trial", Some("off")) => fs::trial(vol, None, 0).map(|_| self.con.line("no trial")),
+            ("trial", Some(n)) => {
+                let boots = args.get(2).and_then(|b| b.parse().ok()).unwrap_or(1);
+                fs::find_snapshot(vol, n)
+                    .and_then(|s| fs::trial(vol, Some(s.id), boots))
+                    .map(|_| {
+                        out!(
+                            &mut self.con,
+                            "trial armed: unless a boot is confirmed within {} boot{}, the next one restores {}\n",
+                            boots,
+                            if boots == 1 { "" } else { "s" },
+                            n
+                        )
+                    })
+            }
+            ("confirm", _) => fs::confirm_boot(vol).map(|ended| {
+                self.con.line(if ended {
+                    "boot confirmed"
+                } else {
+                    "no trial to confirm"
+                })
+            }),
             _ => {
                 self.con.line(
-                    "usage: snap [N:] [list | create <name> | delete <name> | rollback <name> [--boot] | cancel]",
+                    "usage: snap [N:] [list | create <n> | delete <n> | rollback <n> [--boot] | cancel | trial <n> [boots] | trial off | confirm]",
                 );
                 Ok(())
             }
@@ -766,6 +798,19 @@ fn main() -> i32 {
     sh.con.line(" on TweakKernel. Type 'help' for commands.");
     sh.con.line("");
     log!("tsh: ready");
+    // The session is up with a keyboard: this boot works, so a running boot
+    // trial (after an update) ends here and the update stays.
+    if sh.kbd.is_some() {
+        match fs::confirm_boot(fs::root_volume()) {
+            Ok(true) => {
+                log!("tsh: boot confirmed");
+                sh.con
+                    .line("Boot confirmed: the trial ended and the changes stay.");
+            }
+            Ok(false) => {}
+            Err(e) => log!("tsh: boot confirm failed: {}", e),
+        }
+    }
     loop {
         sh.prompt();
         let Some(line) = sh.read_line() else {

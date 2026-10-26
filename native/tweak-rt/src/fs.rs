@@ -334,6 +334,9 @@ pub struct Snapshot {
     pub blocks: u64,
     /// The volume rolls back to it at the next boot.
     pub scheduled: bool,
+    /// The fallback of a running boot trial: boots it still allows before
+    /// rolling back.
+    pub trial: Option<u32>,
 }
 
 pub fn snapshots(vol: u64) -> Result<Vec<Snapshot>> {
@@ -362,6 +365,7 @@ pub fn snapshots(vol: u64) -> Result<Vec<Snapshot>> {
             time: s.time,
             blocks: s.blocks,
             scheduled: s.flags & sys::SNAPSHOT_SCHEDULED != 0,
+            trial: (s.flags & sys::SNAPSHOT_TRIAL != 0).then_some((s.flags >> 8) & 0xFF),
         });
     }
     Ok(out)
@@ -409,4 +413,28 @@ pub fn rollback_at_boot(vol: u64, id: Option<u64>) -> Result<()> {
         )
     })
     .map(|_| ())
+}
+
+/// Starts a boot trial (after a risky change such as an update): the next
+/// `boots` boots (1..8) run normally, and if none of them calls
+/// [`confirm_boot`] the boot after them rolls back to snapshot `id`.
+/// `None` ends a running trial.
+pub fn trial(vol: u64, id: Option<u64>, boots: u32) -> Result<()> {
+    check(unsafe {
+        sys::call6(
+            sys::FS_SNAPSHOT_ROLLBACK,
+            vol,
+            id.unwrap_or(0),
+            sys::ROLLBACK_TRIAL,
+            boots as u64,
+            0,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+/// This boot works: ends a running trial. True when one was running.
+pub fn confirm_boot(vol: u64) -> Result<bool> {
+    check(unsafe { sys::call(sys::FS_BOOT_CONFIRM, vol, 0, 0) }).map(|r| r == 1)
 }
