@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TweakFS v1 tools: build an image, check one, read files from one.
+"""TweakFS tools: build an image, check one, read files from one.
 
 This is an independent implementation of the on-disk format documented in
 include/tweak/tfs.h. The build uses it to create the native root volume, and
@@ -8,8 +8,12 @@ wrote, so the kernel's writer is checked by code that shares nothing with it.
 
   tweakfs.py mkfs  OUT.img BLOCKS LABEL [DEST=HOSTFILE ...] [DEST/ ...]
   tweakfs.py check IMG [--offset LBA]
-  tweakfs.py ls    IMG [--offset LBA] PATH
-  tweakfs.py cat   IMG [--offset LBA] PATH
+  tweakfs.py ls    IMG [--offset LBA] [--snap NAME] PATH
+  tweakfs.py cat   IMG [--offset LBA] [--snap NAME] PATH
+  tweakfs.py snaps IMG [--offset LBA]
+
+mkfs writes v1 (no snapshots); the readers take v1 and v2 (snapshots,
+see docs/TWEAKFS.md). --snap reads a snapshot instead of the live tree.
 """
 
 import struct
@@ -23,6 +27,8 @@ INODE = 256
 ROOT = 1
 FILE, DIR = 1, 2
 MAGIC = b"TWEAKFS1"
+SNAP = 512
+SNAP_MAX = 64
 
 
 def crc32(data: bytes) -> int:
@@ -197,16 +203,24 @@ class Reader:
             raw = self.block(slot)
             if raw[:8] != MAGIC or crc32(raw[:BLOCK - 4]) != struct.unpack_from("<I", raw, BLOCK - 4)[0]:
                 continue
+            if struct.unpack_from("<I", raw, 8)[0] not in (1, 2):
+                continue
             gen = struct.unpack_from("<Q", raw, 24)[0]
             if best is None or gen > best[0]:
                 best = (gen, raw)
         if best is None:
             raise SystemExit("no valid TweakFS superblock")
         self.gen, sb = best
-        (_, _, _, self.blocks, _, self.free, _, _) = struct.unpack_from("<8sIIQQQII", sb, 0)
+        (_, self.version, _, self.blocks, _, self.free, _, _) = struct.unpack_from("<8sIIQQQII", sb, 0)
         self.label = sb[64:96].split(b"\0")[0].decode()
+        self.snap_next, self.rollback_to, self.snap_count = struct.unpack_from("<QQI", sb, 96)
         self.itab = self.parse_inode(sb[256:512])
         self.bmap = self.parse_inode(sb[512:768])
+        self.held = self.parse_inode(sb[768:1024])
+        self.snaps_ino = self.parse_inode(sb[1024:1280])
+        if self.version == 1 and (self.held["type"] or self.snaps_ino["type"] or self.snap_count or self.rollback_to):
+            raise SystemExit("v1 superblock with v2 fields")
+        self.live_itab = self.itab
 
     def block(self, b):
         return self.img[self.off + b * BLOCK:self.off + (b + 1) * BLOCK]
@@ -241,9 +255,33 @@ class Reader:
             out += self.block(b) if b else bytes(BLOCK)
         return bytes(out[:ino["size"]])
 
-    def inode(self, n):
-        raw = self.read(self.itab)
+    def inode(self, n, itab=None):
+        itab = itab or self.itab
+        key = (itab["size"], tuple(itab["direct"]), itab["ptrs"])
+        if getattr(self, "_itab_key", None) != key:
+            self._itab_key, self._itab_raw = key, self.read(itab)
+        raw = self._itab_raw
         return self.parse_inode(raw[n * INODE:(n + 1) * INODE])
+
+    def snapshots(self):
+        """[(id, name, generation, time, blocks, itab inode)] in table order."""
+        if not self.snaps_ino["type"]:
+            return []
+        raw = self.read(self.snaps_ino)
+        out = []
+        for off in range(0, len(raw), SNAP):
+            sid, gen, t, blocks, hint, nlen = struct.unpack_from("<QQQQIH", raw, off)
+            if sid:
+                name = raw[off + 64:off + 64 + nlen].decode()
+                out.append((sid, name, gen, t, blocks, self.parse_inode(raw[off + 256:off + 512])))
+        return out
+
+    def use_snapshot(self, name):
+        for sid, sname, _, _, _, itab in self.snapshots():
+            if sname.upper() == name.upper():
+                self.itab = itab
+                return
+        raise SystemExit(f"no snapshot named {name}")
 
     def entries(self, ino):
         data = self.read(ino)
@@ -289,17 +327,18 @@ class Reader:
             if b:
                 tree(b, level)
 
-    def check(self):
-        used = {0, 1}
-        self.walk_blocks(self.itab, used)
-        self.walk_blocks(self.bmap, used)
-        n = self.itab["size"] // INODE
+    def check_tree(self, itab, used):
+        """Checks the tree under an inode table; marks its blocks in used."""
+        self.walk_blocks(itab, used)
+        n = itab["size"] // INODE
         refs = [0] * n
         files = dirs = 0
         for i in range(1, n):
-            ino = self.inode(i)
+            ino = self.inode(i, itab)
             if ino["type"] == 0:
                 continue
+            if ino["type"] not in (FILE, DIR):
+                raise SystemExit(f"inode {i} has a bad type")
             self.walk_blocks(ino, used)
             if ino["type"] == DIR:
                 dirs += 1
@@ -310,16 +349,54 @@ class Reader:
             else:
                 files += 1
         for i in range(1, n):
-            want = 0 if i == ROOT or self.inode(i)["type"] == 0 else 1
+            want = 0 if i == ROOT or self.inode(i, itab)["type"] == 0 else 1
             if refs[i] != want:
                 raise SystemExit(f"inode {i} referenced {refs[i]} times")
+        if self.inode(ROOT, itab)["type"] != DIR:
+            raise SystemExit("root is not a directory")
+        return files, dirs
+
+    def check(self):
+        used = {0, 1}
+        files, dirs = self.check_tree(self.live_itab, used)
+        self.walk_blocks(self.bmap, used)
+        if self.held["type"]:
+            self.walk_blocks(self.held, used)
+        if self.snaps_ino["type"]:
+            self.walk_blocks(self.snaps_ino, used)
+        # Snapshots: each tree valid on its own; together they are `held`.
+        held = set()
+        snaps = self.snapshots()
+        ids, names = set(), set()
+        for sid, name, gen, _, _, itab in snaps:
+            if sid in ids or name.upper() in names or sid >= self.snap_next or not 0 < len(name) <= 63:
+                raise SystemExit(f"bad snapshot record {sid} {name!r}")
+            if gen > self.gen:
+                raise SystemExit(f"snapshot {name} is from the future")
+            ids.add(sid)
+            names.add(name.upper())
+            mine = set()
+            self.check_tree(itab, mine)
+            held |= mine
+        if len(snaps) != self.snap_count or len(snaps) > SNAP_MAX:
+            raise SystemExit("snapshot count is wrong")
+        if self.rollback_to and self.rollback_to not in ids:
+            raise SystemExit("rollback scheduled to a missing snapshot")
+        if snaps and not self.held["type"]:
+            raise SystemExit("snapshots without a held map")
+        heldmap = self.read(self.held) if self.held["type"] else b""
         bitmap = self.read(self.bmap)
         for b in range(2, self.blocks):
-            if bool(bitmap[b // 8] >> (b % 8) & 1) != (b in used):
+            h = b // 8 < len(heldmap) and bool(heldmap[b // 8] >> (b % 8) & 1)
+            if h != (b in held):
+                raise SystemExit(f"held map disagrees at block {b}")
+            if bool(bitmap[b // 8] >> (b % 8) & 1) != (b in used or b in held):
                 raise SystemExit(f"bitmap disagrees at block {b}")
-        if self.free != self.blocks - len(used):
+        total = used | held
+        if self.free != self.blocks - len(total):
             raise SystemExit("free block count is wrong")
-        return {"generation": self.gen, "files": files, "dirs": dirs, "used": len(used), "label": self.label}
+        return {"generation": self.gen, "version": self.version, "files": files, "dirs": dirs, "used": len(total),
+                "snapshots": len(snaps), "held": len(held), "label": self.label}
 
 
 def mkfs(blocks, label, items):
@@ -343,6 +420,11 @@ def main():
         i = args.index("--offset")
         offset = int(args[i + 1]) * 512
         del args[i:i + 2]
+    snap = None
+    if "--snap" in args:
+        i = args.index("--snap")
+        snap = args[i + 1]
+        del args[i:i + 2]
     if cmd == "mkfs":
         blocks, label = int(args[0]), args[1]
         items = []
@@ -355,6 +437,8 @@ def main():
         open(img, "wb").write(mkfs(blocks, label, items))
         return
     r = Reader(open(img, "rb").read(), offset)
+    if snap is not None:
+        r.use_snapshot(snap)
     if cmd == "check":
         print(r.check())
     elif cmd == "ls":
@@ -362,6 +446,10 @@ def main():
             print(("d " if typ == DIR else "f ") + name)
     elif cmd == "cat":
         sys.stdout.buffer.write(r.read(r.lookup(args[0])))
+    elif cmd == "snaps":
+        for sid, name, gen, t, blocks, _ in r.snapshots():
+            mark = "  (rollback at next mount)" if sid == r.rollback_to else ""
+            print(f"{sid} {name} generation={gen} blocks={blocks}{mark}")
     else:
         raise SystemExit(__doc__)
 

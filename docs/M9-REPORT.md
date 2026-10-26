@@ -51,7 +51,7 @@ persist. Branch `develop/m7-acceptance`. Version `0.9.0-m9`. ABI 2; calls
 
 ## 4. Next
 
-1. Snapshots and boot-time rollback on TweakFS (TweakOS's core promise).
+1. Snapshots and boot-time rollback on TweakFS (done in M10).
 2. TweakShell on TweakKernel in place of `tsh`'s console.
 3. TweakPkg core on `tweak-rt`, installing `.tweak` packages onto TweakFS.
 4. Batched commits and a real block cache.

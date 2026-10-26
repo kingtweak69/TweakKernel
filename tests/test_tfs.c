@@ -1,5 +1,10 @@
 /* TweakFS host tests: kernel/core/tfs.c on a RAM disk.
  *
+ * Snapshots (v2) are checked the same way: a model of each snapshot's tree
+ * is kept, rollbacks must reproduce it exactly, space comes back when the
+ * last reference goes, and every snapshot operation goes through the
+ * power-cut test too.
+ *
  * Every operation is checked against a model and followed by a full fsck.
  * The crash test cuts the power after every possible sector write of an
  * operation (including inside the superblock write), remounts, and requires
@@ -299,10 +304,27 @@ static void model_dir(TfsVol *v, u32 dir, const char *prefix, Model *m) {
     }
 }
 
+/* The live tree, then the snapshot list (names and the scheduled one). */
 static void model(TfsVol *v, Model *m) {
     m->n = 0;
     m->text[0] = 0;
     model_dir(v, TFS_ROOT_INO, "", m);
+    TfsSnapInfo si;
+    for (u32 i = 0; tfs_snap_list(v, i, &si) == 1; i++) {
+        m->n += snprintf(m->text + m->n, sizeof(m->text) - (size_t)m->n, "S %s%s\n", si.name,
+                         si.scheduled ? " scheduled" : "");
+    }
+}
+
+static void model_tree(TfsVol *v, Model *m) {
+    m->n = 0;
+    m->text[0] = 0;
+    model_dir(v, TFS_ROOT_INO, "", m);
+}
+
+static u64 snap_id(TfsVol *v, const char *name) {
+    TfsSnapInfo si;
+    return tfs_snap_find(v, name, (u64)slen(name), &si) == 0 ? si.id : 0;
 }
 
 typedef int (*Op)(TfsVol *v);
@@ -331,6 +353,20 @@ static int op_mkdir(TfsVol *v) {
     return tfs_create(v, "crash/moved/deeper", 18, TFS_DIR, 1, &st);
 }
 
+static int op_snap_create(TfsVol *v) { return tfs_snap_create(v, "crash-new", 9, 0); }
+static int op_snap_delete(TfsVol *v) {
+    u64 id = snap_id(v, "crashbase");
+    return id ? tfs_snap_delete(v, id) : TFS_E_NOENT;
+}
+static int op_snap_rollback(TfsVol *v) {
+    u64 id = snap_id(v, "crashbase");
+    return id ? tfs_snap_rollback(v, id) : TFS_E_NOENT;
+}
+static int op_snap_schedule(TfsVol *v) {
+    u64 id = snap_id(v, "crashbase");
+    return id ? tfs_snap_schedule(v, id) : TFS_E_NOENT;
+}
+
 static void test_crash(void) {
     /* Base state for every crash run. */
     TfsVol *v = &g_v;
@@ -340,6 +376,12 @@ static void test_crash(void) {
     static u8 seed[70000];
     for (u32 i = 0; i < sizeof(seed); i++) seed[i] = pat(i, 99);
     CHECK(put(v, "crash/existing.bin", seed, sizeof(seed)) == 0);
+    /* A snapshot the live tree has moved away from: every operation below
+     * runs with held blocks around, and rollback has something to undo. */
+    CHECK(tfs_snap_create(v, "crashbase", 9, 0) == 0);
+    CHECK(put(v, "crash/after.txt", "after the snapshot", 18) == 0);
+    TfsStat ex;
+    CHECK(tfs_lookup(v, "crash/existing.bin", 18, &ex) == 0 && tfs_write(v, ex.ino, 30000, "changed", 7) == 7);
     u8 *base = malloc(g_disk.bytes);
     memcpy(base, g_disk.img, g_disk.bytes);
 
@@ -347,7 +389,9 @@ static void test_crash(void) {
         const char *name;
         Op op;
     } ops[] = {{"create", op_create}, {"write", op_bigwrite}, {"rename", op_rename},
-               {"remove", op_remove}, {"truncate", op_truncate}, {"mkdir", op_mkdir}};
+               {"remove", op_remove}, {"truncate", op_truncate}, {"mkdir", op_mkdir},
+               {"snap", op_snap_create}, {"unsnap", op_snap_delete}, {"rollback", op_snap_rollback},
+               {"schedule", op_snap_schedule}};
     for (u32 k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
         /* Reference: the full operation, to know the "after" state and how
          * many sector writes it takes. */
@@ -375,10 +419,11 @@ static void test_crash(void) {
             }
             int rc = ops[k].op(cv);
             tfs_unmount(cv);
-            /* Power returns: mount what is on the disk. */
+            /* Power returns: mount what is on the disk (read-only, so a
+             * scheduled rollback is seen as scheduled, not applied). */
             d.budget = -1;
             memset(cv, 0, sizeof(*cv));
-            if (tfs_mount(cv, &dd, 0, g_disk.bytes / 512, 1) != 0 || !fsck_ok(cv, ops[k].name)) {
+            if (tfs_mount(cv, &dd, 0, g_disk.bytes / 512, 0) != 0 || !fsck_ok(cv, ops[k].name)) {
                 bad++;
                 free(cv);
                 continue;
@@ -394,7 +439,7 @@ static void test_crash(void) {
             tfs_unmount(cv);
             free(cv);
         }
-        printf("  crash %-8s %ld cut points: %d old, %d new, %d bad\n", ops[k].name, total + 1, olds, news, bad);
+        printf("  crash %-9s %ld cut points: %d old, %d new, %d bad\n", ops[k].name, total + 1, olds, news, bad);
         CHECK(bad == 0 && olds > 0 && news > 0);
         free(ref.img);
         free(rv);
@@ -458,6 +503,24 @@ static void test_mount_and_corruption(void) {
     u8 b[16];
     CHECK(tfs_read(v, hs.ino, 0, b, 6) == TFS_E_CORRUPT && tfs_fsck(v, &c) != 0);
     tfs_unmount(v);
+    /* v2: a held bit for a block no snapshot uses, and a snapshot naming a
+     * block out of range, are both caught. */
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && v->sb.snap_count == 1 && v->sb.held.direct[0]);
+    u64 hb = v->sb.held.direct[0];
+    u64 snb = v->sb.snaps.direct[0];
+    tfs_unmount(v);
+    d.img[hb * 4096 + (last % 32768) / 8] ^= (u8)(1 << (last % 8));
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && tfs_fsck(v, &c) != 0 && c.why);
+    tfs_unmount(v);
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    TfsSnap rec;
+    memcpy(&rec, d.img + snb * 4096, sizeof(rec));
+    CHECK(rec.id != 0);
+    rec.itab.direct[0] = v->blocks + 9;
+    memcpy(d.img + snb * 4096, &rec, sizeof(rec));
+    CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0 && tfs_fsck(v, &c) != 0 && c.why);
+    tfs_unmount(v);
     /* I/O errors stop writes and leave the disk consistent. */
     memcpy(d.img, g_disk.img, g_disk.bytes);
     CHECK(tfs_mount(v, &dev, 0, d.bytes / 512, 1) == 0);
@@ -470,6 +533,213 @@ static void test_mount_and_corruption(void) {
     tfs_unmount(v);
     free(v);
     free(d.img);
+}
+
+static u64 used_blocks(TfsVol *v) {
+    TfsCheck c;
+    return tfs_fsck(v, &c) == 0 ? c.used_blocks : 0;
+}
+
+static void test_snapshots(void) {
+    TfsVol *v = &g_v;
+    TfsStat st;
+    TfsSnapInfo si;
+    Model m0, m1, m2, got;
+    u8 *buf = malloc(1 << 20);
+    CHECK(tfs_create(v, "snap", 4, TFS_DIR, 1, &st) == 0);
+    CHECK(put(v, "snap/a.txt", "version one", 11) == 0);
+    for (u32 i = 0; i < (1 << 20); i++) buf[i] = pat(i, 11);
+    CHECK(put(v, "snap/big.bin", buf, 600000) == 0);
+    u64 used0 = used_blocks(v);
+    model_tree(v, &m0);
+
+    /* Taking a snapshot copies nothing. */
+    u64 id1 = 0;
+    CHECK(tfs_snap_create(v, "one", 3, &id1) == 0 && id1 != 0);
+    CHECK(v->sb.version == 2);
+    CHECK(used_blocks(v) <= used0 + 4); /* the held map and the table only */
+    CHECK(fsck_ok(v, "snapshot"));
+    CHECK(tfs_snap_create(v, "ONE", 3, 0) == TFS_E_EXIST); /* names are case-insensitive */
+    CHECK(tfs_snap_create(v, "", 0, 0) == TFS_E_PATH && tfs_snap_create(v, "a/b", 3, 0) == TFS_E_PATH);
+    char longn[80];
+    memset(longn, 's', sizeof(longn));
+    CHECK(tfs_snap_create(v, longn, 64, 0) == TFS_E_PATH);
+    CHECK(tfs_snap_list(v, 0, &si) == 1 && si.id == id1 && !strcmp(si.name, "one") && si.blocks > 0 &&
+          si.time == fixed_now() && !si.scheduled && tfs_snap_list(v, 1, &si) == 0);
+    CHECK(tfs_snap_find(v, "One", 3, &si) == 0 && si.id == id1 && tfs_snap_find(v, "two", 3, &si) == TFS_E_NOENT);
+
+    /* Change everything: the snapshot keeps the old blocks. */
+    CHECK(put(v, "snap/a.txt", "version two!", 12) == 0);
+    for (u32 i = 0; i < 600000; i++) buf[i] = pat(i, 12);
+    CHECK(put(v, "snap/big.bin", buf, 600000) == 0);
+    CHECK(tfs_remove(v, "Users", 5, 0, 0) == TFS_E_NOTEMPTY);
+    CHECK(tfs_create(v, "snap/newdir", 11, TFS_DIR, 1, &st) == 0);
+    CHECK(tfs_rename(v, "snap/a.txt", 10, "snap/newdir/a2.txt", 18, 0, 0) == 0);
+    CHECK(fsck_ok(v, "changes over a snapshot"));
+    u64 used1 = used_blocks(v);
+    CHECK(used1 >= used0 + 600000 / 4096); /* both versions of big.bin exist */
+    model_tree(v, &m1);
+    u64 id2 = 0;
+    CHECK(tfs_snap_create(v, "two", 3, &id2) == 0 && id2 == id1 + 1);
+
+    /* Rollback reproduces the snapshot exactly, and the snapshot survives
+     * changes made after the rollback. */
+    CHECK(tfs_snap_rollback(v, id1) == 0);
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m0.text));
+    CHECK(fsck_ok(v, "rollback"));
+    CHECK(put(v, "snap/a.txt", "after rollback", 14) == 0);
+    CHECK(tfs_remove(v, "snap/big.bin", 12, 0, 0) == 0);
+    CHECK(fsck_ok(v, "changes after rollback"));
+    CHECK(tfs_snap_rollback(v, id1) == 0);
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m0.text));
+    CHECK(tfs_snap_rollback(v, id2) == 0);
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m1.text));
+    CHECK(cat(v, "snap/newdir/a2.txt", buf, 100) == 12 && !memcmp(buf, "version two!", 12));
+    CHECK(tfs_snap_rollback(v, 999) == TFS_E_NOENT && tfs_snap_delete(v, 999) == TFS_E_NOENT);
+
+    /* Deleting snapshots gives the space back once nothing references it. */
+    CHECK(tfs_snap_delete(v, id1) == 0);
+    CHECK(fsck_ok(v, "delete one"));
+    CHECK(tfs_snap_find(v, "one", 3, &si) == TFS_E_NOENT);
+    CHECK(tfs_snap_rollback(v, id2) == 0); /* the other one is intact */
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m1.text));
+    CHECK(tfs_snap_delete(v, id2) == 0);
+    CHECK(fsck_ok(v, "delete all"));
+    TfsCheck c;
+    CHECK(tfs_fsck(v, &c) == 0 && c.snapshots == 0 && c.held_blocks == 0 && v->sb.held.type == 0 &&
+          v->sb.snaps.type == 0);
+    CHECK(c.used_blocks <= used0 + 8); /* the old big.bin is gone */
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m1.text));
+
+    /* A rollback scheduled for the next mount. */
+    model_tree(v, &m2);
+    u64 id3 = 0;
+    CHECK(tfs_snap_create(v, "boot", 4, &id3) == 0);
+    CHECK(put(v, "snap/later.txt", "made after the boot snapshot", 28) == 0);
+    CHECK(tfs_snap_schedule(v, 12345) == TFS_E_NOENT);
+    CHECK(tfs_snap_schedule(v, id3) == 0 && v->sb.rollback_to == id3);
+    CHECK(tfs_snap_list(v, 0, &si) == 1 && si.scheduled);
+    CHECK(tfs_snap_delete(v, id3) == TFS_E_BUSY);
+    CHECK(fsck_ok(v, "scheduled"));
+    CHECK(tfs_snap_schedule(v, 0) == 0 && v->sb.rollback_to == 0); /* cancel */
+    CHECK(tfs_snap_schedule(v, id3) == 0);
+    TfsDev dev = dev_of(&g_disk);
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, g_disk.bytes / 512, 1) == 0);
+    CHECK(v->boot_rollback == id3 && v->boot_rollback_rc == 0 && v->sb.rollback_to == 0);
+    model_tree(v, &got);
+    CHECK(!strcmp(got.text, m2.text));
+    CHECK(fsck_ok(v, "boot rollback"));
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, g_disk.bytes / 512, 1) == 0 && v->boot_rollback == 0); /* only once */
+    /* A read-only mount leaves the schedule alone. */
+    CHECK(tfs_snap_schedule(v, id3) == 0);
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, g_disk.bytes / 512, 0) == 0 && v->boot_rollback == 0 && v->sb.rollback_to == id3);
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, g_disk.bytes / 512, 1) == 0 && v->boot_rollback == id3);
+    CHECK(tfs_snap_delete(v, id3) == 0 && fsck_ok(v, "after boot rollback"));
+
+    /* The table limit, and slots reused after deletes. */
+    char name[16];
+    int made = 0;
+    for (u32 i = 0; i < TFS_SNAP_MAX; i++) {
+        snprintf(name, sizeof(name), "s%u", i);
+        made += tfs_snap_create(v, name, (u64)slen(name), 0) == 0;
+    }
+    CHECK(made == (int)TFS_SNAP_MAX && tfs_snap_create(v, "extra", 5, 0) == TFS_E_NOSPC);
+    CHECK(fsck_ok(v, "full snapshot table"));
+    CHECK(tfs_snap_delete(v, snap_id(v, "s7")) == 0 && tfs_snap_create(v, "extra", 5, 0) == 0);
+    for (u32 i = 0; tfs_snap_list(v, 0, &si) == 1 && i < 100; i++) {
+        if (tfs_snap_delete(v, si.id) != 0) {
+            CHECK(0);
+            break;
+        }
+    }
+    CHECK(tfs_snap_list(v, 0, &si) == 0 && fsck_ok(v, "emptied snapshot table"));
+
+    /* A snapshot keeps space allocated: removing a file under it frees
+     * nothing until the snapshot goes. */
+    CHECK(tfs_snap_create(v, "hold", 4, 0) == 0);
+    u64 before = used_blocks(v);
+    CHECK(tfs_remove(v, "snap/big.bin", 12, 0, 0) == 0);
+    CHECK(used_blocks(v) >= before - 2);
+    CHECK(tfs_snap_delete(v, snap_id(v, "hold")) == 0);
+    CHECK(used_blocks(v) + 600000 / 4096 <= before);
+    CHECK(fsck_ok(v, "hold"));
+    free(buf);
+}
+
+/* Random operations against a model, with snapshots taken, rolled back to
+ * and deleted along the way; fsck after every step. */
+static void test_snapshot_fuzz(void) {
+    TfsVol *v = &g_v;
+    static Model saved[8];
+    static char names[8][8];
+    int live[8] = {0};
+    u32 rng = 12345;
+#define RND() (rng = rng * 1103515245u + 12345u, (rng >> 8))
+    TfsStat st;
+    CHECK(tfs_create(v, "fz", 2, TFS_DIR, 1, &st) == 0);
+    static u8 data[20000];
+    int bad = 0, rollbacks = 0;
+    for (int step = 0; step < 400 && !bad; step++) {
+        u32 op = RND() % 10;
+        char path[32];
+        snprintf(path, sizeof(path), "fz/f%u", RND() % 12);
+        int rc = 0;
+        if (op < 4) {
+            u32 n = RND() % sizeof(data);
+            for (u32 i = 0; i < n; i++) data[i] = pat(i, (u32)step);
+            rc = put(v, path, data, n);
+        } else if (op < 5) {
+            rc = tfs_remove(v, path, (u64)slen(path), 0, 0);
+            rc = rc == TFS_E_NOENT ? 0 : rc;
+        } else if (op < 6) {
+            rc = tfs_lookup(v, path, (u64)slen(path), &st);
+            rc = rc == TFS_E_NOENT ? 0 : rc ? rc : tfs_truncate(v, st.ino, RND() % 9000);
+        } else if (op < 8) {
+            u32 k = RND() % 8;
+            if (!live[k]) {
+                snprintf(names[k], sizeof(names[k]), "z%u", k);
+                rc = tfs_snap_create(v, names[k], (u64)slen(names[k]), 0);
+                model_tree(v, &saved[k]);
+                live[k] = 1;
+            } else {
+                rc = tfs_snap_rollback(v, snap_id(v, names[k]));
+                Model got;
+                model_tree(v, &got);
+                bad |= strcmp(got.text, saved[k].text) != 0;
+                rollbacks++;
+            }
+        } else if (op < 9) {
+            u32 k = RND() % 8;
+            if (live[k]) {
+                rc = tfs_snap_delete(v, snap_id(v, names[k]));
+                live[k] = 0;
+            }
+        } else {
+            rc = put(v, "fz/big", data, sizeof(data));
+        }
+        if (rc) {
+            printf("  fuzz step %d op %u: %s\n", step, op, tfs_strerror(rc));
+            bad = 1;
+        }
+        if (!fsck_ok(v, "fuzz step")) bad = 1;
+    }
+#undef RND
+    printf("  snapshot fuzz: %d rollbacks\n", rollbacks);
+    CHECK(!bad && rollbacks > 5);
+    TfsSnapInfo si;
+    while (tfs_snap_list(v, 0, &si) == 1) {
+        if (tfs_snap_delete(v, si.id)) break;
+    }
+    CHECK(tfs_snap_list(v, 0, &si) == 0 && fsck_ok(v, "fuzz cleanup"));
 }
 
 static void watchdog(int sig) {
@@ -501,6 +771,8 @@ int main(int argc, char **argv) {
     CHECK(tfs_mount(&g_v, &dev, 0, g_disk.bytes / 512, 1) == 0);
     test_basic();
     test_full();
+    test_snapshots();
+    test_snapshot_fuzz();
     test_crash();
     tfs_unmount(&g_v);
     test_mount_and_corruption();

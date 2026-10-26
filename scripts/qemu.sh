@@ -1,6 +1,7 @@
 #!/bin/sh
 # Boot the TweakKernel disk image under QEMU, drive the native session, and
-# require the M0-M8 serial proof.
+# require the M0-M10 serial proof; then boot the same disks a second time to
+# check what persisted and the rollback scheduled for that boot.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
@@ -61,36 +62,44 @@ case "$QEMU_BIN" in
 esac
 
 MON="$BUILD/qemu-monitor.sock"
-rm -f "$LOG" "$BUILD/debugcon.log" "$MON" "$BUILD/screen.ppm" "$BUILD/screen.png"
-set +e
-timeout "$TIMEOUT" "$QEMU_BIN" \
-    -machine q35 \
-    -m 512M \
-    -smp 1 \
-    -cpu qemu64 \
-    -no-reboot \
-    -no-shutdown \
-    -display none \
-    -vga std \
-    -nic none \
-    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-    -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
-    -device qemu-xhci,id=xhci \
-    -drive id=disk,if=none,format=raw,file="$IMG" \
-    -device usb-storage,drive=disk,bootindex=0 \
-    -drive id=data,if=none,format=raw,file="$RUNDATA" \
-    -device nvme,serial=tweakm7,drive=data \
-    -serial file:"$LOG" \
-    -debugcon file:"$BUILD/debugcon.log" \
-    -monitor unix:"$MON",server,nowait &
-QEMU_PID=$!
-# M8: type into the native session once it is up, screenshot, then quit.
-python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG" "$BUILD" "$TIMEOUT"
-DRIVE_RC=$?
-wait "$QEMU_PID"
-QEMU_RC=$?
-set -e
+LOG2="$BUILD/serial-reboot.log"
+rm -f "$LOG" "$LOG2" "$BUILD/debugcon.log" "$MON" "$BUILD/screen.ppm" "$BUILD/screen.png"
 
+# boot SERIAL_LOG DRIVE_SCRIPT: one boot of the disks, driven over the
+# monitor; sets DRIVE_RC and QEMU_RC.
+boot() {
+    rm -f "$MON"
+    set +e
+    timeout "$TIMEOUT" "$QEMU_BIN" \
+        -machine q35 \
+        -m 512M \
+        -smp 1 \
+        -cpu qemu64 \
+        -no-reboot \
+        -no-shutdown \
+        -display none \
+        -vga std \
+        -nic none \
+        -drive if=pflash,format=raw,readonly=on,file="$CODE" \
+        -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
+        -device qemu-xhci,id=xhci \
+        -drive id=disk,if=none,format=raw,file="$IMG" \
+        -device usb-storage,drive=disk,bootindex=0 \
+        -drive id=data,if=none,format=raw,file="$RUNDATA" \
+        -device nvme,serial=tweakm7,drive=data \
+        -serial file:"$1" \
+        -debugcon file:"$BUILD/debugcon.log" \
+        -monitor unix:"$MON",server,nowait &
+    QEMU_PID=$!
+    # M8: type into the native session once it is up, then quit.
+    python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$1" "$BUILD" "$TIMEOUT" "$2"
+    DRIVE_RC=$?
+    wait "$QEMU_PID"
+    QEMU_RC=$?
+    set -e
+}
+
+boot "$LOG" session
 if [ ! -f "$LOG" ]; then
     echo "QEMU produced no serial log (status $QEMU_RC)" >&2
     exit 1
@@ -99,7 +108,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.9.0-m9" \
+    "TweakKernel 0.10.0-m10" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -208,7 +217,10 @@ for needle in \
     "from volume 2 (tweakfs)" \
     "tsh| copied 307323 bytes" \
     "tsh| hello tweakfs" \
-    "directory not empty"
+    "directory not empty" \
+    "tfs: volume 2 snapshot 1 \"base\"" \
+    "tfs: volume 2 rolled back to snapshot 1" \
+    "tsh| base will be restored at the next boot"
 do
     if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
@@ -361,6 +373,22 @@ if python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/te
     echo "TweakFS: the removed file is still there" >&2
     fail=1
 fi
+# M10: the immediate rollback undid the session's changes; the scheduled
+# one is recorded and waits for the next mount.
+if python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q scratch; then
+    echo "TweakFS: the rolled-back directory is still there" >&2
+    fail=1
+fi
+SNAPS=$(python3 "$ROOT/scripts/tweakfs.py" snaps "$RUNDATA" --offset "$TFS_LBA" 2>&1 || true)
+case "$SNAPS" in
+    "1 base "*"(rollback at next mount)") ;;
+    *) echo "TweakFS: expected snapshot base scheduled for rollback, got: $SNAPS" >&2; fail=1 ;;
+esac
+if ! python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q temp.txt ||
+    python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" --snap base Users/test | grep -q temp.txt; then
+    echo "TweakFS: temp.txt should be in the live tree only" >&2
+    fail=1
+fi
 if [ "$DRIVE_RC" -ne 0 ]; then
     echo "native session drive failed" >&2
     fail=1
@@ -374,5 +402,51 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M9 acceptance passed (QEMU status $QEMU_RC, screenshot build/screen.png)"
+
+# M10: boot the same disk again. The kernel applies the scheduled rollback
+# while mounting, before init runs.
+boot "$LOG2" reboot
+for needle in \
+    "TweakKernel 0.10.0-m10" \
+    "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
+    "rw snapshots=1" \
+    "vol: 2 scheduled rollback to snapshot 1: done" \
+    "tsh: ready" \
+    "tsh| snapshot base deleted" \
+    "tsh| no snapshots" \
+    "tsh| TweakOS Native reboot ok"
+do
+    if ! grep -qF "$needle" "$LOG2"; then
+        echo "missing serial marker (second boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:" "$LOG2" || grep -q "panic: " "$LOG2"; then
+    echo "second boot panicked" >&2
+    fail=1
+fi
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$RUNDATA" --offset "$TFS_LBA"; then
+    echo "TweakFS check after the second boot failed" >&2
+    fail=1
+fi
+if [ -n "$(python3 "$ROOT/scripts/tweakfs.py" snaps "$RUNDATA" --offset "$TFS_LBA")" ] ||
+    python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q temp.txt; then
+    echo "TweakFS: after the second boot, temp.txt and the snapshot should be gone" >&2
+    fail=1
+fi
+NOTES=$(python3 "$ROOT/scripts/tweakfs.py" cat "$RUNDATA" --offset "$TFS_LBA" Users/test/notes.txt 2>&1 || true)
+if [ "$NOTES" != "$(printf 'hello tweakfs\nsecond line')" ]; then
+    echo "TweakFS: notes.txt changed across the reboot: $NOTES" >&2
+    fail=1
+fi
+if [ "$DRIVE_RC" -ne 0 ] || { [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; }; then
+    echo "second boot failed (drive $DRIVE_RC, QEMU $QEMU_RC)" >&2
+    fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+    echo "----- serial log (second boot) -----" >&2
+    tail -n 80 "$LOG2" >&2 || true
+    exit 1
+fi
+echo "M10 acceptance passed (two boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

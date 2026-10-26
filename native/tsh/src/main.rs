@@ -465,9 +465,72 @@ impl Shell {
             .line("  sum <file>      CRC-32 of a file          stat <p>   size, type, time");
         self.con
             .line("  cmd > file      write output to a file    cmd >> f   append to a file");
+        self.con
+            .line("  snap [N:] [list | create <n> | delete <n> | rollback <n> [--boot] | cancel]");
+        self.con
+            .line("                  snapshots of the root (or volume N) and rolling back");
         self.con.line("  uptime  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
+    }
+
+    fn snap(&mut self, args: &[&str]) {
+        let mut args = args;
+        let mut vol = fs::root_volume();
+        if let Some(v) = args
+            .first()
+            .and_then(|a| a.strip_suffix(':'))
+            .and_then(|n| n.parse().ok())
+        {
+            vol = v;
+            args = &args[1..];
+        }
+        let name = args.get(1).copied();
+        let r = match (args.first().copied().unwrap_or("list"), name) {
+            ("list" | "ls", _) => fs::snapshots(vol).map(|list| {
+                if list.is_empty() {
+                    self.con.line("no snapshots");
+                }
+                for s in list {
+                    out!(
+                        &mut self.con,
+                        "{:>3}  {:<20} {}  {} KiB{}\n",
+                        s.id,
+                        s.name,
+                        fmt_time(s.time),
+                        s.blocks * 4,
+                        if s.scheduled {
+                            "  (rollback at next boot)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }),
+            ("create" | "take", Some(n)) => fs::create_snapshot(vol, n)
+                .map(|id| out!(&mut self.con, "snapshot {} taken (id {})\n", n, id)),
+            ("delete" | "rm", Some(n)) => fs::find_snapshot(vol, n)
+                .and_then(|s| fs::delete_snapshot(vol, s.id))
+                .map(|_| out!(&mut self.con, "snapshot {} deleted\n", n)),
+            ("rollback", Some(n)) if args.get(2) == Some(&"--boot") => fs::find_snapshot(vol, n)
+                .and_then(|s| fs::rollback_at_boot(vol, Some(s.id)))
+                .map(|_| out!(&mut self.con, "{} will be restored at the next boot\n", n)),
+            ("rollback", Some(n)) => fs::find_snapshot(vol, n)
+                .and_then(|s| fs::rollback(vol, s.id))
+                .map(|_| out!(&mut self.con, "rolled back to {}\n", n)),
+            ("cancel", _) => {
+                fs::rollback_at_boot(vol, None).map(|_| self.con.line("no rollback scheduled"))
+            }
+            _ => {
+                self.con.line(
+                    "usage: snap [N:] [list | create <name> | delete <name> | rollback <name> [--boot] | cancel]",
+                );
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            self.error(name.unwrap_or("snap"), e);
+        }
     }
 
     fn exec(&mut self, line: &str) -> bool {
@@ -614,6 +677,7 @@ impl Shell {
                 }
                 None => self.con.line("usage: stat <path>"),
             },
+            "snap" | "snapshot" => self.snap(rest),
             "uptime" => {
                 let t = tweak_rt::time::ticks();
                 out!(
@@ -726,4 +790,31 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !c
+}
+
+/// "YYYY-MM-DD HH:MM" (UTC) from Unix seconds; "-" when unknown.
+fn fmt_time(t: u64) -> String {
+    if t == 0 {
+        return String::from("-");
+    }
+    let days = (t / 86400) as i64;
+    let secs = t % 86400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    alloc::format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        secs / 3600,
+        secs / 60 % 60
+    )
 }

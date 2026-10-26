@@ -1,8 +1,9 @@
 /* M9 host harness: the TweakFS syscalls through the production syscall
  * layer (FS_OPEN flags, FILE_WRITE/FILE_SET_SIZE, FS_MKDIR/REMOVE/RENAME/
  * STAT, VOLUME_INFO and FS_READDIR on TweakFS), with build/data.img as a
- * writable RAM block device, plus the RTC date arithmetic. The filesystem
- * itself is covered by tests/test_tfs.c (including crash injection). */
+ * writable RAM block device, the M10 snapshot calls (FS_SNAPSHOT_*), plus
+ * the RTC date arithmetic. The filesystem itself is covered by
+ * tests/test_tfs.c (including crash injection). */
 #include "kstubs.h"
 
 #include "kernel/platform/pc/rtc.h"
@@ -243,6 +244,50 @@ static void test_syscalls(void) {
     CHECK(sys6(TWEAK_SYS_FILE_SET_SIZE, (u64)rf, 100, 0, 0, 0, 0) == 0);
     CHECK(sys6(TWEAK_SYS_FILE_SET_SIZE, (u64)rf, 101, 0, 0, 0, 0) == -TWEAK_ERR_NOMEM);
     CHECK(sys6(TWEAK_SYS_CLOSE, (u64)rf, 0, 0, 0, 0, 0) == 0);
+
+    /* M10: snapshots. */
+    i64 sid = call_path(TWEAK_SYS_FS_SNAPSHOT_CREATE, ROOT, "before", 0, 0);
+    CHECK(sid > 0);
+    CHECK(call_path(TWEAK_SYS_FS_SNAPSHOT_CREATE, ROOT, "BEFORE", 0, 0) == -TWEAK_ERR_EXIST);
+    CHECK(call_path(TWEAK_SYS_FS_SNAPSHOT_CREATE, ROOT, "a/b", 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(call_path(TWEAK_SYS_FS_SNAPSHOT_CREATE, ROOT, "0123456789012345678901234567890123456789012345678901234567890123",
+                    0, 0) == -TWEAK_ERR_INVAL); /* 64 bytes */
+    CHECK(call_path(TWEAK_SYS_FS_SNAPSHOT_CREATE, 0, "x", 0, 0) == -TWEAK_ERR_PERM); /* FAT */
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_CREATE, ROOT, (u64)(uptr)g_path, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, ROOT, 0, (u64)(uptr)out, sizeof(TweakSnapshot), 0, 0) == 1);
+    TweakSnapshot ts;
+    memcpy(&ts, out, sizeof(ts));
+    CHECK(ts.size == sizeof(ts) && (i64)ts.id == sid && !strcmp(ts.name, "before") && ts.flags == 0 &&
+          ts.generation == v->tfs->sb.generation && ts.blocks > 10);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, ROOT, 1, (u64)(uptr)out, sizeof(TweakSnapshot), 0, 0) == 0);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, ROOT, 0, (u64)(uptr)out, 100, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, ROOT, 0, TWEAK_KERNEL_VMA, sizeof(TweakSnapshot), 0, 0) == -TWEAK_ERR_FAULT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, 0, 0, (u64)(uptr)out, sizeof(TweakSnapshot), 0, 0) == 0); /* FAT: none */
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, 9, 0, (u64)(uptr)out, sizeof(TweakSnapshot), 0, 0) == -TWEAK_ERR_NOENT);
+    /* Change the volume, then roll back: refused while a file is open. */
+    i64 h = open_(ROOT, "Users/after.txt", TWEAK_OPEN_WRITE | TWEAK_OPEN_CREATE);
+    CHECK(h > 0 && sys6(TWEAK_SYS_FILE_WRITE, (u64)h, (u64)(uptr)buf, 10, 0, 0, 0) == 10);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, (u64)sid, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(sys6(TWEAK_SYS_CLOSE, (u64)h, 0, 0, 0, 0, 0) == 0);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, (u64)sid, 4, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, 999, 0, 0, 0, 0) == -TWEAK_ERR_NOENT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, 0, 0, 0, 0, 0) == -TWEAK_ERR_NOENT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, 0, (u64)sid, 0, 0, 0, 0) == -TWEAK_ERR_PERM);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, (u64)sid, 0, 0, 0, 0) == 0);
+    CHECK(call_path(TWEAK_SYS_FS_STAT, ROOT, "Users/after.txt", (u64)(uptr)out, 32) == -TWEAK_ERR_NOENT);
+    /* At the next boot; scheduled snapshots cannot be deleted. */
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, (u64)sid, TWEAK_ROLLBACK_AT_BOOT, 0, 0, 0) == 0);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_LIST, ROOT, 0, (u64)(uptr)out, sizeof(TweakSnapshot), 0, 0) == 1);
+    memcpy(&ts, out, sizeof(ts));
+    CHECK(ts.flags == TWEAK_SNAPSHOT_SCHEDULED);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, ROOT, (u64)sid, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, 999, TWEAK_ROLLBACK_AT_BOOT, 0, 0, 0) == -TWEAK_ERR_NOENT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_ROLLBACK, ROOT, 0, TWEAK_ROLLBACK_AT_BOOT, 0, 0, 0) == 0); /* cancel */
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, ROOT, (u64)sid, 0, 0, 0, 0) == 0);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, ROOT, (u64)sid, 0, 0, 0, 0) == -TWEAK_ERR_NOENT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, ROOT, 0, 0, 0, 0, 0) == -TWEAK_ERR_NOENT);
+    CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, 0, 1, 0, 0, 0, 0) == -TWEAK_ERR_PERM);
+    CHECK(tfs_fsck(v->tfs, &c) == 0 && c.snapshots == 0);
 
     /* A failing device: the error is reported and the volume goes read-only. */
     g_ram.fail_writes = 1;

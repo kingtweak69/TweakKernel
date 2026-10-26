@@ -904,3 +904,34 @@ writes; batching several calls into one commit is the next performance step.
 kernel), and paths without a volume prefix resolve there. The native root
 holds `TweakOS/System` (programs), `TweakOS/Config` and `Users`. The Windows
 test fixtures stay on the FAT32 volume.
+
+## M10: TweakFS snapshots and rollback
+
+Version `0.10.0-m10`. TweakFS becomes version 2: whole-volume snapshots
+that can be rolled back to immediately or at the next boot. This is the
+mechanism TweakOS's update safety rests on: take a snapshot before a
+change, and if the system doesn't come back, the next boot undoes it before
+anything runs.
+
+The design follows from the M9 format. Every committed tree is already
+immutable, so a snapshot only has to keep one tree's blocks from being
+freed. Rather than reference counts or per-block birth times, TweakFS keeps
+one held map (a bitmap of blocks any snapshot can reach). Freeing checks it.
+Snapshot deletion, the only operation that has to work out what became
+unreferenced, walks the live tree and the remaining snapshots in memory.
+That is O(used blocks) per delete. It is simple to verify, and fsck checks
+the same invariant from scratch.
+
+```text
+kernel/core/tfs.c          v2: held map, snapshot table, create/list/delete/rollback/schedule, fsck of every snapshot
+kernel/core/volume.c       scheduled rollback applied (and logged) at mount
+kernel/core/syscall.c      FS_SNAPSHOT_CREATE/LIST/DELETE/ROLLBACK (92-95)
+native/tweak-rt/src/fs.rs  snapshots(), create_snapshot(), delete_snapshot(), rollback(), rollback_at_boot()
+native/tsh                 snap [N:] [list | create | delete | rollback [--boot] | cancel]
+scripts/tweakfs.py         v2 check, snaps, ls/cat --snap
+scripts/qemu.sh            two boots of the same disk
+```
+
+The free list of a transaction is now hashed, since rollback and delete
+release many blocks in one transaction.
+

@@ -2,7 +2,7 @@
 
 #include "tweak/types.h"
 
-/* TweakFS v1: the native TweakOS filesystem (M9).
+/* TweakFS: the native TweakOS filesystem (v1 in M9, v2 adds snapshots in M10).
  *
  * Copy-on-write with atomic commits. Live blocks are never overwritten:
  * every change writes new blocks, then one of two superblocks (slot =
@@ -23,9 +23,16 @@
  * case-preserving (Windows programs expect this). Directories hold
  * variable-length entries; "." and ".." are not stored.
  *
- * Snapshots (the reason for copy-on-write) are not in v1: the format
- * reserves the inode generation field for the block-birth bookkeeping they
- * need.
+ * Snapshots (v2). A snapshot is a frozen copy of the inode table's root
+ * inode: the whole tree under it is kept read-only while the snapshot
+ * exists, so taking one copies 256 bytes and costs no space until the live
+ * tree changes. The `held` file marks every block reachable from any
+ * snapshot; a block the live tree lets go of is only freed when it is not
+ * held. Rolling back points the live inode table at a snapshot's; deleting
+ * a snapshot recomputes `held` and frees what nothing references any more.
+ * A rollback can also be scheduled for the next mount (a bad update undone
+ * before anything runs). A volume becomes v2 with its first snapshot; a v1
+ * driver refuses it.
  *
  * Concurrency: UP, non-preemptible; one volume's state is touched by one
  * call at a time. SMP needs a per-volume lock around every entry point.
@@ -34,7 +41,9 @@
 #define TFS_BLOCK 4096u
 #define TFS_SECTORS_PER_BLOCK 8u
 #define TFS_MAGIC "TWEAKFS1"
-#define TFS_VERSION 1u
+#define TFS_VERSION 2u     /* written by this driver once snapshots exist; 1 is read too */
+#define TFS_SNAP_MAX 64u
+#define TFS_SNAP_NAME_MAX 63u
 #define TFS_INODE_BYTES 256u
 #define TFS_INODES_PER_BLOCK (TFS_BLOCK / TFS_INODE_BYTES)
 #define TFS_PTRS (TFS_BLOCK / 8u)
@@ -60,7 +69,7 @@ enum {
     TFS_E_NOTDIR = -10,
     TFS_E_ROFS = -11,   /* mounted read-only */
     TFS_E_NOMEM = -12,  /* kernel memory for the transaction */
-    TFS_E_BUSY = -13,   /* remove/replace of an open file */
+    TFS_E_BUSY = -13,   /* remove/replace of an open file; delete of the scheduled snapshot */
 };
 
 typedef struct {
@@ -90,13 +99,36 @@ typedef struct {
     u32 flags;
     u8 uuid[16];
     char label[32];
-    u8 reserved0[160];
-    TfsInode itab; /* the inode table, a file of 256-byte inodes */
-    TfsInode bmap; /* the free-block bitmap, one bit per block */
-    u8 reserved1[TFS_BLOCK - 768 - 4];
+    u64 snap_next;    /* v2: next snapshot id (ids start at 1, never reused) */
+    u64 rollback_to;  /* v2: snapshot to roll back to at the next mount, 0 none */
+    u32 snap_count;   /* v2: live records in the snapshot table */
+    u32 reserved_v2;
+    u8 reserved0[136];
+    TfsInode itab;  /* the inode table, a file of 256-byte inodes */
+    TfsInode bmap;  /* the free-block bitmap, one bit per block */
+    TfsInode held;  /* v2: blocks reachable from any snapshot, one bit per block (type 0: none) */
+    TfsInode snaps; /* v2: the snapshot table, a file of TfsSnap records (type 0: none) */
+    u8 reserved1[TFS_BLOCK - 1280 - 4];
     u32 crc;
 } TfsSuper;
 _Static_assert(sizeof(TfsSuper) == TFS_BLOCK, "TfsSuper is one block");
+
+/* A snapshot table record (512 bytes, 8 per block; id 0 is a free slot). */
+typedef struct {
+    u64 id;
+    u64 generation; /* the commit that created it */
+    u64 time;       /* creation, Unix seconds */
+    u64 blocks;     /* blocks it referenced when it was taken */
+    u32 inode_hint;
+    u16 name_len;
+    u16 flags;      /* 0 */
+    u8 reserved0[24];
+    char name[64];  /* NUL-padded, 1..63 bytes */
+    u8 reserved1[128];
+    TfsInode itab;  /* the inode table root at that commit */
+} TfsSnap;
+_Static_assert(sizeof(TfsSnap) == 512, "TfsSnap is 512 bytes");
+#define TFS_SNAPS_PER_BLOCK (TFS_BLOCK / sizeof(TfsSnap))
 
 typedef struct {
     void *ctx;
@@ -118,6 +150,8 @@ typedef struct {
     u64 *v;
     u32 n;
     u32 cap;
+    u64 *hash; /* open-addressing set of v[] (0 = empty slot) */
+    u32 hcap;
 } TfsList;
 
 typedef struct {
@@ -139,6 +173,9 @@ typedef struct {
     u8 *cache_data[4];
     u32 cache_next;
     u64 commits;
+    /* the rollback scheduled for this mount: its id and result */
+    u64 boot_rollback;
+    int boot_rollback_rc;
 } TfsVol;
 
 typedef struct {
@@ -166,12 +203,39 @@ typedef int (*TfsBusyFn)(void *ctx, u32 ino);
 int tfs_remove(TfsVol *v, const char *path, u64 len, TfsBusyFn busy, void *bctx);
 int tfs_rename(TfsVol *v, const char *from, u64 flen, const char *to, u64 tlen, TfsBusyFn busy, void *bctx);
 
+/* Snapshots (each mutation is one atomic transaction). Names follow the
+ * file name rules, are at most TFS_SNAP_NAME_MAX bytes and are unique
+ * (ASCII case-insensitive). */
+typedef struct {
+    u64 id;
+    u64 generation;
+    u64 time;
+    u64 blocks;
+    char name[64];
+    int scheduled; /* the rollback scheduled for the next mount */
+} TfsSnapInfo;
+int tfs_snap_create(TfsVol *v, const char *name, u64 len, u64 *id);
+/* The index-th snapshot in table order: 1 and *out filled, 0 past the end. */
+int tfs_snap_list(TfsVol *v, u32 index, TfsSnapInfo *out);
+int tfs_snap_find(TfsVol *v, const char *name, u64 len, TfsSnapInfo *out);
+int tfs_snap_delete(TfsVol *v, u64 id);
+/* Makes the live tree the snapshot's (the snapshot stays). Inode numbers
+ * then name the snapshot's files: callers must hold no open inode. */
+int tfs_snap_rollback(TfsVol *v, u64 id);
+/* Rolls back at the next mount (0 cancels). */
+int tfs_snap_schedule(TfsVol *v, u64 id);
+
 /* Full consistency check of the committed state: every reachable block is
  * in range, used once and marked in the bitmap; the bitmap marks nothing
  * else; directory entries name live inodes; link counts and the free count
- * agree. Fills counts; returns TFS_OK or TFS_E_CORRUPT (reason in *why). */
+ * agree. v2: every snapshot's tree passes the same checks, `held` marks
+ * exactly the blocks of all snapshots, and the bitmap marks the live tree
+ * plus the held blocks. Fills counts; returns TFS_OK or TFS_E_CORRUPT
+ * (reason in *why). */
 typedef struct {
     u64 used_blocks;
+    u64 snapshots;
+    u64 held_blocks;
     u64 files;
     u64 dirs;
     u64 bytes;

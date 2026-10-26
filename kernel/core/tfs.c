@@ -37,6 +37,19 @@ static u64 ptrs_at(int level) {
 
 /* ------------------------------------------------------------- sets */
 
+static u32 hslot(u64 v, u32 cap) {
+    return (u32)((v * 0x9E3779B97F4A7C15ULL) >> 32) & (cap - 1);
+}
+
+static void hash_put(u64 *h, u32 cap, u64 v) {
+    u32 i = hslot(v, cap);
+    while (h[i]) {
+        i = (i + 1) & (cap - 1);
+    }
+    h[i] = v;
+}
+
+/* Block numbers are >= 2, so 0 marks an empty hash slot. */
 static int list_push(TfsList *l, u64 v) {
     if (l->n == l->cap) {
         u32 cap = l->cap ? l->cap * 2 : 64;
@@ -51,13 +64,31 @@ static int list_push(TfsList *l, u64 v) {
         l->v = nv;
         l->cap = cap;
     }
+    if ((l->n + 1) * 2 > l->hcap) {
+        u32 hcap = l->hcap ? l->hcap * 2 : 128;
+        u64 *nh = kmalloc((u64)hcap * sizeof(u64));
+        if (!nh) {
+            return -1;
+        }
+        tweak_memset(nh, 0, (u64)hcap * sizeof(u64));
+        for (u32 i = 0; i < l->n; i++) {
+            hash_put(nh, hcap, l->v[i]);
+        }
+        kfree(l->hash);
+        l->hash = nh;
+        l->hcap = hcap;
+    }
+    hash_put(l->hash, l->hcap, v);
     l->v[l->n++] = v;
     return 0;
 }
 
 static int list_has(const TfsList *l, u64 v) {
-    for (u32 i = 0; i < l->n; i++) {
-        if (l->v[i] == v) {
+    if (!l->hcap) {
+        return 0;
+    }
+    for (u32 i = hslot(v, l->hcap); l->hash[i]; i = (i + 1) & (l->hcap - 1)) {
+        if (l->hash[i] == v) {
             return 1;
         }
     }
@@ -66,8 +97,10 @@ static int list_has(const TfsList *l, u64 v) {
 
 static void list_clear(TfsList *l) {
     kfree(l->v);
+    kfree(l->hash);
     l->v = 0;
-    l->n = l->cap = 0;
+    l->hash = 0;
+    l->n = l->cap = l->hcap = 0;
 }
 
 /* ---------------------------------------------------------- blocks */
@@ -436,12 +469,13 @@ static u64 inode_count(const TfsVol *v) {
     return v->sb.itab.size / TFS_INODE_BYTES;
 }
 
-static int inode_get(TfsVol *v, u32 ino, TfsInode *out) {
-    if (ino == 0 || ino >= inode_count(v)) {
+/* Inode `ino` of the tree rooted at `itab` (the live table or a snapshot's). */
+static int inode_get_in(TfsVol *v, const TfsInode *itab, u32 ino, TfsInode *out) {
+    if (ino == 0 || ino >= itab->size / TFS_INODE_BYTES) {
         return TFS_E_CORRUPT;
     }
     u64 b = 0;
-    int rc = file_map(v, &v->sb.itab, ino / TFS_INODES_PER_BLOCK, &b);
+    int rc = file_map(v, itab, ino / TFS_INODES_PER_BLOCK, &b);
     if (rc) {
         return rc;
     }
@@ -455,6 +489,10 @@ static int inode_get(TfsVol *v, u32 ino, TfsInode *out) {
     }
     tweak_memcpy(out, d + (ino % TFS_INODES_PER_BLOCK) * TFS_INODE_BYTES, TFS_INODE_BYTES);
     return 0;
+}
+
+static int inode_get(TfsVol *v, u32 ino, TfsInode *out) {
+    return inode_get_in(v, &v->sb.itab, ino, out);
 }
 
 static int inode_mut(TfsVol *v, u32 ino, TfsInode **out) {
@@ -990,9 +1028,33 @@ static int bitmap_set(TfsVol *v, u64 blk, int on) {
     return 0;
 }
 
+/* Is blk reachable from a snapshot? (The working `held`, which only
+ * changes in snapshot transactions.) */
+static int held_get(TfsVol *v, u64 blk, int *set) {
+    *set = 0;
+    if (v->sb.held.type != TFS_FILE || blk / 8 >= v->sb.held.size) {
+        return 0;
+    }
+    u64 hb = 0;
+    int rc = file_map(v, &v->sb.held, blk / BITS_PER_BLOCK, &hb);
+    if (rc || !hb) {
+        return rc;
+    }
+    const u8 *d;
+    rc = get_block(v, hb, &d);
+    if (rc) {
+        return rc;
+    }
+    u64 bit = blk % BITS_PER_BLOCK;
+    *set = (d[bit / 8] >> (bit % 8)) & 1;
+    return 0;
+}
+
 static int commit(TfsVol *v) {
     /* Bring the bitmap up to date. Its copy-on-write allocates and releases
-     * blocks too, so repeat until a pass changes nothing. */
+     * blocks too, so repeat until a pass changes nothing. A released block
+     * that a snapshot still holds stays allocated. */
+    u64 freed = 0;
     for (int pass = 0; pass < 16; pass++) {
         u32 nd = v->ndirty;
         u32 nf = v->frees.n;
@@ -1004,8 +1066,14 @@ static int commit(TfsVol *v) {
                 }
             }
         }
+        freed = 0;
         for (u32 i = 0; i < v->frees.n; i++) {
-            int rc = bitmap_set(v, v->frees.v[i], 0);
+            int held = 0;
+            int rc = held_get(v, v->frees.v[i], &held);
+            if (rc == 0 && !held) {
+                rc = bitmap_set(v, v->frees.v[i], 0);
+                freed++;
+            }
             if (rc) {
                 return abort_txn(v, rc);
             }
@@ -1017,7 +1085,7 @@ static int commit(TfsVol *v) {
     return abort_txn(v, TFS_E_CORRUPT);
 settled:
     v->sb.generation = v->committed.generation + 1;
-    v->sb.free_blocks = v->committed.free_blocks - v->ndirty + v->frees.n;
+    v->sb.free_blocks = v->committed.free_blocks - v->ndirty + freed;
     for (u32 h = 0; h < TFS_HASH; h++) {
         for (TfsBuf *b = v->dirty[h]; b; b = b->next) {
             cache_forget(v, b->blk);
@@ -1347,10 +1415,447 @@ int tfs_rename(TfsVol *v, const char *from, u64 flen, const char *to, u64 tlen, 
     return finish(v, rc);
 }
 
+/* ---------------------------------------------------------- snapshots */
+
+typedef int (*BlkFn)(void *ctx, u64 blk);
+
+/* Calls fn for block b and, for a pointer block (level > 0), every block
+ * under it. */
+static int tree_each(TfsVol *v, u64 b, int level, BlkFn fn, void *ctx) {
+    if (b < 2 || b >= v->blocks) {
+        return TFS_E_CORRUPT;
+    }
+    int rc = fn(ctx, b);
+    if (rc || level == 0) {
+        return rc;
+    }
+    const u8 *d;
+    rc = get_block(v, b, &d);
+    if (rc) {
+        return rc;
+    }
+    u64 *kids = kmalloc(BLK);
+    if (!kids) {
+        return TFS_E_NOMEM;
+    }
+    tweak_memcpy(kids, d, BLK);
+    for (u32 i = 0; i < TFS_PTRS && rc == 0; i++) {
+        if (kids[i]) {
+            rc = tree_each(v, kids[i], level - 1, fn, ctx);
+        }
+    }
+    kfree(kids);
+    return rc;
+}
+
+static int file_each(TfsVol *v, const TfsInode *n, BlkFn fn, void *ctx) {
+    for (u32 i = 0; i < TFS_DIRECT; i++) {
+        if (n->direct[i]) {
+            int rc = tree_each(v, n->direct[i], 0, fn, ctx);
+            if (rc) {
+                return rc;
+            }
+        }
+    }
+    u64 tops[3] = {n->ind, n->dind, n->tind};
+    for (int level = 1; level <= 3; level++) {
+        if (tops[level - 1]) {
+            int rc = tree_each(v, tops[level - 1], level, fn, ctx);
+            if (rc) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Every block of the tree under an inode table: the table's own blocks and
+ * those of every inode in it. */
+static int itab_each(TfsVol *v, const TfsInode *itab, BlkFn fn, void *ctx) {
+    int rc = file_each(v, itab, fn, ctx);
+    if (rc) {
+        return rc;
+    }
+    TfsInode *blk = kmalloc(BLK);
+    if (!blk) {
+        return TFS_E_NOMEM;
+    }
+    for (u64 fb = 0; rc == 0 && fb < itab->size / BLK; fb++) {
+        u64 b = 0;
+        const u8 *d;
+        rc = file_map(v, itab, fb, &b);
+        if (rc == 0 && !b) {
+            rc = TFS_E_CORRUPT;
+        }
+        if (rc == 0) {
+            rc = get_block(v, b, &d);
+        }
+        if (rc) {
+            break;
+        }
+        tweak_memcpy(blk, d, BLK);
+        for (u32 i = 0; i < TFS_INODES_PER_BLOCK && rc == 0; i++) {
+            if (fb == 0 && i == 0) {
+                continue; /* inode 0 is never used */
+            }
+            if (blk[i].type == TFS_FILE || blk[i].type == TFS_DIR) {
+                rc = file_each(v, &blk[i], fn, ctx);
+            }
+        }
+    }
+    kfree(blk);
+    return rc;
+}
+
+static u64 snap_slots(const TfsVol *v) {
+    return v->sb.snaps.type == TFS_FILE ? v->sb.snaps.size / sizeof(TfsSnap) : 0;
+}
+
+static int snap_get(TfsVol *v, u64 slot, TfsSnap *out) {
+    u64 b = 0;
+    int rc = file_map(v, &v->sb.snaps, slot / TFS_SNAPS_PER_BLOCK, &b);
+    if (rc) {
+        return rc;
+    }
+    if (!b) {
+        tweak_memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    const u8 *d;
+    rc = get_block(v, b, &d);
+    if (rc) {
+        return rc;
+    }
+    tweak_memcpy(out, d + (slot % TFS_SNAPS_PER_BLOCK) * sizeof(TfsSnap), sizeof(TfsSnap));
+    return 0;
+}
+
+static int snap_put(TfsVol *v, u64 slot, const TfsSnap *in) {
+    u8 *buf;
+    int rc = file_map_write(v, &v->sb.snaps, slot / TFS_SNAPS_PER_BLOCK, &buf);
+    if (rc) {
+        return rc;
+    }
+    tweak_memcpy(buf + (slot % TFS_SNAPS_PER_BLOCK) * sizeof(TfsSnap), in, sizeof(TfsSnap));
+    return 0;
+}
+
+/* Slot of snapshot `id`, or of the one named name/len when name != 0. */
+static int snap_find(TfsVol *v, u64 id, const char *name, u64 len, u64 *slot, TfsSnap *out) {
+    for (u64 i = 0; i < snap_slots(v); i++) {
+        int rc = snap_get(v, i, out);
+        if (rc) {
+            return rc;
+        }
+        if (out->id && (name ? name_eq((const u8 *)out->name, out->name_len, name, (u32)len) : out->id == id)) {
+            *slot = i;
+            return 0;
+        }
+    }
+    return TFS_E_NOENT;
+}
+
+static void snap_info(const TfsVol *v, const TfsSnap *s, TfsSnapInfo *out) {
+    tweak_memset(out, 0, sizeof(*out));
+    out->id = s->id;
+    out->generation = s->generation;
+    out->time = s->time;
+    out->blocks = s->blocks;
+    tweak_memcpy(out->name, s->name, s->name_len < 64 ? s->name_len : 63);
+    out->scheduled = v->sb.rollback_to == s->id;
+}
+
+int tfs_snap_list(TfsVol *v, u32 index, TfsSnapInfo *out) {
+    u32 seen = 0;
+    TfsSnap s;
+    for (u64 i = 0; i < snap_slots(v); i++) {
+        int rc = snap_get(v, i, &s);
+        if (rc) {
+            return rc;
+        }
+        if (s.id && seen++ == index) {
+            snap_info(v, &s, out);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int tfs_snap_find(TfsVol *v, const char *name, u64 len, TfsSnapInfo *out) {
+    if (!name_ok(name, len) || len > TFS_SNAP_NAME_MAX) {
+        return TFS_E_PATH;
+    }
+    u64 slot;
+    TfsSnap s;
+    int rc = snap_find(v, 0, name, len, &slot, &s);
+    if (rc == 0) {
+        snap_info(v, &s, out);
+    }
+    return rc;
+}
+
+typedef struct {
+    TfsVol *v;
+    u64 count;
+} HoldCtx;
+
+static int hold_fn(void *ctx, u64 blk) {
+    HoldCtx *h = ctx;
+    u8 *buf;
+    int rc = file_map_write(h->v, &h->v->sb.held, blk / BITS_PER_BLOCK, &buf);
+    if (rc) {
+        return rc;
+    }
+    u64 bit = blk % BITS_PER_BLOCK;
+    buf[bit / 8] |= (u8)(1u << (bit % 8));
+    h->count++;
+    return 0;
+}
+
+int tfs_snap_create(TfsVol *v, const char *name, u64 len, u64 *id) {
+    if (!name_ok(name, len) || len > TFS_SNAP_NAME_MAX) {
+        return TFS_E_PATH;
+    }
+    u64 slot = 0;
+    TfsSnap s;
+    int rc = snap_find(v, 0, name, len, &slot, &s);
+    if (rc == 0) {
+        return TFS_E_EXIST;
+    }
+    if (rc != TFS_E_NOENT) {
+        return rc;
+    }
+    if (v->sb.snap_count >= TFS_SNAP_MAX) {
+        return TFS_E_NOSPC;
+    }
+    rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    /* Hold every block of the live tree. The tree is not changed in this
+     * transaction, so the snapshot references committed blocks only. */
+    if (v->sb.held.type != TFS_FILE) {
+        tweak_memset(&v->sb.held, 0, sizeof(TfsInode));
+        v->sb.held.type = TFS_FILE;
+        v->sb.held.links = 1;
+        v->sb.held.size = v->sb.bmap.size;
+    }
+    HoldCtx h = {v, 0};
+    rc = itab_each(v, &v->sb.itab, hold_fn, &h);
+    /* A free slot, else a new one at the end of the table. */
+    if (rc == 0 && v->sb.snaps.type != TFS_FILE) {
+        tweak_memset(&v->sb.snaps, 0, sizeof(TfsInode));
+        v->sb.snaps.type = TFS_FILE;
+        v->sb.snaps.links = 1;
+    }
+    for (slot = 0; rc == 0 && slot < snap_slots(v); slot++) {
+        rc = snap_get(v, slot, &s);
+        if (rc == 0 && s.id == 0) {
+            break;
+        }
+    }
+    if (rc == 0 && slot == snap_slots(v)) {
+        u8 *buf;
+        rc = file_map_write(v, &v->sb.snaps, slot / TFS_SNAPS_PER_BLOCK, &buf);
+        if (rc == 0) {
+            tweak_memset(buf, 0, BLK);
+            v->sb.snaps.size += BLK;
+        }
+    }
+    if (rc == 0) {
+        tweak_memset(&s, 0, sizeof(s));
+        s.id = v->sb.snap_next ? v->sb.snap_next : 1;
+        s.generation = v->committed.generation + 1;
+        s.time = now(v);
+        s.blocks = h.count;
+        s.inode_hint = v->sb.inode_hint;
+        s.name_len = (u16)len;
+        tweak_memcpy(s.name, name, len);
+        s.itab = v->sb.itab;
+        rc = snap_put(v, slot, &s);
+    }
+    if (rc == 0) {
+        v->sb.snap_next = s.id + 1;
+        v->sb.snap_count++;
+        v->sb.version = TFS_VERSION;
+        v->sb.snaps.mtime = now(v);
+    }
+    rc = finish(v, rc);
+    if (rc == 0 && id) {
+        *id = s.id;
+    }
+    return rc;
+}
+
+/* An in-memory block set, one bit per block. */
+typedef struct {
+    u8 *bits;
+    u64 count;
+} BlkSet;
+
+static int set_fn(void *ctx, u64 blk) {
+    BlkSet *s = ctx;
+    if (!(s->bits[blk / 8] & (1u << (blk % 8)))) {
+        s->bits[blk / 8] |= (u8)(1u << (blk % 8));
+        s->count++;
+    }
+    return 0;
+}
+
+int tfs_snap_delete(TfsVol *v, u64 id) {
+    u64 slot;
+    TfsSnap s;
+    int rc = snap_find(v, id, 0, 0, &slot, &s);
+    if (rc) {
+        return rc;
+    }
+    if (v->sb.rollback_to == id) {
+        return TFS_E_BUSY; /* cancel the scheduled rollback first */
+    }
+    rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    u64 bytes = (v->blocks + 7) / 8;
+    BlkSet live = {kmalloc(bytes), 0}, keep = {kmalloc(bytes), 0};
+    u8 *old = kmalloc(BLK);
+    if (!live.bits || !keep.bits || !old) {
+        rc = TFS_E_NOMEM;
+    } else {
+        tweak_memset(live.bits, 0, bytes);
+        tweak_memset(keep.bits, 0, bytes);
+    }
+    /* What stays referenced: the live tree, and the other snapshots. */
+    if (rc == 0) {
+        rc = itab_each(v, &v->sb.itab, set_fn, &live);
+    }
+    TfsSnap o;
+    for (u64 i = 0; rc == 0 && i < snap_slots(v); i++) {
+        rc = snap_get(v, i, &o);
+        if (rc == 0 && o.id && i != slot) {
+            rc = itab_each(v, &o.itab, set_fn, &keep);
+        }
+    }
+    /* Free what only this snapshot held; rebuild `held` from the rest. */
+    TfsInode held_old = v->sb.held;
+    for (u64 fb = 0; rc == 0 && fb < (held_old.size + BLK - 1) / BLK; fb++) {
+        u64 hb = 0;
+        const u8 *d;
+        rc = file_map(v, &held_old, fb, &hb);
+        if (rc || !hb) {
+            continue;
+        }
+        rc = get_block(v, hb, &d);
+        if (rc) {
+            break;
+        }
+        tweak_memcpy(old, d, BLK);
+        for (u64 bit = 0; rc == 0 && bit < BITS_PER_BLOCK; bit++) {
+            u64 b = fb * BITS_PER_BLOCK + bit;
+            if (b >= v->blocks) {
+                break;
+            }
+            if (!(old[bit / 8] & (1u << (bit % 8))) || (keep.bits[b / 8] & (1u << (b % 8))) ||
+                (live.bits[b / 8] & (1u << (b % 8)))) {
+                continue;
+            }
+            rc = release_block(v, b);
+        }
+    }
+    if (rc == 0) {
+        rc = shrink(v, &v->sb.held, 0);
+    }
+    if (rc == 0 && keep.count) {
+        v->sb.held.size = v->sb.bmap.size;
+        for (u64 fb = 0; rc == 0 && fb < (v->sb.held.size + BLK - 1) / BLK; fb++) {
+            const u8 *src = keep.bits + fb * BLK;
+            u64 n = bytes - fb * BLK < BLK ? bytes - fb * BLK : BLK;
+            int any = 0;
+            for (u64 i = 0; i < n && !any; i++) {
+                any = src[i] != 0;
+            }
+            if (any) {
+                u8 *buf;
+                rc = file_map_write(v, &v->sb.held, fb, &buf);
+                if (rc == 0) {
+                    tweak_memset(buf, 0, BLK);
+                    tweak_memcpy(buf, src, n);
+                }
+            }
+        }
+    } else if (rc == 0) {
+        tweak_memset(&v->sb.held, 0, sizeof(TfsInode)); /* no snapshot left */
+    }
+    if (rc == 0) {
+        tweak_memset(&o, 0, sizeof(o));
+        rc = snap_put(v, slot, &o);
+        v->sb.snap_count--;
+        v->sb.snaps.mtime = now(v);
+    }
+    if (rc == 0 && v->sb.snap_count == 0) {
+        rc = shrink(v, &v->sb.snaps, 0);
+        tweak_memset(&v->sb.snaps, 0, sizeof(TfsInode));
+    }
+    kfree(live.bits);
+    kfree(keep.bits);
+    kfree(old);
+    return finish(v, rc);
+}
+
+static int drop_fn(void *ctx, u64 blk) {
+    TfsVol *v = ctx;
+    int held = 0;
+    int rc = held_get(v, blk, &held);
+    return rc ? rc : held ? 0 : release_block(v, blk);
+}
+
+int tfs_snap_rollback(TfsVol *v, u64 id) {
+    u64 slot;
+    TfsSnap s;
+    int rc = snap_find(v, id, 0, 0, &slot, &s);
+    if (rc) {
+        return rc;
+    }
+    rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    /* Release the live tree (what a snapshot holds stays), then adopt the
+     * snapshot's. Its blocks are all held, so later changes copy them. */
+    rc = itab_each(v, &v->sb.itab, drop_fn, v);
+    if (rc == 0) {
+        v->sb.itab = s.itab;
+        v->sb.inode_hint = s.inode_hint;
+        v->sb.rollback_to = 0;
+    }
+    return finish(v, rc);
+}
+
+int tfs_snap_schedule(TfsVol *v, u64 id) {
+    if (id) {
+        u64 slot;
+        TfsSnap s;
+        int rc = snap_find(v, id, 0, 0, &slot, &s);
+        if (rc) {
+            return rc;
+        }
+    }
+    if (v->sb.rollback_to == id) {
+        return 0;
+    }
+    int rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    v->sb.rollback_to = id;
+    return commit(v);
+}
+
 /* -------------------------------------------------------------- mount */
 
 static int super_ok(const TfsSuper *s, u64 blocks) {
-    if (tweak_memcmp(s->magic, TFS_MAGIC, 8) != 0 || s->version != TFS_VERSION || s->block_size != TFS_BLOCK ||
+    if (tweak_memcmp(s->magic, TFS_MAGIC, 8) != 0 || (s->version != 1 && s->version != TFS_VERSION) ||
+        s->block_size != TFS_BLOCK ||
         s->blocks < 8 || s->blocks > blocks || s->free_blocks > s->blocks) {
         return 0;
     }
@@ -1359,6 +1864,15 @@ static int super_ok(const TfsSuper *s, u64 blocks) {
     }
     if (s->itab.type != TFS_FILE || s->bmap.type != TFS_FILE || s->itab.size % TFS_BLOCK ||
         s->itab.size < TFS_BLOCK || s->bmap.size * 8 < s->blocks) {
+        return 0;
+    }
+    /* v2 fields: none in v1; a held map as large as the bitmap. */
+    if (s->version == 1 && (s->held.type || s->snaps.type || s->snap_count || s->rollback_to || s->snap_next)) {
+        return 0;
+    }
+    if ((s->held.type && (s->held.type != TFS_FILE || s->held.size != s->bmap.size)) ||
+        (s->snaps.type && (s->snaps.type != TFS_FILE || s->snaps.size % TFS_BLOCK)) || s->snap_count > TFS_SNAP_MAX ||
+        (s->snap_count && (!s->held.type || !s->snaps.type))) {
         return 0;
     }
     return 1;
@@ -1399,6 +1913,21 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
     if (inode_get(v, TFS_ROOT_INO, &root) != 0 || root.type != TFS_DIR) {
         tfs_unmount(v);
         return TFS_E_CORRUPT;
+    }
+    /* A rollback scheduled by the last boot happens before anything reads
+     * the volume. On failure the volume stays as it was (still scheduled
+     * unless the snapshot is gone). */
+    if (v->writable && v->sb.rollback_to) {
+        v->boot_rollback = v->sb.rollback_to;
+        int rc = tfs_snap_rollback(v, v->boot_rollback);
+        if (rc == TFS_E_NOENT) {
+            tfs_snap_schedule(v, 0);
+        }
+        v->boot_rollback_rc = rc;
+        if (inode_get(v, TFS_ROOT_INO, &root) != 0 || root.type != TFS_DIR) {
+            tfs_unmount(v);
+            return TFS_E_CORRUPT;
+        }
     }
     return 0;
 }
@@ -1507,36 +2036,36 @@ static int ref_fn(void *ctx, u64 bi, u32 off, const DirEnt *e, const u8 *name) {
     return 0;
 }
 
-int tfs_fsck(TfsVol *v, TfsCheck *out) {
-    tweak_memset(out, 0, sizeof(*out));
-    if (v->in_txn) {
-        out->why = "transaction open";
+static int bit(const u8 *bits, u64 b) {
+    return (bits[b / 8] >> (b % 8)) & 1;
+}
+
+/* Checks the tree under an inode table (the live one or a snapshot's),
+ * marking its blocks in c->used. Counts go to out when it is not null. */
+static int check_itab(Fsck *c, const TfsInode *itab, TfsCheck *out) {
+    TfsVol *v = c->v;
+    if (itab->type != TFS_FILE || itab->size % BLK || itab->size < BLK ||
+        itab->size / TFS_INODE_BYTES > TFS_MAX_INODES) {
+        c->why = "bad inode table inode";
         return TFS_E_CORRUPT;
     }
-    Fsck c = {v, kmalloc((v->blocks + 7) / 8), 0, 0};
-    u64 ninodes = inode_count(v);
-    u32 *refs = kmalloc(ninodes * sizeof(u32));
-    int rc = c.used && refs ? 0 : TFS_E_NOMEM;
+    u64 maxfb = 0;
+    int rc = mark_file(c, itab, &maxfb);
+    if (!rc && maxfb * BLK > itab->size) {
+        c->why = "inode table maps past its size", rc = TFS_E_CORRUPT;
+    }
     if (rc) {
-        kfree(c.used);
-        kfree(refs);
         return rc;
     }
-    tweak_memset(c.used, 0, (v->blocks + 7) / 8);
+    u64 ninodes = itab->size / TFS_INODE_BYTES;
+    u32 *refs = kmalloc(ninodes * sizeof(u32));
+    if (!refs) {
+        return TFS_E_NOMEM;
+    }
     tweak_memset(refs, 0, ninodes * sizeof(u32));
-    c.used[0] |= 3; /* the superblocks */
-    c.nused = 2;
-    u64 maxfb = 0;
-    rc = mark_file(&c, &v->sb.itab, &maxfb);
-    if (!rc && maxfb * BLK > v->sb.itab.size) {
-        c.why = "inode table maps past its size", rc = TFS_E_CORRUPT;
-    }
-    if (!rc) {
-        rc = mark_file(&c, &v->sb.bmap, &maxfb);
-    }
     TfsInode n;
     for (u32 ino = 1; !rc && ino < ninodes; ino++) {
-        rc = inode_get(v, ino, &n);
+        rc = inode_get_in(v, itab, ino, &n);
         if (rc) {
             break;
         }
@@ -1544,70 +2073,177 @@ int tfs_fsck(TfsVol *v, TfsCheck *out) {
             continue;
         }
         if (n.type != TFS_FILE && n.type != TFS_DIR) {
-            c.why = "bad inode type", rc = TFS_E_CORRUPT;
+            c->why = "bad inode type", rc = TFS_E_CORRUPT;
             break;
         }
-        rc = mark_file(&c, &n, &maxfb);
+        rc = mark_file(c, &n, &maxfb);
         if (rc) {
             break;
         }
         if (maxfb * BLK > ((n.size + BLK - 1) / BLK) * BLK) {
-            c.why = "file maps blocks past its size", rc = TFS_E_CORRUPT;
+            c->why = "file maps blocks past its size", rc = TFS_E_CORRUPT;
             break;
         }
         if (n.type == TFS_DIR) {
-            out->dirs++;
+            if (out) {
+                out->dirs++;
+            }
             RefCtx r = {v, refs, ninodes, 0};
             rc = dir_walk(v, &n, ref_fn, &r);
             if (rc < 0) {
-                c.why = "bad directory block";
+                c->why = "bad directory block";
                 break;
             }
             rc = 0;
             if (r.bad) {
-                c.why = "bad directory entry", rc = TFS_E_CORRUPT;
+                c->why = "bad directory entry", rc = TFS_E_CORRUPT;
                 break;
             }
-        } else {
+        } else if (out) {
             out->files++;
             out->bytes += n.size;
         }
     }
     for (u32 ino = 1; !rc && ino < ninodes; ino++) {
-        rc = inode_get(v, ino, &n);
+        rc = inode_get_in(v, itab, ino, &n);
         if (rc) {
             break;
         }
         u32 want = ino == TFS_ROOT_INO ? 0 : n.type == TFS_FREE ? 0 : 1;
         if (refs[ino] != want || (n.type != TFS_FREE && ino != TFS_ROOT_INO && n.links != 1)) {
-            c.why = refs[ino] > want ? "inode named twice or free inode named" : "unreachable inode";
+            c->why = refs[ino] > want ? "inode named twice or free inode named" : "unreachable inode";
             rc = TFS_E_CORRUPT;
         }
     }
     if (!rc) {
-        rc = inode_get(v, TFS_ROOT_INO, &n);
+        rc = inode_get_in(v, itab, TFS_ROOT_INO, &n);
         if (!rc && n.type != TFS_DIR) {
-            c.why = "root is not a directory", rc = TFS_E_CORRUPT;
+            c->why = "root is not a directory", rc = TFS_E_CORRUPT;
         }
     }
-    /* The bitmap must mark exactly the reachable blocks. */
-    for (u64 b = 0; !rc && b < v->blocks; b++) {
-        int set = 0;
-        if (b < 2) {
+    kfree(refs);
+    return rc;
+}
+
+/* The snapshot table: valid records, and every snapshot's tree checked on
+ * its own (snapshots share blocks with each other and the live tree). Their
+ * union goes to `held`. */
+static int check_snaps(Fsck *c, u8 *held, TfsCheck *out) {
+    TfsVol *v = c->v;
+    u64 bytes = (v->blocks + 7) / 8;
+    Fsck sc = {v, kmalloc(bytes), 0, 0};
+    if (!sc.used) {
+        return TFS_E_NOMEM;
+    }
+    int rc = 0, sched = 0;
+    u64 count = 0;
+    TfsSnap s, t;
+    for (u64 i = 0; !rc && i < snap_slots(v); i++) {
+        rc = snap_get(v, i, &s);
+        if (rc || !s.id) {
             continue;
         }
-        rc = bitmap_get(v, b, &set);
-        if (!rc && set != ((c.used[b / 8] >> (b % 8)) & 1)) {
-            c.why = set ? "bitmap marks a free block" : "bitmap misses a used block", rc = TFS_E_CORRUPT;
+        count++;
+        sched |= s.id == v->sb.rollback_to;
+        if (s.id >= v->sb.snap_next || s.name_len == 0 || s.name_len > TFS_SNAP_NAME_MAX ||
+            !name_ok(s.name, s.name_len) || s.generation > v->sb.generation) {
+            c->why = "bad snapshot record", rc = TFS_E_CORRUPT;
+            break;
+        }
+        for (u64 j = 0; !rc && j < i; j++) {
+            rc = snap_get(v, j, &t);
+            if (!rc && t.id && (t.id == s.id || name_eq((const u8 *)t.name, t.name_len, s.name, s.name_len))) {
+                c->why = "duplicate snapshot", rc = TFS_E_CORRUPT;
+            }
+        }
+        if (rc) {
+            break;
+        }
+        tweak_memset(sc.used, 0, bytes);
+        sc.nused = 0;
+        rc = check_itab(&sc, &s.itab, 0);
+        if (rc) {
+            c->why = sc.why ? sc.why : "bad snapshot tree";
+            break;
+        }
+        for (u64 k = 0; k < bytes; k++) {
+            held[k] |= sc.used[k];
         }
     }
-    if (!rc && v->sb.free_blocks != v->blocks - c.nused) {
+    kfree(sc.used);
+    if (!rc && count != v->sb.snap_count) {
+        c->why = "snapshot count is wrong", rc = TFS_E_CORRUPT;
+    }
+    if (!rc && v->sb.rollback_to && !sched) {
+        c->why = "rollback scheduled to a missing snapshot", rc = TFS_E_CORRUPT;
+    }
+    out->snapshots = count;
+    return rc;
+}
+
+int tfs_fsck(TfsVol *v, TfsCheck *out) {
+    tweak_memset(out, 0, sizeof(*out));
+    if (v->in_txn) {
+        out->why = "transaction open";
+        return TFS_E_CORRUPT;
+    }
+    u64 bytes = (v->blocks + 7) / 8;
+    Fsck c = {v, kmalloc(bytes), 0, 0};
+    u8 *held = kmalloc(bytes);
+    int rc = c.used && held ? 0 : TFS_E_NOMEM;
+    if (rc) {
+        kfree(c.used);
+        kfree(held);
+        return rc;
+    }
+    tweak_memset(c.used, 0, bytes);
+    tweak_memset(held, 0, bytes);
+    c.used[0] |= 3; /* the superblocks */
+    c.nused = 2;
+    rc = check_itab(&c, &v->sb.itab, out);
+    u64 maxfb = 0;
+    if (!rc) {
+        rc = mark_file(&c, &v->sb.bmap, &maxfb);
+    }
+    if (!rc && v->sb.held.type) {
+        rc = mark_file(&c, &v->sb.held, &maxfb);
+    }
+    if (!rc && v->sb.snaps.type) {
+        rc = mark_file(&c, &v->sb.snaps, &maxfb);
+        if (!rc && maxfb * BLK > v->sb.snaps.size) {
+            c.why = "snapshot table maps past its size", rc = TFS_E_CORRUPT;
+        }
+    }
+    if (!rc) {
+        rc = check_snaps(&c, held, out);
+    }
+    /* `held` marks exactly the snapshots' blocks; the bitmap marks the live
+     * tree and the held blocks. */
+    u64 used = 0;
+    for (u64 b = 2; !rc && b < v->blocks; b++) {
+        int set = 0, h = 0;
+        rc = held_get(v, b, &h);
+        if (!rc && h != bit(held, b)) {
+            c.why = h ? "held map marks a block no snapshot uses" : "held map misses a snapshot block";
+            rc = TFS_E_CORRUPT;
+        }
+        if (!rc) {
+            rc = bitmap_get(v, b, &set);
+        }
+        int want = bit(c.used, b) | bit(held, b);
+        if (!rc && set != want) {
+            c.why = set ? "bitmap marks a free block" : "bitmap misses a used block", rc = TFS_E_CORRUPT;
+        }
+        used += want;
+        out->held_blocks += bit(held, b);
+    }
+    if (!rc && v->sb.free_blocks != v->blocks - 2 - used) {
         c.why = "free count is wrong", rc = TFS_E_CORRUPT;
     }
-    out->used_blocks = c.nused;
+    out->used_blocks = used + 2;
     out->why = c.why ? c.why : rc ? tfs_strerror(rc) : 0;
     kfree(c.used);
-    kfree(refs);
+    kfree(held);
     return rc;
 }
 

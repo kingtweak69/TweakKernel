@@ -2,6 +2,9 @@
 //! relative to the root volume; both separators work and matching is
 //! case-insensitive. FAT volumes are read-only; TweakFS volumes (the native
 //! root) are writable, and every change is one atomic, durable commit.
+//! TweakFS volumes also keep snapshots: whole-volume restore points that
+//! cost nothing until files change, and can be rolled back to now or at the
+//! next boot.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -318,4 +321,92 @@ pub fn volumes() -> Vec<Volume> {
         });
     }
     out
+}
+
+/// A snapshot of a TweakFS volume.
+pub struct Snapshot {
+    pub id: u64,
+    pub name: String,
+    pub generation: u64,
+    /// Seconds since the Unix epoch (0: unknown).
+    pub time: u64,
+    /// 4 KiB blocks it referenced when taken.
+    pub blocks: u64,
+    /// The volume rolls back to it at the next boot.
+    pub scheduled: bool,
+}
+
+pub fn snapshots(vol: u64) -> Result<Vec<Snapshot>> {
+    let mut out = Vec::new();
+    let mut s = sys::Snapshot::default();
+    for i in 0.. {
+        let r = check(unsafe {
+            sys::call6(
+                sys::FS_SNAPSHOT_LIST,
+                vol,
+                i,
+                &mut s as *mut _ as u64,
+                core::mem::size_of::<sys::Snapshot>() as u64,
+                0,
+                0,
+            )
+        })?;
+        if r == 0 {
+            break;
+        }
+        let len = s.name.iter().position(|&b| b == 0).unwrap_or(s.name.len());
+        out.push(Snapshot {
+            id: s.id,
+            name: String::from_utf8_lossy(&s.name[..len]).into_owned(),
+            generation: s.generation,
+            time: s.time,
+            blocks: s.blocks,
+            scheduled: s.flags & sys::SNAPSHOT_SCHEDULED != 0,
+        });
+    }
+    Ok(out)
+}
+
+/// The snapshot called `name` (case-insensitive).
+pub fn find_snapshot(vol: u64, name: &str) -> Result<Snapshot> {
+    snapshots(vol)?
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+        .ok_or(Error::NoEnt)
+}
+
+/// Takes a snapshot of the whole volume; returns its id.
+pub fn create_snapshot(vol: u64, name: &str) -> Result<u64> {
+    let r = check(unsafe {
+        sys::call(
+            sys::FS_SNAPSHOT_CREATE,
+            vol,
+            name.as_ptr() as u64,
+            name.len() as u64,
+        )
+    })?;
+    Ok(r as u64)
+}
+
+pub fn delete_snapshot(vol: u64, id: u64) -> Result<()> {
+    check(unsafe { sys::call(sys::FS_SNAPSHOT_DELETE, vol, id, 0) }).map(|_| ())
+}
+
+/// Makes the volume what it was when the snapshot was taken. Fails with
+/// `State` while any file on the volume is open.
+pub fn rollback(vol: u64, id: u64) -> Result<()> {
+    check(unsafe { sys::call(sys::FS_SNAPSHOT_ROLLBACK, vol, id, 0) }).map(|_| ())
+}
+
+/// Rolls back at the next boot, before anything runs; `None` cancels.
+pub fn rollback_at_boot(vol: u64, id: Option<u64>) -> Result<()> {
+    check(unsafe {
+        sys::call(
+            sys::FS_SNAPSHOT_ROLLBACK,
+            vol,
+            id.unwrap_or(0),
+            sys::ROLLBACK_AT_BOOT,
+        )
+    })
+    .map(|_| ())
 }

@@ -40,6 +40,12 @@ pub const FS_REMOVE: u64 = 88;
 pub const FS_RENAME: u64 = 89;
 pub const FILE_SET_SIZE: u64 = 90;
 pub const FS_STAT: u64 = 91;
+pub const FS_SNAPSHOT_CREATE: u64 = 92;
+pub const FS_SNAPSHOT_LIST: u64 = 93;
+pub const FS_SNAPSHOT_DELETE: u64 = 94;
+pub const FS_SNAPSHOT_ROLLBACK: u64 = 95;
+pub const ROLLBACK_AT_BOOT: u64 = 1;
+pub const SNAPSHOT_SCHEDULED: u32 = 1;
 
 pub const OPEN_WRITE: u64 = 1;
 pub const OPEN_CREATE: u64 = 2;
@@ -202,7 +208,34 @@ pub struct Stat {
     pub id: u64,
 }
 
+/// FS_SNAPSHOT_LIST record.
+#[repr(C)]
+pub struct Snapshot {
+    pub size: u32,
+    pub flags: u32,
+    pub id: u64,
+    pub generation: u64,
+    pub time: u64,
+    pub blocks: u64,
+    pub name: [u8; 64],
+}
+
+impl Default for Snapshot {
+    fn default() -> Snapshot {
+        Snapshot {
+            size: 0,
+            flags: 0,
+            id: 0,
+            generation: 0,
+            time: 0,
+            blocks: 0,
+            name: [0; 64],
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<Stat>() == 32);
+const _: () = assert!(core::mem::size_of::<Snapshot>() == 104);
 const _: () = assert!(core::mem::size_of::<Spawn>() == 160);
 const _: () = assert!(core::mem::size_of::<Startup>() == 176);
 const _: () = assert!(core::mem::size_of::<DirEntry>() == 272);

@@ -54,6 +54,10 @@ jobs:
           if [ -f build/serial.log ]; then
             tail -n 200 build/serial.log
           fi
+          if [ -f build/serial-reboot.log ]; then
+            echo "----- second boot -----"
+            tail -n 60 build/serial-reboot.log
+          fi
 
       - name: Upload boot artifacts
         if: always()
@@ -74,4 +78,6 @@ jobs:
             build/native/hello
             build/screen.png
             build/serial.log
+            build/serial-reboot.log
+            build/run-data.img
             build/debugcon.log

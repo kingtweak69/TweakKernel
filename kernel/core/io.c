@@ -134,7 +134,7 @@ KFile *file_open_volume(u32 volume, const char *path, u64 len, u32 flags, int *e
 int file_tfs_open(u32 volume, u32 ino) {
     for (int i = 0; i < FILE_CAP; i++) {
         const KFile *f = &g_file[i];
-        if (f->obj.refs && f->backend == FILE_TFS && f->volume == volume && f->ino == ino) {
+        if (f->obj.refs && f->backend == FILE_TFS && f->volume == volume && (ino == 0 || f->ino == ino)) {
             return 1;
         }
     }

@@ -302,3 +302,36 @@ state. Its result image is then checked and read by `tweakfs.py`.
 `tests/test_m9.c` (69 checks) drives the syscalls (flag rules, rights,
 cross-handle sizes, stat, busy guard, NOSPC, device failure going
 read-only) and the RTC date arithmetic.
+
+## M10 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. QEMU now boots the
+data disk twice. The first boot requires every earlier marker with the
+banner `TweakKernel 0.10.0-m10`; the second boot reuses the disk the first
+one wrote.
+
+| Evidence | What it shows |
+|---|---|
+| first session: `snap`, `snap create base`, `echo changed > notes.txt`, `mkdir scratch`, `snap list`, `snap rollback base`, `cat notes.txt` | A snapshot is taken, the volume changes, and an immediate rollback restores the original contents (`tfs: volume 2 rolled back to snapshot 1`) |
+| `snap create Base` | Names are unique ignoring case (`already exists`) |
+| `snap create extra`, `snap delete extra` | Snapshots can be deleted |
+| `snap rollback base --boot`, then a new `temp.txt` | A rollback is scheduled; `snap` shows `(rollback at next boot)` |
+| after the first boot | `tweakfs.py check` passes on a v2 volume with one snapshot; `scratch` is gone; `snaps` shows `base` scheduled; `temp.txt` exists live but not in `--snap base` |
+| second boot: `vol: 2 ... rw snapshots=1`, `vol: 2 scheduled rollback to snapshot 1: done` | The kernel rolled back while mounting, before init |
+| second session: `cat temp.txt` (not found), `cat notes.txt`, `snap delete base`, `snap` (`no snapshots`) | The rollback happened; the snapshot can then be removed |
+| after the second boot | `tweakfs.py check` passes; no snapshots and no `temp.txt`; `notes.txt` unchanged |
+
+Host evidence: `tests/test_tfs.c` (516 checks, also under sanitizers) adds
+snapshots: taking one costs no blocks; changes, renames and removals over
+it; rollback reproduces a model of the snapshot exactly, repeatedly, and
+the snapshot survives changes made after a rollback; deleting returns the
+space once nothing references it; the scheduled rollback happens once, at
+a writable mount only; 64-snapshot limit and slot reuse; a 400-step random
+run of file operations, snapshots, rollbacks and deletes with fsck after
+each step. The power-cut test now runs with a snapshot present and covers
+snapshot create, delete, rollback and schedule (ten operation types, every
+cut point before or after). Corrupted held maps and snapshot trees are
+detected, and `tweakfs.py` checks and lists the C-written v2 image and
+reads from its snapshot. `tests/test_m9.c` (102 checks) covers the M10
+calls: errors, the record, the open-file guard, scheduling, and deletes.
+

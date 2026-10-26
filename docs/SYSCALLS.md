@@ -661,3 +661,40 @@ typedef struct { u32 size, type; u64 bytes, mtime, id; } TweakStat;  /* 32 bytes
   Directories can't be moved into themselves.
 * `mtime` comes from the CMOS clock read at boot plus elapsed ticks (0 when
   no clock was readable).
+
+## M10 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M10 appends calls 92–95 for TweakFS
+snapshots; 0–91 are unchanged. `ABI_INFO(1)` returns 96 and `ABI_INFO(2)`
+adds `FS_SNAPSHOT (1<<27)`. The on-disk side is in
+[TWEAKFS.md](TWEAKFS.md#snapshots-v2).
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 92 | `FS_SNAPSHOT_CREATE` | volume, name, length (1..63) | snapshot id (> 0); EXIST for a taken name, NOSPC at 64 snapshots |
+| 93 | `FS_SNAPSHOT_LIST` | volume, index, buffer, size (≥ 104) | 1 and a `TweakSnapshot`, 0 past the end (FAT volumes have none) |
+| 94 | `FS_SNAPSHOT_DELETE` | volume, id | 0; STATE while a rollback to it is scheduled |
+| 95 | `FS_SNAPSHOT_ROLLBACK` | volume, id, flags: 1 AT_BOOT | 0; now: STATE while any file on the volume is open; AT_BOOT: at the next mount, id 0 cancels |
+
+```c
+typedef struct {
+    u32 size, flags;                /* flags: 1 = rollback scheduled for the next boot */
+    u64 id, generation, time, blocks;
+    char name[64];                  /* NUL-terminated */
+} TweakSnapshot;                    /* 104 bytes */
+```
+
+### Contracts
+
+* Create, delete and rollback need a writable TweakFS volume (PERM
+  otherwise) and are each one atomic, durable transaction.
+* Names follow the file-name rules (INVAL otherwise) and are unique
+  ignoring ASCII case. Ids are never reused on a volume.
+* After an immediate rollback the volume's files are those of the snapshot;
+  the snapshot itself remains. The kernel logs
+  `tfs: volume N rolled back to snapshot ID`.
+* A scheduled rollback happens while the kernel mounts the volume, before
+  init starts, and is logged as `vol: N scheduled rollback to snapshot ID:
+  done`.

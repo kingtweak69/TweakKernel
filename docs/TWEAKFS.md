@@ -1,7 +1,9 @@
-# TweakFS v1
+# TweakFS
 
-TweakFS is the native TweakOS filesystem. Version 1 is copy-on-write with
-atomic, durable commits. It is implemented twice, independently:
+TweakFS is the native TweakOS filesystem: copy-on-write with atomic,
+durable commits. Version 1 (M9) is the base format; version 2 (M10) adds
+snapshots and rollback, and differs from v1 only in superblock fields that
+v1 leaves zero. It is implemented twice, independently:
 `kernel/core/tfs.c` (the kernel) and `scripts/tweakfs.py` (build and
 check tool). Each validates the other's output in the test suite.
 
@@ -20,6 +22,10 @@ check tool). Each validates the other's output in the test suite.
   reachable block is in range and used once, the bitmap marks exactly those
   blocks, directory entries name live inodes exactly once, and the free
   count is right.
+- **Snapshots cost nothing up front.** Taking one copies a 256-byte inode
+  and marks the blocks it references; only blocks the live tree changes
+  afterwards take new space. Rollback, delete and taking a snapshot are
+  each one transaction with the same crash guarantees.
 - **Fail-stop on I/O errors.** A failed device write or flush makes the
   volume read-only for the rest of the boot; what is on disk stays
   consistent.
@@ -38,7 +44,7 @@ All integers little-endian. Blocks are 4096 bytes; block numbers are 64-bit.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `TWEAKFS1` |
-| 8 | 4 | version (1) |
+| 8 | 4 | version (1, or 2 once a snapshot has been taken) |
 | 12 | 4 | block size (4096) |
 | 16 | 8 | total blocks |
 | 24 | 8 | generation (commit counter) |
@@ -47,12 +53,19 @@ All integers little-endian. Blocks are 4096 bytes; block numbers are 64-bit.
 | 44 | 4 | flags (0) |
 | 48 | 16 | volume id |
 | 64 | 32 | label (NUL-padded) |
+| 96 | 8 | v2: next snapshot id (ids start at 1 and are never reused) |
+| 104 | 8 | v2: snapshot to roll back to at the next mount, 0 none |
+| 112 | 4 | v2: number of snapshots |
 | 256 | 256 | inode of the **inode table** |
 | 512 | 256 | inode of the **free-block bitmap** |
+| 768 | 256 | v2: inode of the **held map** (type 0 when there are no snapshots) |
+| 1024 | 256 | v2: inode of the **snapshot table** (type 0 when there are none) |
 | 4092 | 4 | CRC-32 (IEEE) of bytes 0..4091 |
 
 Commit *g* writes the superblock to slot *g* mod 2. Mount reads both and uses
-the valid one (magic, version, sizes, CRC) with the higher generation.
+the valid one (magic, version, sizes, CRC) with the higher generation. A v1
+superblock must have every v2 field zero; a v1 driver refuses version 2, so
+it can never free blocks a snapshot still needs.
 
 ### Inodes (256 bytes)
 
@@ -100,6 +113,63 @@ and other control characters, and may not be `.` or `..`. Lookups compare
 ASCII case-insensitively and names keep their case. A directory cannot hold
 two names that differ only in ASCII case.
 
+## Snapshots (v2)
+
+A snapshot is a record in the **snapshot table**, a file of 512-byte
+records (8 per block; id 0 marks a free slot):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | id |
+| 8 | 8 | generation of the commit that created it |
+| 16 | 8 | creation time (Unix seconds) |
+| 24 | 8 | blocks it referenced when taken |
+| 32 | 4 | inode allocation hint |
+| 36 | 2 | name length (1..63) |
+| 38 | 2 | flags (0) |
+| 64 | 64 | name (file-name rules, unique ignoring ASCII case) |
+| 256 | 256 | the **inode table inode** at that commit |
+
+The record's inode table inode is the root of a complete, frozen tree: the
+inode table and through it every file and directory, exactly as they were.
+At most 64 snapshots exist at once.
+
+The **held map** is a file shaped like the bitmap: bit *b* is set when block
+*b* is reachable from any snapshot's tree. The bitmap marks the live tree's
+blocks plus the held blocks. So:
+
+- **Taking a snapshot** sets the held bit of every block of the live inode
+  table tree and stores the table's inode in a record. Nothing is copied.
+- **Changing the live tree** works as before: a committed block is copied
+  before it changes and the old one is released. At commit a released block
+  is cleared in the bitmap only if it is not held, so the snapshot's copy
+  stays intact.
+- **Rolling back** releases every block of the live inode table tree (held
+  ones stay allocated) and puts the snapshot's inode table inode into the
+  superblock. All of the snapshot's blocks are held, so later changes copy
+  them. The snapshot stays and can be rolled back to again.
+- **Deleting** a snapshot computes, in memory, the blocks still reachable
+  from the live tree and from the other snapshots, releases every held block
+  in neither, and rewrites the held map from the other snapshots alone.
+  When the last snapshot goes, the held map and the table are freed and
+  their inodes zeroed.
+- **Rollback at the next mount**: the superblock records the snapshot id.
+  Mounting a writable volume performs that rollback as its first
+  transaction, before anything reads the volume, then clears the field. A
+  read-only mount leaves it set. The scheduled snapshot cannot be deleted
+  until the rollback happens or is cancelled.
+
+A rollback replaces inode numbers wholesale, so the kernel refuses it while
+any file on the volume is open; the boot-time form has no open files by
+construction.
+
+The check adds: every snapshot's tree passes the same checks as the live
+tree (on its own: snapshots share blocks with each other and with the live
+tree), records are valid and unique, the count matches, the held map marks
+exactly the union of the snapshots' blocks, the bitmap marks exactly the
+live tree's blocks plus the held ones, and a scheduled rollback names an
+existing snapshot.
+
 ## Transactions
 
 Inside a transaction, a block allocated by this transaction may be changed
@@ -119,9 +189,11 @@ Blocks released by commit *g* + 1 are still referenced by generation *g*.
 They become reusable only after commit *g* + 1 is durable, so a crash
 during commit *g* + 2 can always fall back to *g* + 1.
 
-## Not in v1
+## Not yet
 
-Snapshots and rollback (the copy-on-write design and the generation fields
-are there for them), checksums on data and metadata blocks beyond the
-superblock, hard links, extended attributes, permissions and owners, a
-block cache, and extents (a large file costs one pointer per block).
+Reading files inside a snapshot from the kernel (the tool can: `tweakfs.py
+cat --snap NAME`), rolling back a single file or directory, checksums on
+data and metadata blocks beyond the superblock, hard links, extended
+attributes, permissions and owners, a block cache, and extents (a large
+file costs one pointer per block). Deleting a snapshot needs two in-memory
+bitmaps of the volume (32 KiB per GiB).

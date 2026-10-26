@@ -350,6 +350,10 @@ test-tfs: $(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img
 	$(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img $(BUILD)/tfs-test-out.img
 	$(PYTHON) $(ROOT)/scripts/tweakfs.py check $(BUILD)/tfs-test-out.img
 	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py cat $(BUILD)/tfs-test-out.img Users/written-by-c.txt)" = "written by the C implementation"
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py snaps $(BUILD)/tfs-test-out.img | cut -d' ' -f2)" = "crashbase"
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py cat $(BUILD)/tfs-test-out.img crash/after.txt)" = "after the snapshot"
+	! $(PYTHON) $(ROOT)/scripts/tweakfs.py ls $(BUILD)/tfs-test-out.img --snap crashbase crash | grep -q after.txt
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py ls $(BUILD)/tfs-test-out.img --snap crashbase crash | grep -q existing.bin
 test-m9: $(BUILD)/m9-host-tests $(BUILD)/data.img
 	$(BUILD)/m9-host-tests $(BUILD)/data.img
 test: test-tfs test-m9

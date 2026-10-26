@@ -914,7 +914,8 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
                TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
-               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE;
+               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE |
+               TWEAK_FEATURE_FS_SNAPSHOT;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1476,6 +1477,94 @@ static i64 sys_fs_stat(Process *p, u64 volume, u64 ptr, u64 len, u64 buf, u64 si
         st.id = n.first_cluster;
     }
     return copy_to_user(p->cr3, buf, &st, sizeof(st)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* ---------------------------------------------- M10: TweakFS snapshots */
+
+static i64 sys_fs_snapshot_create(Process *p, u64 volume, u64 ptr, u64 len) {
+    char name[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, name, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    u64 id = 0;
+    rc = tfs_snap_create(v->tfs, name, len, &id);
+    if (rc) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u snapshot %u \"%s\"\n", (unsigned)volume, (unsigned)id, name);
+    return (i64)id;
+}
+
+static i64 sys_fs_snapshot_list(Process *p, u64 volume, u64 index, u64 buf, u64 size) {
+    if (size < sizeof(TweakSnapshot) || index > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (v->kind != VOL_TFS) {
+        return 0; /* FAT has none */
+    }
+    TfsSnapInfo si;
+    int rc = tfs_snap_list(v->tfs, (u32)index, &si);
+    if (rc <= 0) {
+        return rc ? volume_tfs_errno(rc) : 0;
+    }
+    TweakSnapshot out;
+    tweak_memset(&out, 0, sizeof(out));
+    out.size = sizeof(out);
+    out.flags = si.scheduled ? TWEAK_SNAPSHOT_SCHEDULED : 0;
+    out.id = si.id;
+    out.generation = si.generation;
+    out.time = si.time;
+    out.blocks = si.blocks;
+    tweak_memcpy(out.name, si.name, sizeof(out.name));
+    out.name[sizeof(out.name) - 1] = 0;
+    return copy_to_user(p->cr3, buf, &out, sizeof(out)) ? -TWEAK_ERR_FAULT : 1;
+}
+
+static i64 sys_fs_snapshot_delete(u64 volume, u64 id) {
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc) {
+        return rc;
+    }
+    rc = id ? tfs_snap_delete(v->tfs, id) : TFS_E_NOENT;
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_snapshot_rollback(u64 volume, u64 id, u64 flags) {
+    if (flags & ~(u64)TWEAK_ROLLBACK_AT_BOOT) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc) {
+        return rc;
+    }
+    if (flags & TWEAK_ROLLBACK_AT_BOOT) {
+        rc = tfs_snap_schedule(v->tfs, id);
+        return rc ? volume_tfs_errno(rc) : 0;
+    }
+    /* Open files name inodes of the tree being replaced. */
+    if (!id) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (file_tfs_open((u32)volume, 0)) {
+        return -TWEAK_ERR_STATE;
+    }
+    rc = tfs_snap_rollback(v->tfs, id);
+    if (rc) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u rolled back to snapshot %u\n", (unsigned)volume, (unsigned)id);
+    return 0;
 }
 
 /* ------------------------------------------------------- M7: PE images */
@@ -2240,6 +2329,18 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_FS_STAT:
         ret = sys_fs_stat(p, a0, a1, a2, a3, a4);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_CREATE:
+        ret = sys_fs_snapshot_create(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_LIST:
+        ret = sys_fs_snapshot_list(p, a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_DELETE:
+        ret = sys_fs_snapshot_delete(a0, a1);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_ROLLBACK:
+        ret = sys_fs_snapshot_rollback(a0, a1, a2);
         break;
     default:
         ret = -TWEAK_ERR_NOSYS;

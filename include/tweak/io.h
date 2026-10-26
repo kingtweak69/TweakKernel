@@ -67,6 +67,7 @@ KFile *file_open_volume(u32 volume, const char *path, u64 len, u32 flags, int *e
 /* M9: resizes a RAM file (within its capacity) or a TweakFS file. */
 int file_set_size(KFile *f, u64 size);
 /* M9: is a TweakFS inode open as a file? (removal/replacement is refused) */
+/* Is inode `ino` (0: any inode) of a TweakFS volume open? */
 int file_tfs_open(u32 volume, u32 ino);
 /* M7: kernel-buffer read from either backend. Returns bytes or -TWEAK_ERR_*. */
 i64 file_read_kernel(KFile *f, u64 offset, void *buf, u64 len);

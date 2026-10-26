@@ -7,7 +7,9 @@ the command's expected output on the serial mirror (`tsh| ...`), takes a
 screenshot of the framebuffer (build/screen.ppm and build/screen.png), checks
 that the screen shows console text, and quits QEMU.
 
-usage: qemu-drive.py MONITOR_SOCKET SERIAL_LOG OUT_DIR TIMEOUT_SECONDS
+usage: qemu-drive.py MONITOR_SOCKET SERIAL_LOG OUT_DIR TIMEOUT_SECONDS [SCRIPT]
+SCRIPT is `session` (the first boot, default) or `reboot` (the second boot
+of the same disk, after the session scheduled a rollback).
 Exit status 0 when every step passed.
 """
 
@@ -50,7 +52,34 @@ SCRIPT = [
     ("hello > /Users/test/hello.out", None),
     ("cat /Users/test/hello.out", "tsh|   argv[0] = hello"),
     ("sum /Users/test/hello.out", "/Users/test/hello.out"),
+    # M10: snapshots. Take one, change things, roll back now; then schedule
+    # a rollback for the next boot (checked by the `reboot` script).
+    ("snap", "tsh| no snapshots"),
+    ("snap create base", "tsh| snapshot base taken (id 1)"),
+    ("echo changed > /Users/test/notes.txt", None),
+    ("mkdir /Users/test/scratch", None),
+    ("cat /Users/test/notes.txt", "tsh| changed"),
+    ("snap list", "tsh|   1  base"),
+    ("snap create Base", "already exists"),
+    ("snap rollback base", "tsh| rolled back to base"),
+    ("cat /Users/test/notes.txt", ["tsh| hello tweakfs", "tsh| second line"]),
+    ("snap create extra", "tsh| snapshot extra taken (id 2)"),
+    ("snap delete extra", "tsh| snapshot extra deleted"),
+    ("snap rollback base --boot", "tsh| base will be restored at the next boot"),
+    ("echo only until the next boot > /Users/test/temp.txt", None),
+    ("cat /Users/test/temp.txt", "tsh| only until the next boot"),
+    ("snap", "(rollback at next boot)"),
     ("echo TweakOS Native session ok", "tsh| TweakOS Native session ok"),
+]
+
+# The second boot of the same disk: the scheduled rollback has happened.
+REBOOT = [
+    ("cat /Users/test/temp.txt", "/Users/test/temp.txt: not found"),
+    ("cat /Users/test/notes.txt", ["tsh| hello tweakfs", "tsh| second line"]),
+    ("snap", "tsh|   1  base"),
+    ("snap delete base", "tsh| snapshot base deleted"),
+    ("snap", "tsh| no snapshots"),
+    ("echo TweakOS Native reboot ok", "tsh| TweakOS Native reboot ok"),
 ]
 
 KEYS = {
@@ -154,6 +183,8 @@ def write_png(path: str, w: int, h: int, rgb: bytes) -> None:
 
 def main() -> int:
     mon_path, log_path, out_dir, timeout = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+    which = sys.argv[5] if len(sys.argv) > 5 else "session"
+    script = {"session": SCRIPT, "reboot": REBOOT}[which]
     deadline = time.time() + timeout
     mon = Monitor(mon_path, deadline)
     pos = wait_for(log_path, "tsh: ready", deadline)
@@ -163,7 +194,7 @@ def main() -> int:
         return 1
     print(f"drive: session ready after {timeout - (deadline - time.time()):.1f}s")
     ok = True
-    for command, expect in SCRIPT:
+    for command, expect in script:
         for ch in command + "\n":
             mon.cmd("sendkey " + keyname(ch))
             time.sleep(0.03)
@@ -182,6 +213,9 @@ def main() -> int:
             break
         print(f"drive: ok  {command!r}")
     time.sleep(0.5)
+    if which != "session":
+        mon.cmd("quit")
+        return 0 if ok else 1
     ppm = f"{out_dir}/screen.ppm"
     mon.cmd(f"screendump {ppm}")
     time.sleep(1)

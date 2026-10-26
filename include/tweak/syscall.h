@@ -114,7 +114,12 @@
 #define TWEAK_SYS_FS_RENAME 89u
 #define TWEAK_SYS_FILE_SET_SIZE 90u
 #define TWEAK_SYS_FS_STAT 91u
-#define TWEAK_SYS_COUNT 92u
+/* M10: TweakFS snapshots (still ABI 2). */
+#define TWEAK_SYS_FS_SNAPSHOT_CREATE 92u
+#define TWEAK_SYS_FS_SNAPSHOT_LIST 93u
+#define TWEAK_SYS_FS_SNAPSHOT_DELETE 94u
+#define TWEAK_SYS_FS_SNAPSHOT_ROLLBACK 95u
+#define TWEAK_SYS_COUNT 96u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -176,6 +181,7 @@
 #define TWEAK_FEATURE_INPUT (1u << 24)    /* M8: INPUT_* (keyboard) */
 #define TWEAK_FEATURE_DISPLAY (1u << 25)  /* M8: DISPLAY_* (framebuffer) */
 #define TWEAK_FEATURE_FS_WRITE (1u << 26) /* M9: writable volumes (TweakFS) */
+#define TWEAK_FEATURE_FS_SNAPSHOT (1u << 27) /* M10: FS_SNAPSHOT_* */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -507,5 +513,21 @@ typedef struct {            /* FS_STAT, 32 bytes */
     u64 id;                 /* stable per-volume file id */
 } TweakStat;
 _Static_assert(sizeof(TweakStat) == 32, "TweakStat v1 is 32 bytes");
+
+/* FS_SNAPSHOT_ROLLBACK flags. */
+#define TWEAK_ROLLBACK_AT_BOOT 1u /* at the next mount instead of now; id 0 cancels */
+
+#define TWEAK_SNAPSHOT_SCHEDULED 1u /* TweakSnapshot.flags: rollback at the next mount */
+
+typedef struct {            /* FS_SNAPSHOT_LIST, 104 bytes */
+    u32 size;
+    u32 flags;              /* TWEAK_SNAPSHOT_* */
+    u64 id;                 /* stable, never reused on the volume */
+    u64 generation;         /* the volume commit that created it */
+    u64 time;               /* seconds since the Unix epoch (0: unknown) */
+    u64 blocks;             /* 4 KiB blocks it referenced when taken */
+    char name[64];          /* NUL-terminated */
+} TweakSnapshot;
+_Static_assert(sizeof(TweakSnapshot) == 104, "TweakSnapshot v1 is 104 bytes");
 
 int tweak_syscall_supported(u64 id);
