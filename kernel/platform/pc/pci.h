@@ -21,3 +21,7 @@ void pci_scan(int (*fn)(const PciFunc *f, void *ctx), void *ctx);
 u64 pci_bar_mem(const PciFunc *f, u32 bar);
 /* Enables memory decoding and bus mastering, and masks legacy INTx. */
 void pci_enable_dma(const PciFunc *f);
+/* Maps `pages` 4 KiB pages of a memory BAR uncached into the kernel MMIO
+ * window (shared by all drivers; boot time only, before the first user
+ * address space). Returns the kernel address, or 0. */
+volatile u8 *pci_map_bar(const PciFunc *f, u32 bar, u32 pages);

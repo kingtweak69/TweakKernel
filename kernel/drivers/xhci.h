@@ -1,0 +1,12 @@
+#pragma once
+
+#include "tweak/types.h"
+
+/* Finds the first xHCI controller, takes it from the firmware, resets it
+ * and brings up the boot keyboards and mice on its root ports. Must run
+ * before the first user address space is created (it maps registers into
+ * the kernel MMIO window). Returns 1 when a controller is running. */
+u32 xhci_init(void);
+/* Drains the event ring: input reports to the HID decoder. Called from the
+ * timer tick; does nothing until xhci_init has finished. */
+void xhci_poll(void);

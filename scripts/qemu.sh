@@ -67,7 +67,9 @@ LOG2="$BUILD/serial-reboot.log"
 rm -f "$LOG" "$LOG2" "$BUILD/debugcon.log" "$MON" "$BUILD/screen.ppm" "$BUILD/screen.png"
 
 # boot SERIAL_LOG DRIVE_SCRIPT: one boot of the disks, driven over the
-# monitor; sets DRIVE_RC and QEMU_RC.
+# monitor; sets DRIVE_RC and QEMU_RC. USB_INPUT adds QEMU devices (M12: the
+# first boot types through a USB keyboard and moves a USB mouse; the others
+# use PS/2).
 boot() {
     rm -f "$MON"
     set +e
@@ -86,6 +88,7 @@ boot() {
         -device qemu-xhci,id=xhci \
         -drive id=disk,if=none,format=raw,file="$IMG" \
         -device usb-storage,drive=disk,bootindex=0 \
+        $USB_INPUT \
         -drive id=data,if=none,format=raw,file="$RUNDATA" \
         -device nvme,serial=tweakm7,drive=data \
         -serial file:"$1" \
@@ -100,7 +103,9 @@ boot() {
     set -e
 }
 
+USB_INPUT="-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0"
 boot "$LOG" session
+USB_INPUT=""
 if [ ! -f "$LOG" ]; then
     echo "QEMU produced no serial log (status $QEMU_RC)" >&2
     exit 1
@@ -109,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.11.0-m11" \
+    "TweakKernel 0.12.0-m12" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -221,13 +226,26 @@ for needle in \
     "directory not empty" \
     "tfs: volume 2 snapshot 1 \"base\"" \
     "tfs: volume 2 rolled back to snapshot 1" \
-    "tsh| base will be restored at the next boot"
+    "tsh| base will be restored at the next boot" \
+    "xhci: " \
+    "usb: devices=3 keyboards=1 mice=1" \
+    "keyboard ep 81" \
+    "mouse ep 81" \
+    "first keyboard report" \
+    "first mouse report" \
+    "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0"
 do
     if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
+# M12: the first boot is typed on the USB keyboard only; the second, without
+# USB input devices, on PS/2.
+if grep -qF "ps2: first key" "$LOG"; then
+    echo "keys reached PS/2 in the USB boot" >&2
+    fail=1
+fi
 if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m7: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG" || grep -q "panic: " "$LOG" ||
     grep -q "init: self-test FAILED" "$LOG"; then
@@ -408,14 +426,16 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.11.0-m11" \
+    "TweakKernel 0.12.0-m12" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
     "tsh: ready" \
     "tsh| snapshot base deleted" \
     "tsh| no snapshots" \
-    "tsh| TweakOS Native reboot ok"
+    "tsh| TweakOS Native reboot ok" \
+    "ps2: first key" \
+    "usb: devices=1 keyboards=0 mice=0"
 do
     if ! grep -qF "$needle" "$LOG2"; then
         echo "missing serial marker (second boot): $needle" >&2
@@ -516,5 +536,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 60 "$LOG4" >&2 || true
     exit 1
 fi
-echo "M11 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+echo "M12 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

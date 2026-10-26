@@ -55,6 +55,7 @@ KERNEL_SRCS := \
 	kernel/core/elfexe.c \
 	kernel/core/pipe.c \
 	kernel/core/input.c \
+	kernel/core/hid.c \
 	kernel/core/display.c \
 	kernel/core/native.c \
 	kernel/core/tfs.c \
@@ -68,6 +69,7 @@ KERNEL_SRCS := \
 	kernel/platform/pc/ps2_set1.c \
 	kernel/platform/pc/rtc.c \
 	kernel/drivers/nvme.c \
+	kernel/drivers/xhci.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
 	kernel/arch/x86_64/paging.c \
@@ -250,7 +252,7 @@ test: test-m3
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -281,7 +283,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -301,7 +303,7 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \

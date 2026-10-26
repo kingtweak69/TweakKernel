@@ -915,7 +915,8 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
                TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
                TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE |
-               TWEAK_FEATURE_FS_SNAPSHOT | TWEAK_FEATURE_BOOT_TRIAL;
+               TWEAK_FEATURE_FS_SNAPSHOT | TWEAK_FEATURE_BOOT_TRIAL |
+               TWEAK_FEATURE_POINTER;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1891,13 +1892,14 @@ static i64 sys_pipe_rw(Process *p, i64 id, u64 user, u64 len, int write) {
 }
 
 static i64 sys_input_open(Process *p, u64 device) {
-    if (device != 0) {
+    KObject *q = device <= 0xFFFFFFFFull ? input_object((u32)device) : 0;
+    if (!q) {
         return -TWEAK_ERR_NOENT;
     }
-    if (handle_reserve(&p->handles, 1) != 0 || kobj_ref(input_object()) != 0) {
+    if (handle_reserve(&p->handles, 1) != 0 || kobj_ref(q) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
-    return publish(p, HANDLE_INPUT, input_object(), 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT);
+    return publish(p, HANDLE_INPUT, q, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT);
 }
 
 static i64 sys_input_read(Process *p, i64 id, u64 user, u64 max) {
@@ -1909,11 +1911,11 @@ static i64 sys_input_read(Process *p, i64 id, u64 user, u64 max) {
     if (max == 0 || max > INPUT_QUEUE) {
         return -TWEAK_ERR_INVAL;
     }
-    if (user_span_ok(user, max * sizeof(TweakKeyEvent)) != 0 ||
-        arch_user_accessible(p->cr3, user, max * sizeof(TweakKeyEvent), 1) != 0) {
+    u64 size = input_event_size(e.obj);
+    if (user_span_ok(user, max * size) != 0 || arch_user_accessible(p->cr3, user, max * size, 1) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    return input_read(p->cr3, user, max);
+    return input_read(e.obj, p->cr3, user, max);
 }
 
 static i64 sys_display_info(Process *p, u64 ptr, u64 size) {

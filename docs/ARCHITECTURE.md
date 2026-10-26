@@ -951,3 +951,28 @@ anything.
 The trial lives in two superblock fields (fallback id, boots left). It needs
 no new structures, and every change to it is an ordinary atomic commit.
 
+## M12: USB keyboards and mice
+
+Version `0.12.0-m12`. Most PCs have no PS/2 port, and games need a mouse.
+TweakKernel now drives the xHCI USB controller and supports keyboards and
+mice in boot protocol on its root ports.
+
+```text
+kernel/drivers/xhci.c     controller handoff, reset, rings, port reset, slots, control and interrupt transfers
+kernel/core/hid.c         configuration descriptor parsing, keyboard/mouse boot reports -> input events
+kernel/core/input.c       + the pointer queue (INPUT_OPEN 1)
+kernel/platform/pc/pci.c  + pci_map_bar: one MMIO window allocator for all drivers
+kernel/core/timer.c       + a tick hook (the xHCI event ring is drained every 10 ms)
+```
+
+The driver is polled like the NVMe one: commands run synchronously at boot,
+and afterwards the timer tick drains the event ring, hands each report to
+the HID decoder and queues the transfer again. That keeps it independent of
+interrupt routing (no MSI or IOAPIC yet) at the cost of up to 10 ms of
+input latency. The HID decoder is pure code, so it is tested on the host
+with real and hostile descriptors; the controller logic is tested in QEMU.
+
+Not yet: hubs (a keyboard behind a hub, common on real hardware), hot-plug
+after boot, report-protocol HID (gaming mice with more buttons, absolute
+tablets), interrupts, and USB storage.
+

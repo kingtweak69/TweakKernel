@@ -20,6 +20,11 @@ static void ps2_irq(u8 vector) {
         int pressed = 0;
         u16 usage = ps2_decode(b, &pressed);
         if (usage) {
+            static int seen;
+            if (!seen) {
+                seen = 1;
+                klog("ps2: first key\n");
+            }
             input_key(usage, pressed);
         }
     }

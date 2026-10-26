@@ -26,8 +26,15 @@ BIG = bytes((i * 7 + (i >> 9)) & 0xFF for i in range(300 * 1024 + 123))  # mkdat
 BIG_CRC = f"{zlib.crc32(BIG) & 0xFFFFFFFF:08x}"
 
 # (command typed, text(s) that must then appear in the serial log, in order)
+# A command starting with "!" is a list of monitor commands (";"-separated)
+# instead of typed keys.
 SCRIPT = [
     ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
+    # M12: this boot has a USB keyboard and mouse; everything is typed on the
+    # USB keyboard, and the mouse moves and clicks.
+    ("mouse", "tsh| move the mouse and click"),
+    ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0", None),
+    ("q", "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0"),
     ('ls "0:/games/tweak test"', "Hello World.exe"),
     ('cat "0:/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
     ("hello one two", "tsh| [exit 3]"),
@@ -220,9 +227,14 @@ def main() -> int:
     print(f"drive: {which} ready after {timeout - (deadline - time.time()):.1f}s")
     ok = True
     for command, expect in script:
-        for ch in command + "\n":
-            mon.cmd("sendkey " + keyname(ch))
-            time.sleep(0.03)
+        if command.startswith("!"):
+            for c in command[1:].split(";"):
+                mon.cmd(c)
+                time.sleep(0.15)
+        else:
+            for ch in command + "\n":
+                mon.cmd("sendkey " + keyname(ch))
+                time.sleep(0.03)
         if expect is None:
             time.sleep(0.5)
             continue

@@ -6,7 +6,12 @@
  * plus a mutation fuzzer, and the pure PS/2 decoder. Part 2 links the
  * production syscall/process/VM code unchanged, with build/data.img as a
  * RAM block device, and drives the M8 calls through syscall_dispatch()
- * with allocation-failure injection and exact frame accounting. */
+ * with allocation-failure injection and exact frame accounting.
+ *
+ * M12 adds the USB HID layer (kernel/core/hid.c): configuration descriptor
+ * parsing on real-device layouts, malformed and fuzzed descriptors, the
+ * xHCI interval conversion, and keyboard/mouse boot reports turned into
+ * input events read back through INPUT_READ. */
 #include "kstubs.h"
 
 #include "kernel/platform/pc/ps2.h"
@@ -15,6 +20,7 @@
 #include "tweak/display.h"
 #include "tweak/elfexe.h"
 #include "tweak/heap.h"
+#include "tweak/hid.h"
 #include "tweak/input.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -651,7 +657,7 @@ static void test_sys_pipe(void) {
 static void test_sys_input(void) {
     Process *p = start("m8-input");
     TweakKeyEvent *ev = (TweakKeyEvent *)ubuf(p, 4096);
-    CHECK(SYS1(TWEAK_SYS_INPUT_OPEN, 1) == -TWEAK_ERR_NOENT);
+    CHECK(SYS1(TWEAK_SYS_INPUT_OPEN, 2) == -TWEAK_ERR_NOENT && SYS1(TWEAK_SYS_INPUT_OPEN, 1ULL << 32) == -TWEAK_ERR_NOENT);
     i64 k = SYS1(TWEAK_SYS_INPUT_OPEN, 0);
     CHECK(k > 0 && (SYS1(TWEAK_SYS_HANDLE_INFO, k) & 0xFFFFFFFF) == (HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT));
     CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 8) == 0 && SYS2(TWEAK_SYS_WAIT_ONE, k, 0) == TWEAK_WAIT_TIMEOUT);
@@ -681,7 +687,156 @@ static void test_sys_input(void) {
     i64 k2 = SYS3(TWEAK_SYS_HANDLE_DUP, k, HANDLE_RIGHT_WAIT, 0);
     CHECK(k2 > 0 && SYS3(TWEAK_SYS_INPUT_READ, k2, ev, 1) == -TWEAK_ERR_PERM);
     CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0 && SYS1(TWEAK_SYS_CLOSE, k2) == 0);
+
+    /* M12: the pointer queue. Motion with the same buttons merges; a
+     * button change starts a new event; keys and motion stay apart. */
+    TweakPointerEvent *pe = (TweakPointerEvent *)ev;
+    i64 m = SYS1(TWEAK_SYS_INPUT_OPEN, TWEAK_INPUT_POINTER);
+    CHECK(m > 0 && SYS3(TWEAK_SYS_INPUT_READ, m, pe, 4) == 0 && SYS2(TWEAK_SYS_WAIT_ONE, m, 0) == TWEAK_WAIT_TIMEOUT);
+    input_pointer(10, -3, 0, 0);
+    input_pointer(5, 4, 1, 0);
+    input_pointer(0, 0, 0, TWEAK_BUTTON_LEFT);
+    input_pointer(1, 1, 0, TWEAK_BUTTON_LEFT | 0x80); /* unknown bits are dropped */
+    input_pointer(0, 0, 0, 0);
+    CHECK(input_pointer_pending() == 3 && input_pending() == 0 && SYS2(TWEAK_SYS_WAIT_ONE, m, 0) == 0);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 8) == 3 && pe[0].dx == 15 && pe[0].dy == 1 && pe[0].wheel == 1 &&
+          pe[0].buttons == 0 && pe[1].buttons == TWEAK_BUTTON_LEFT && pe[1].dx == 1 && pe[1].dy == 1 &&
+          pe[2].buttons == 0 && pe[2].dx == 0);
+    input_pointer(0x7FFFFFF0, 0, 0, 0);
+    input_pointer(0x7FFFFFF0, 0, 0, 0); /* saturates instead of wrapping */
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 8) == 1 && pe[0].dx == 0x7FFFFFFF);
+    for (u32 i = 0; i < INPUT_QUEUE + 5; i++) input_pointer(1, 0, 0, (u8)(i & 1));
+    CHECK(input_pointer_pending() == INPUT_QUEUE);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, TWEAK_KERNEL_VMA, 1) == -TWEAK_ERR_FAULT);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, (u8 *)pe + 4096 - 8, 1) == -TWEAK_ERR_FAULT); /* 16 bytes do not fit */
+    while (SYS3(TWEAK_SYS_INPUT_READ, m, pe, 64) > 0) {
+    }
+    CHECK(SYS1(TWEAK_SYS_CLOSE, m) == 0);
     reset_world("sys-input");
+}
+
+/* QEMU's usb-kbd configuration descriptor: one boot keyboard interface. */
+static const u8 k_kbd_config[] = {
+    9, 2, 34, 0, 1, 1, 4, 0xA0, 50,             /* configuration 1 */
+    9, 4, 0, 0, 1, 3, 1, 1, 0,                  /* interface 0: HID boot keyboard */
+    9, 0x21, 0x01, 0x01, 0, 1, 0x22, 63, 0,     /* HID descriptor */
+    7, 5, 0x81, 3, 8, 0, 7,                     /* endpoint 1 IN, interrupt, 8 bytes, 7 */
+};
+
+/* A keyboard+mouse combo: a non-HID interface first, an OUT endpoint, an
+ * alternate setting, then keyboard and mouse interfaces. */
+static const u8 k_combo_config[] = {
+    9, 2, 80, 0, 4, 2, 0, 0xA0, 50,
+    9, 4, 0, 0, 1, 8, 6, 80, 0,                 /* mass storage: ignored */
+    7, 5, 0x82, 2, 0, 2, 0,
+    9, 4, 1, 0, 2, 3, 1, 1, 0,                  /* keyboard */
+    7, 5, 0x03, 3, 8, 0, 10,                    /* OUT interrupt: skipped */
+    7, 5, 0x84, 3, 8, 0, 10,
+    9, 4, 1, 1, 1, 3, 1, 2, 0,                  /* alternate setting 1: ignored */
+    7, 5, 0x85, 3, 8, 0, 10,
+    9, 4, 2, 0, 1, 3, 1, 2, 0,                  /* mouse */
+    7, 5, 0x86, 3, 4, 0, 1,
+};
+
+static void test_hid(void) {
+    HidIface h[HID_MAX_IFACES];
+    CHECK(hid_parse_config(k_kbd_config, sizeof(k_kbd_config), h, HID_MAX_IFACES) == 1);
+    CHECK(h[0].config == 1 && h[0].iface == 0 && h[0].protocol == HID_PROTO_KEYBOARD && h[0].ep == 0x81 &&
+          h[0].max_packet == 8 && h[0].interval == 7);
+    CHECK(hid_parse_config(k_combo_config, sizeof(k_combo_config), h, HID_MAX_IFACES) == 2);
+    CHECK(h[0].config == 2 && h[0].iface == 1 && h[0].protocol == HID_PROTO_KEYBOARD && h[0].ep == 0x84 &&
+          h[1].iface == 2 && h[1].protocol == HID_PROTO_MOUSE && h[1].ep == 0x86 && h[1].max_packet == 4 &&
+          h[1].interval == 1);
+    CHECK(hid_parse_config(k_combo_config, sizeof(k_combo_config), h, 1) == 1); /* room for one */
+    /* Malformed: wrong type, zero-length descriptor (would loop), a
+     * descriptor running past the end, a short interface. */
+    u8 bad[sizeof(k_combo_config)];
+    memcpy(bad, k_kbd_config, sizeof(k_kbd_config));
+    bad[1] = 1;
+    CHECK(hid_parse_config(bad, sizeof(k_kbd_config), h, 4) == -1);
+    memcpy(bad, k_kbd_config, sizeof(k_kbd_config));
+    bad[9] = 0;
+    CHECK(hid_parse_config(bad, sizeof(k_kbd_config), h, 4) == -1);
+    memcpy(bad, k_kbd_config, sizeof(k_kbd_config));
+    bad[27] = 40;
+    CHECK(hid_parse_config(bad, sizeof(k_kbd_config), h, 4) == -1);
+    memcpy(bad, k_kbd_config, sizeof(k_kbd_config));
+    bad[9] = 5;
+    CHECK(hid_parse_config(bad, sizeof(k_kbd_config), h, 4) == -1);
+    CHECK(hid_parse_config(k_kbd_config, 8, h, 4) == -1);
+    /* wTotalLength shorter than the buffer: the rest is ignored. */
+    CHECK(hid_parse_config(k_kbd_config, sizeof(k_kbd_config), h, 4) == 1);
+    memcpy(bad, k_kbd_config, sizeof(k_kbd_config));
+    bad[2] = 27; /* stops before the endpoint */
+    CHECK(hid_parse_config(bad, sizeof(k_kbd_config), h, 4) == 0);
+    /* Fuzz: random mutations never read outside the buffer (ASan) and
+     * never report an endpoint that is not interrupt IN. */
+    u32 rng = 99;
+    int ok = 1;
+    for (int iter = 0; iter < 20000; iter++) {
+        u32 len = sizeof(k_combo_config);
+        memcpy(bad, k_combo_config, len);
+        for (int m = 0; m < 1 + iter % 6; m++) {
+            rng = rng * 1103515245u + 12345u;
+            bad[(rng >> 8) % len] = (u8)(rng >> 20);
+        }
+        rng = rng * 1103515245u + 12345u;
+        u32 cut = (rng >> 8) % (len + 1);
+        int n = hid_parse_config(bad, cut, h, HID_MAX_IFACES);
+        for (int i = 0; i < n; i++) ok &= (h[i].ep & 0x80) && (h[i].ep & 15) && h[i].max_packet && h[i].max_packet < 2048;
+        ok &= n >= -1 && n <= HID_MAX_IFACES;
+    }
+    CHECK(ok);
+    /* Intervals: high speed is an exponent; full/low speed frames round down
+     * to a power of two microframes, at least 1 ms. */
+    CHECK(hid_xhci_interval(3, 4) == 3 && hid_xhci_interval(3, 1) == 0 && hid_xhci_interval(3, 0) == 0 &&
+          hid_xhci_interval(3, 40) == 15);
+    CHECK(hid_xhci_interval(1, 10) == 6 && hid_xhci_interval(1, 1) == 3 && hid_xhci_interval(2, 255) == 10 &&
+          hid_xhci_interval(1, 0) == 3 && hid_xhci_interval(1, 8) == 6);
+
+    /* Reports become input events. */
+    Process *p = start("m12-hid");
+    TweakKeyEvent *ev = (TweakKeyEvent *)ubuf(p, 4096);
+    TweakPointerEvent *pe = (TweakPointerEvent *)ubuf(p, 4096);
+    i64 k = SYS1(TWEAK_SYS_INPUT_OPEN, TWEAK_INPUT_KEYBOARD);
+    i64 m = SYS1(TWEAK_SYS_INPUT_OPEN, TWEAK_INPUT_POINTER);
+    while (SYS3(TWEAK_SYS_INPUT_READ, k, ev, 64) > 0) {
+    }
+    while (SYS3(TWEAK_SYS_INPUT_READ, m, pe, 64) > 0) {
+    }
+    HidKeyboard kb;
+    memset(&kb, 0, sizeof(kb));
+    u8 r1[8] = {0x02, 0, 0x04, 0, 0, 0, 0, 0};       /* left shift + a */
+    u8 r2[8] = {0x02, 0, 0x04, 0x05, 0, 0, 0, 0};    /* + b */
+    u8 r3[8] = {0x02, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01}; /* rollover: ignored */
+    u8 r4[8] = {0, 0, 0x05, 0, 0, 0, 0, 0};          /* shift and a up */
+    u8 r5[8] = {0};
+    hid_keyboard_report(&kb, r1, 8);
+    hid_keyboard_report(&kb, r2, 8);
+    hid_keyboard_report(&kb, r3, 8);
+    hid_keyboard_report(&kb, r4, 8);
+    hid_keyboard_report(&kb, r5, 4); /* short: ignored */
+    hid_keyboard_report(&kb, r5, 8);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 16) == 6);
+    CHECK(ev[0].usage == 0xE1 && ev[0].pressed && ev[1].usage == 0x04 && ev[1].pressed &&
+          ev[1].mods == TWEAK_MOD_SHIFT && ev[2].usage == 0x05 && ev[2].pressed && ev[3].usage == 0xE1 &&
+          !ev[3].pressed && ev[4].usage == 0x04 && !ev[4].pressed && ev[5].usage == 0x05 && !ev[5].pressed &&
+          ev[5].mods == 0);
+    u8 m1[4] = {0, 10, (u8)-20, 0};
+    u8 m2[4] = {1, 0, 0, 0};
+    u8 m3[3] = {0, (u8)-128, 127};
+    u8 m4[4] = {0x0C, 0, 0, (u8)-1}; /* middle + an unknown button, wheel toward the user */
+    hid_mouse_report(m1, 4);
+    hid_mouse_report(m2, 4);
+    hid_mouse_report(m3, 3);
+    hid_mouse_report(m4, 4);
+    hid_mouse_report(m4, 2); /* short: ignored */
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 4);
+    CHECK(pe[0].dx == 10 && pe[0].dy == -20 && pe[0].buttons == 0 && pe[1].buttons == TWEAK_BUTTON_LEFT &&
+          pe[2].dx == -128 && pe[2].dy == 127 && pe[2].buttons == 0 && pe[3].buttons == TWEAK_BUTTON_MIDDLE &&
+          pe[3].wheel == -1);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0 && SYS1(TWEAK_SYS_CLOSE, m) == 0);
+    reset_world("hid");
 }
 
 static void test_sys_display(void) {
@@ -777,6 +932,7 @@ int main(int argc, char **argv) {
     test_sys_spawn();
     test_sys_pipe();
     test_sys_input();
+    test_hid();
     test_sys_display();
     printf("M8 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;

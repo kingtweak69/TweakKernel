@@ -1,6 +1,7 @@
 #include "kernel/platform/pc/pci.h"
 
 #include "tweak/arch.h"
+#include "tweak/layout.h"
 
 #define CONFIG_ADDRESS 0xCF8u
 #define CONFIG_DATA 0xCFCu
@@ -58,6 +59,24 @@ u64 pci_bar_mem(const PciFunc *f, u32 bar) {
         base |= (u64)pci_read32(f->bus, f->dev, f->fn, (u8)(off + 4)) << 32;
     }
     return base;
+}
+
+static u64 g_mmio_next = TWEAK_MMIO_BASE;
+
+volatile u8 *pci_map_bar(const PciFunc *f, u32 bar, u32 pages) {
+    u64 phys = pci_bar_mem(f, bar);
+    if (!phys || (phys & 0xFFF) || pages == 0 ||
+        g_mmio_next + (u64)pages * TWEAK_PAGE_SIZE > TWEAK_MMIO_BASE + TWEAK_MMIO_SIZE) {
+        return 0;
+    }
+    u64 va = g_mmio_next;
+    for (u32 i = 0; i < pages; i++) {
+        if (arch_map_mmio(va + i * TWEAK_PAGE_SIZE, phys + i * TWEAK_PAGE_SIZE) != 0) {
+            return 0;
+        }
+    }
+    g_mmio_next += (u64)pages * TWEAK_PAGE_SIZE;
+    return (volatile u8 *)(uptr)va;
 }
 
 void pci_enable_dma(const PciFunc *f) {

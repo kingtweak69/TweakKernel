@@ -720,3 +720,25 @@ rollback to snapshot ID: done` when it falls back, and `tfs: volume N boot
 confirmed, trial ended`. In TweakOS Native the session shell confirms the
 boot once it is running with a keyboard.
 
+## M12 additive extension (still ABI 2)
+
+No new calls. `INPUT_OPEN` accepts device `1` (`TWEAK_INPUT_POINTER`): every
+mouse feeds one pointer queue, as every keyboard (PS/2 or USB) feeds the
+keyboard queue (device `0`). `INPUT_READ` on a pointer handle returns
+16-byte events. `ABI_INFO(2)` adds `POINTER (1<<29)`.
+
+```c
+typedef struct {
+    i32 dx, dy;      /* relative motion in device counts, x right, y down */
+    i16 wheel;       /* steps, positive away from the user */
+    u8 buttons;      /* held after this event: 1 left, 2 right, 4 middle */
+    u8 reserved;
+    u32 time;        /* tick of the newest motion in it */
+} TweakPointerEvent; /* 16 bytes */
+```
+
+Motion with unchanged buttons is merged into the newest unread event, so a
+slow reader gets the total movement and never loses a button change to
+motion. When the queue is full (256 events), new events are dropped, never
+the oldest. Other device numbers are NOENT.
+

@@ -74,7 +74,6 @@ typedef struct {
 #define MAX_CTRL 2
 static Nvme g_ctrl[MAX_CTRL];
 static u32 g_nctrl;
-static u64 g_mmio_next = TWEAK_MMIO_BASE;
 
 static u32 rd32(Nvme *c, u32 off) {
     return *(volatile u32 *)(c->regs + off);
@@ -229,22 +228,11 @@ static int start(const PciFunc *f) {
     }
     Nvme *c = &g_ctrl[g_nctrl];
     tweak_memset(c, 0, sizeof(*c));
-    u64 bar = pci_bar_mem(f, 0);
-    if (!bar || (bar & 0xFFF)) {
+    c->regs = pci_map_bar(f, 0, MMIO_PAGES);
+    if (!c->regs) {
         klog("nvme: %u:%u.%u no usable BAR0\n", f->bus, f->dev, f->fn);
         return -1;
     }
-    if (g_mmio_next + MMIO_PAGES * TWEAK_PAGE_SIZE > TWEAK_MMIO_BASE + TWEAK_MMIO_SIZE) {
-        return -1;
-    }
-    u64 va = g_mmio_next;
-    for (u32 i = 0; i < MMIO_PAGES; i++) {
-        if (arch_map_mmio(va + i * TWEAK_PAGE_SIZE, bar + i * TWEAK_PAGE_SIZE) != 0) {
-            return -1;
-        }
-    }
-    g_mmio_next += MMIO_PAGES * TWEAK_PAGE_SIZE;
-    c->regs = (volatile u8 *)(uptr)va;
     pci_enable_dma(f);
     u64 cap = rd64(c, REG_CAP);
     c->stride = 4u << ((cap >> 32) & 0xF);
@@ -332,7 +320,7 @@ static int start(const PciFunc *f) {
         return -1;
     }
     g_nctrl++;
-    klog("nvme: %s at %u:%u.%u bar=%p sectors=%u %s\n", c->dev.name, f->bus, f->dev, f->fn, (void *)bar,
+    klog("nvme: %s at %u:%u.%u bar=%p sectors=%u %s\n", c->dev.name, f->bus, f->dev, f->fn, (void *)pci_bar_mem(f, 0),
          (unsigned)nsze, ro ? "read-only" : "read-write");
     return 0;
 }

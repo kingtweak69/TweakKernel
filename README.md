@@ -11,6 +11,7 @@ It reads NVMe disks (GPT, read-only FAT12/16/32 with long names) and starts
 processes directly from Windows PE32+ executables on them: the kernel maps
 and relocates the image, sets up the Windows x64 entry state, and can hand
 the new process to a user-mode loader image that resolves its imports.
+It drives xHCI USB controllers for keyboards and mice (alongside PS/2).
 After its boot checks it starts TweakOS Native: a Rust `init` and a session
 shell on the framebuffer with the keyboard, built from `native/` on the
 `tweak-rt` runtime and loaded from disk as static ELF executables. The native

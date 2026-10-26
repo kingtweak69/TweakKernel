@@ -359,3 +359,28 @@ fallback guarded against deletion. The power-cut test adds arming a trial
 (eleven operation types). `tests/test_m9.c` (118 checks) covers the flag
 rules, the list flags and `FS_BOOT_CONFIRM`.
 
+## M12 acceptance
+
+The first QEMU boot (banner `TweakKernel 0.12.0-m12`) adds a USB keyboard
+and a USB mouse (`usb-kbd`, `usb-mouse`) to the xHCI controller the
+firmware boots from. Every command of that session is typed through the
+USB keyboard; later boots have no USB input devices and type through PS/2.
+
+| Evidence | What it shows |
+|---|---|
+| `xhci: 0:2.0 ports=8 slots=16 ...` | The controller was taken from the firmware, reset and started |
+| `usb: port 1 super-speed 46f4:0001, not a boot keyboard or mouse` | The boot USB stick is enumerated and left alone |
+| `usb: port N ... keyboard ep 81 ...`, `usb: port N ... mouse ep 81 ...`, `usb: devices=3 keyboards=1 mice=1` | Both HID devices were addressed, configured in boot protocol and opened |
+| `usb: port N first keyboard report`, and no `ps2: first key` in that boot | The session's keys came over USB |
+| `mouse` in tsh, then monitor `mouse_move 30 -12`, left click, `mouse_move 5 5`, right click, then a key: `mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0` | Mouse motion and buttons reach a program exactly |
+| second boot: `usb: devices=1 keyboards=0 mice=0`, `ps2: first key` | Without USB input, PS/2 still works |
+
+Host evidence: `tests/test_m8.c` (441 checks, also under sanitizers) adds
+the pointer queue through the syscalls (merging, saturation, overflow,
+faults) and the HID layer: QEMU's keyboard descriptor and a keyboard and
+mouse combo with a non-HID interface, an OUT endpoint and an alternate
+setting; malformed descriptors (wrong type, zero length, overrun, short
+interface, truncated); 20,000 mutated descriptors; interval conversion; and
+keyboard and mouse reports, including rollover and short reports, read back
+as events.
+

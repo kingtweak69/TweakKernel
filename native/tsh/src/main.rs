@@ -19,9 +19,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use tweak_rt::display::Framebuffer;
 use tweak_rt::handle::wait_any;
-use tweak_rt::input::{Key, Keyboard, translate};
+use tweak_rt::input::{Key, Keyboard, Mouse, translate};
 use tweak_rt::process::{Child, Command, IMAGE_IMPORTS, IMAGE_TLS, Image};
-use tweak_rt::sys::KeyEvent;
+use tweak_rt::sys::{KeyEvent, PointerEvent};
 use tweak_rt::{fs, log, pipe};
 
 mod font {
@@ -471,6 +471,8 @@ impl Shell {
             .line("                  snapshots of the root (or volume N) and rolling back");
         self.con
             .line("  snap trial <n> [boots] | trial off | confirm   boot trial with fallback <n>");
+        self.con
+            .line("  mouse           show mouse motion and clicks until a key is pressed");
         self.con.line("  uptime  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -563,6 +565,61 @@ impl Shell {
         if let Err(e) = r {
             self.error(name.unwrap_or("snap"), e);
         }
+    }
+
+    /// Totals mouse motion, wheel and clicks until a key is pressed (or 20 s).
+    fn mouse(&mut self) {
+        let m = match Mouse::open() {
+            Ok(m) => m,
+            Err(e) => return self.error("mouse", e),
+        };
+        let Some(kh) = self.kbd.as_ref().map(|k| k.handle()) else {
+            return self.con.line("mouse: no keyboard to end it with");
+        };
+        self.con
+            .line("move the mouse and click; press a key to finish (20 s at most)");
+        let (mut x, mut y, mut wheel) = (0i64, 0i64, 0i64);
+        let mut clicks = [0u32; 3];
+        let mut held = 0u8;
+        let end = tweak_rt::time::ticks() + 20 * tweak_rt::time::HZ;
+        let mut ev = [PointerEvent::default(); 32];
+        let mut kev = [KeyEvent::default(); 16];
+        loop {
+            let now = tweak_rt::time::ticks();
+            if now >= end || !matches!(wait_any(&[m.handle(), kh], Some(end - now)), Ok(Some(_))) {
+                break;
+            }
+            let n = m.poll(&mut ev).unwrap_or(0);
+            for e in &ev[..n] {
+                x += e.dx as i64;
+                y += e.dy as i64;
+                wheel += e.wheel as i64;
+                let down = e.buttons & !held;
+                for (b, c) in clicks.iter_mut().enumerate() {
+                    if down & (1 << b) != 0 {
+                        *c += 1;
+                    }
+                }
+                held = e.buttons;
+            }
+            let k = self
+                .kbd
+                .as_ref()
+                .map_or(0, |k| k.poll(&mut kev).unwrap_or(0));
+            if kev[..k].iter().any(|e| translate(e).is_some()) {
+                break;
+            }
+        }
+        out!(
+            &mut self.con,
+            "mouse: moved {:+},{:+}  wheel {:+}  clicks: left {} right {} middle {}\n",
+            x,
+            y,
+            wheel,
+            clicks[0],
+            clicks[1],
+            clicks[2]
+        );
     }
 
     fn exec(&mut self, line: &str) -> bool {
@@ -710,6 +767,7 @@ impl Shell {
                 None => self.con.line("usage: stat <path>"),
             },
             "snap" | "snapshot" => self.snap(rest),
+            "mouse" => self.mouse(),
             "uptime" => {
                 let t = tweak_rt::time::ticks();
                 out!(

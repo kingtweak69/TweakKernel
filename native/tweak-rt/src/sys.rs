@@ -245,4 +245,25 @@ const _: () = assert!(core::mem::size_of::<DirEntry>() == 272);
 const _: () = assert!(core::mem::size_of::<VolumeInfo>() == 64);
 const _: () = assert!(core::mem::size_of::<ImageInfo>() == 64);
 const _: () = assert!(core::mem::size_of::<KeyEvent>() == 8);
+
+pub const INPUT_KEYBOARD: u64 = 0;
+pub const INPUT_POINTER: u64 = 1;
+pub const BUTTON_LEFT: u8 = 1;
+pub const BUTTON_RIGHT: u8 = 2;
+pub const BUTTON_MIDDLE: u8 = 4;
+
+/// INPUT_READ on a pointer handle: relative motion (x right, y down),
+/// wheel steps and the buttons held after the event.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PointerEvent {
+    pub dx: i32,
+    pub dy: i32,
+    pub wheel: i16,
+    pub buttons: u8,
+    pub reserved: u8,
+    pub time: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<PointerEvent>() == 16);
 const _: () = assert!(core::mem::size_of::<DisplayInfo>() == 32);

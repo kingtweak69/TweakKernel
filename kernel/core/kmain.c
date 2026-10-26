@@ -7,6 +7,7 @@
 #include "tweak/pmm.h"
 #include "tweak/task.h"
 #include "tweak/timer.h"
+#include "kernel/drivers/xhci.h"
 #include "tweak/process.h"
 #include "tweak/uefi_mem.h"
 #include "tweak/version.h"
@@ -171,6 +172,10 @@ void kmain(TweakHandoff *handoff) {
     input_init();
     if (ps2_init() != 0) {
         klog("ps2: no controller\n");
+    }
+    /* M12: USB keyboards and mice, polled from the timer tick. */
+    if (xhci_init()) {
+        timer_set_hook(xhci_poll);
     }
     display_init(&handoff->fb);
     process_enter();

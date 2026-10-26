@@ -185,6 +185,7 @@
 #define TWEAK_FEATURE_FS_WRITE (1u << 26) /* M9: writable volumes (TweakFS) */
 #define TWEAK_FEATURE_FS_SNAPSHOT (1u << 27) /* M10: FS_SNAPSHOT_* */
 #define TWEAK_FEATURE_BOOT_TRIAL (1u << 28)  /* M11: ROLLBACK_TRIAL, FS_BOOT_CONFIRM */
+#define TWEAK_FEATURE_POINTER (1u << 29)     /* M12: INPUT_OPEN(TWEAK_INPUT_POINTER) */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -485,6 +486,26 @@ typedef struct {
     u32 time;   /* tick of the event */
 } TweakKeyEvent;
 _Static_assert(sizeof(TweakKeyEvent) == 8, "TweakKeyEvent v1 is 8 bytes");
+
+/* INPUT_OPEN devices. */
+#define TWEAK_INPUT_KEYBOARD 0u
+#define TWEAK_INPUT_POINTER 1u /* M12: mice (USB HID) */
+
+/* Pointer events (INPUT_READ on a pointer handle), 16 bytes: relative
+ * motion in device counts (x right, y down), wheel steps (positive = away
+ * from the user) and the buttons held after this event. */
+#define TWEAK_BUTTON_LEFT 1u
+#define TWEAK_BUTTON_RIGHT 2u
+#define TWEAK_BUTTON_MIDDLE 4u
+typedef struct {
+    i32 dx;
+    i32 dy;
+    i16 wheel;
+    u8 buttons;
+    u8 reserved;
+    u32 time;   /* tick of the newest motion merged into it */
+} TweakPointerEvent;
+_Static_assert(sizeof(TweakPointerEvent) == 16, "TweakPointerEvent v1 is 16 bytes");
 
 /* DISPLAY_INFO, 32 bytes. format: 1 = a u32 pixel is 0x00RRGGBB,
  * 2 = it is 0x00BBGGRR. */

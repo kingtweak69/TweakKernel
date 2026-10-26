@@ -1,9 +1,11 @@
-//! The keyboard: HID usage events from the kernel, and a US layout.
+//! The keyboard (HID usage events from the kernel, and a US layout) and the
+//! mouse (relative motion and buttons). USB and PS/2 keyboards feed the same
+//! queue; so do all USB mice.
 
 use crate::Result;
 use crate::error::check;
 use crate::handle::{Handle, wait};
-use crate::sys::{self, KeyEvent};
+use crate::sys::{self, KeyEvent, PointerEvent};
 
 pub const MOD_SHIFT: u8 = 1;
 pub const MOD_CTRL: u8 = 2;
@@ -16,7 +18,7 @@ pub struct Keyboard {
 
 impl Keyboard {
     pub fn open() -> Result<Keyboard> {
-        let h = check(unsafe { sys::call(sys::INPUT_OPEN, 0, 0, 0) })?;
+        let h = check(unsafe { sys::call(sys::INPUT_OPEN, sys::INPUT_KEYBOARD, 0, 0) })?;
         Ok(Keyboard {
             h: unsafe { Handle::from_raw(h) },
         })
@@ -51,6 +53,41 @@ impl Keyboard {
             }
             wait(self.h.raw(), None)?;
         }
+    }
+}
+
+/// The mouse: pointer events from every mouse attached.
+pub struct Mouse {
+    h: Handle,
+}
+
+impl Mouse {
+    pub fn open() -> Result<Mouse> {
+        let h = check(unsafe { sys::call(sys::INPUT_OPEN, sys::INPUT_POINTER, 0, 0) })?;
+        Ok(Mouse {
+            h: unsafe { Handle::from_raw(h) },
+        })
+    }
+
+    pub fn handle(&self) -> i64 {
+        self.h.raw()
+    }
+
+    /// Events available now (possibly none). Motion with unchanged buttons
+    /// arrives merged.
+    pub fn poll(&self, out: &mut [PointerEvent]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let n = check(unsafe {
+            sys::call(
+                sys::INPUT_READ,
+                self.h.raw() as u64,
+                out.as_mut_ptr() as u64,
+                out.len() as u64,
+            )
+        })?;
+        Ok(n as usize)
     }
 }
 
