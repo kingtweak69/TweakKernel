@@ -1103,7 +1103,15 @@ were the causes, all things QEMU hides:
   On wide screens they draw larger glyphs (the kernel ×2 from 1600 pixels
   and ×3 from 2400; `tsh` ×2 from 2400).
 
-A QEMU check for the last three: 2560×1600, no serial port at all
+- **SYSRET on AMD.** STAR[63:48] held 0x28 (RPL 0). Intel ORs RPL 3 into
+  the SS and CS that SYSRET loads, but AMD loads STAR + 8 and STAR + 16 as
+  computed. So on the AMD laptop, user mode ran with SS = 0x30 after every
+  system call. The first timer interrupt then saved that selector, and the
+  `iretq` back to the process faulted: `#GP(0x30)` in `isr_common`, right
+  after the first system calls. STAR now holds 0x2B. QEMU behaves like
+  Intel and could not show this.
+
+A QEMU check for the console, serial and allocation fixes: 2560×1600, no serial port at all
 (`-serial none`), the TweakOS stick and a foreign NVMe drive. It boots to
 the session and the drive is unchanged.
 
