@@ -559,7 +559,7 @@ impl Shell {
             .line("  snap trial <n> [boots] | trial off | confirm   boot trial with fallback <n>");
         self.con
             .line("  mouse           show mouse motion and clicks until a key is pressed");
-        self.con.line("  uptime  clear  help  exit");
+        self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
     }
@@ -863,6 +863,22 @@ impl Shell {
                     t % tweak_rt::time::HZ
                 );
             }
+            "date" => match tweak_rt::time::wall_ns() {
+                Some(ns) => {
+                    let (y, mo, d, h, mi, s) = tweak_rt::time::utc(ns / 1_000_000_000);
+                    out!(
+                        &mut self.con,
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n",
+                        y,
+                        mo,
+                        d,
+                        h,
+                        mi,
+                        s
+                    );
+                }
+                None => self.con.line("date: no clock was readable at boot"),
+            },
             "clear" => self.con.clear(),
             "exit" => return false,
             "run" => match rest.first() {

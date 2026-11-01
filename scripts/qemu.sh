@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.14.0-m14" \
+    "TweakKernel 0.15.0-m15" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -209,6 +209,7 @@ for needle in \
     "init: pipe ok" \
     "init: tsh --stdio ok" \
     "init: session program 2:/TweakOS/System/tsh []" \
+    "init: wall clock 20" \
     "init: self-test ok" \
     "init: session started" \
     "tsh: display " \
@@ -435,7 +436,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.14.0-m14" \
+    "TweakKernel 0.15.0-m15" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -545,5 +546,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 60 "$LOG4" >&2 || true
     exit 1
 fi
-echo "M14 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+echo "M15 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

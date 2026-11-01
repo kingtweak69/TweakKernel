@@ -1011,3 +1011,13 @@ shell has to work inside a terminal instead of owning the screen:
   a program in the system directory or a path, then arguments) instead of
   `tsh`, and its self-test runs `tsh --stdio` over pipes.
 
+
+## M15: wall-clock time
+
+Version `0.15.0-m15`. The kernel already read the RTC at boot for TweakFS
+timestamps (`clock_now`, in seconds). M15 makes that reading available to
+programs, in nanoseconds, through `CLOCK_WALL` (97). C libraries on TweakOS
+Native (TweakWin's tlibc) need it for `CLOCK_REALTIME` and `time()`, and
+Windows programs need it for `GetSystemTime`. tweak-rt has
+`time::wall_ns()` and `time::utc()`. tsh has `date`, and init logs the time
+at start.

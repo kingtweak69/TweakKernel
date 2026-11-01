@@ -121,7 +121,8 @@
 #define TWEAK_SYS_FS_SNAPSHOT_ROLLBACK 95u
 /* M11: boot trials (still ABI 2). */
 #define TWEAK_SYS_FS_BOOT_CONFIRM 96u
-#define TWEAK_SYS_COUNT 97u
+#define TWEAK_SYS_CLOCK_WALL 97u /* M15: wall-clock nanoseconds since the Unix epoch */
+#define TWEAK_SYS_COUNT 98u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -186,6 +187,7 @@
 #define TWEAK_FEATURE_FS_SNAPSHOT (1u << 27) /* M10: FS_SNAPSHOT_* */
 #define TWEAK_FEATURE_BOOT_TRIAL (1u << 28)  /* M11: ROLLBACK_TRIAL, FS_BOOT_CONFIRM */
 #define TWEAK_FEATURE_POINTER (1u << 29)     /* M12: INPUT_OPEN(TWEAK_INPUT_POINTER) */
+#define TWEAK_FEATURE_WALL_CLOCK (1u << 30)  /* M15: CLOCK_WALL */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102

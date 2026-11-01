@@ -145,6 +145,21 @@ fn main() -> i32 {
             v.bytes >> 20
         );
     }
+    match tweak_rt::time::wall_ns() {
+        Some(ns) => {
+            let (y, mo, d, h, mi, s) = tweak_rt::time::utc(ns / 1_000_000_000);
+            log!(
+                "init: wall clock {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                y,
+                mo,
+                d,
+                h,
+                mi,
+                s
+            );
+        }
+        None => log!("init: wall clock unknown"),
+    }
     if !self_test() {
         log!("init: self-test FAILED");
         return 1;

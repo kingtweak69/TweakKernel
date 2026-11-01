@@ -9,6 +9,7 @@
 #include "kernel/platform/pc/rtc.h"
 #include "tweak/accept.h"
 #include "tweak/arch.h"
+#include "tweak/clock.h"
 #include "tweak/heap.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -306,6 +307,17 @@ static void test_syscalls(void) {
     CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, ROOT, 0, 0, 0, 0, 0) == -TWEAK_ERR_NOENT);
     CHECK(sys6(TWEAK_SYS_FS_SNAPSHOT_DELETE, 0, 1, 0, 0, 0, 0) == -TWEAK_ERR_PERM);
     CHECK(tfs_fsck(v->tfs, &c) == 0 && c.snapshots == 0);
+
+    /* M15: the wall clock, from the boot RTC reading plus elapsed ticks. */
+    clock_set_boot(0);
+    CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
+    clock_set_boot(1761436800ULL);
+    CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL));
+    sim_ticks += 250;
+    CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL + 2500000000ULL));
+    CHECK(clock_now() == 1761436802ULL);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 98);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 2, 0, 0, 0, 0, 0) & TWEAK_FEATURE_WALL_CLOCK);
 
     /* A failing device: the error is reported and the volume goes read-only. */
     g_ram.fail_writes = 1;

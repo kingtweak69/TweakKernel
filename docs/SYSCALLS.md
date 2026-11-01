@@ -742,3 +742,16 @@ slow reader gets the total movement and never loses a button change to
 motion. When the queue is full (256 events), new events are dropped, never
 the oldest. Other device numbers are NOENT.
 
+
+## M15 additive extension (still ABI 2)
+
+Call 97 is appended. `ABI_INFO(1)` returns 98 and `ABI_INFO(2)` adds
+`WALL_CLOCK (1<<30)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 97 | `CLOCK_WALL` | — | wall-clock nanoseconds since 1970-01-01 UTC; STATE when no clock was readable at boot |
+
+The value is the RTC reading taken at boot plus elapsed ticks, so it has
+tick resolution (10 ms). It moves forward with the tick and is never set
+from user mode. `TICKS` remains the monotonic clock.

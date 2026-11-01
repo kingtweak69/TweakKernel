@@ -418,3 +418,12 @@ the session shell the way a terminal (TweakShell) hosts it.
 TweakShell's own run on TweakKernel (its `targets/tweakkernel`) sets
 `TweakOS/Config/session` to start TweakShell, which starts `tsh --stdio`.
 
+
+## M15 acceptance
+
+Banner `TweakKernel 0.15.0-m15`.
+
+| Evidence | What it shows |
+|---|---|
+| `init: wall clock 20YY-MM-DD HH:MM:SS UTC` on every boot | `CLOCK_WALL` (97) returns the RTC time from boot plus elapsed ticks, and tweak-rt turns it into a UTC date |
+| M9 host tests: `CLOCK_WALL` is STATE before a clock is set, the exact boot time after it, plus 2.5 s after 250 ticks; `ABI_INFO` reports 98 calls and `WALL_CLOCK` | the call and its feature bit |
