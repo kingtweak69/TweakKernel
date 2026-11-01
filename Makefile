@@ -57,6 +57,8 @@ KERNEL_SRCS := \
 	kernel/core/input.c \
 	kernel/core/hid.c \
 	kernel/core/usbstor.c \
+	kernel/core/ventoy.c \
+	kernel/core/vtoydev.c \
 	kernel/core/display.c \
 	kernel/core/native.c \
 	kernel/core/tfs.c \
@@ -81,7 +83,7 @@ KERNEL_SRCS := \
 	kernel/arch/x86_64/fpustate.c
 
 KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S kernel/arch/x86_64/syscall.S
-BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c \
+BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c kernel/core/ventoy.c \
 	kernel/core/string.c kernel/core/compiler_rt.c kernel/platform/uefi/memmap.c
 
 KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
@@ -266,7 +268,7 @@ test: test-m3
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -297,7 +299,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -317,7 +319,7 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \

@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.16.0-m16" \
+    "TweakKernel 0.16.3-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -438,7 +438,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.16.0-m16" \
+    "TweakKernel 0.16.3-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -568,7 +568,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.16.0-m16 is running on this machine." \
+    "TweakKernel 0.16.3-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
@@ -652,11 +652,85 @@ if [ "$(sha256sum "$FOREIGN" | cut -d' ' -f1)" != "$before" ]; then
     echo "a USB root boot changed the machine's own drive" >&2
     fail=1
 fi
-rm -f "$FOREIGN" "$STICK"
+rm -f "$STICK"
 if [ "$fail" -ne 0 ]; then
     tail -n 40 "$LOG6" >&2 || true
     tail -n 20 "$LOG7" >&2 || true
     exit 1
 fi
-echo "M16 acceptance passed (seven boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png build/usbroot.png)"
+
+# Boots 8 and 9: Ventoy, simulated (scripts/mkventoy.py). Ventoy cannot run
+# here, so its handover is stood in for: the loader reads the same
+# VentoyOsParam block and location data from EFI/TWEAK/VTOYTEST.BIN (boot
+# 8, normal mode: the image lies in three fragments on a second "Ventoy"
+# stick and is read and written in place), or the image itself from
+# EFI/TWEAK/VTOYRAM.IMG (boot 9, memdisk mode: a copy in memory).
+LOG8="$BUILD/serial-ventoy.log"
+LOG9="$BUILD/serial-ventoyram.log"
+VBOOT="$BUILD/run-vtoy-boot.img"
+VDISK="$BUILD/run-vtoy-disk.img"
+python3 "$ROOT/scripts/mkventoy.py" "$BUILD/BOOTX64.EFI" "$BUILD/kernel.elf" "$BUILD/tweakos-usb.img" "$VBOOT" "$VDISK"
+SAVED_IMG="$IMG"
+SAVED_RUNDATA="$RUNDATA"
+IMG="$VBOOT"
+RUNDATA="$FOREIGN"
+USB_INPUT="-drive id=vdisk,if=none,format=raw,file=$VDISK -device usb-storage,bus=xhci.0,port=3,drive=vdisk -device usb-kbd,bus=xhci.0,port=2"
+boot "$LOG8" ventoy
+RC8="$DRIVE_RC"
+TWEAK_ROOT_MIB=32 python3 "$ROOT/scripts/mkusb.py" "$BUILD/BOOTX64.EFI" "$BUILD/kernel.elf" "$BUILD/run-small.img" \
+    "TweakOS/System/init=$BUILD/native/init" "TweakOS/System/tsh=$BUILD/native/tsh" "TweakOS/System/hello=$BUILD/native/hello"
+python3 "$ROOT/scripts/mkventoy.py" --ram "$BUILD/BOOTX64.EFI" "$BUILD/kernel.elf" "$BUILD/run-small.img" "$VBOOT"
+USB_INPUT="-device usb-kbd,bus=xhci.0,port=2"
+boot "$LOG9" ventoyram
+RC9="$DRIVE_RC"
+USB_INPUT=""
+IMG="$SAVED_IMG"
+RUNDATA="$SAVED_RUNDATA"
+for needle in \
+    "tweakboot: Ventoy image /TweakOS/tweakos-usb.img" \
+    "ventoy: /TweakOS/tweakos-usb.img on usb1 as vtoy0, 225 MiB in 3 regions" \
+    "vtoy0 part 2 tweakfs label=TWEAKOS" \
+    "tsh| TweakOS Native from Ventoy ok"
+do
+    if ! grep -qF "$needle" "$LOG8"; then
+        echo "missing serial marker (Ventoy boot): $needle" >&2
+        fail=1
+    fi
+done
+for needle in \
+    "tweakboot: Ventoy memdisk test image (VTOYRAM.IMG)" \
+    "ventoy: memdisk mode, the image is a copy in memory" \
+    "vtoyram part 2 tweakfs label=TWEAKOS" \
+    "tsh| TweakOS Native from Ventoy memdisk ok"
+do
+    if ! grep -qF "$needle" "$LOG9"; then
+        echo "missing serial marker (Ventoy memdisk boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:\|FAIL" "$LOG8" "$LOG9"; then
+    echo "a Ventoy boot panicked or failed a self-test" >&2
+    fail=1
+fi
+if [ "$RC8" -ne 0 ] || [ "$RC9" -ne 0 ]; then
+    echo "Ventoy boots: the session script failed (drive $RC8, $RC9)" >&2
+    fail=1
+fi
+python3 "$ROOT/scripts/mkventoy.py" --extract "$VDISK" "$BUILD/run-vtoy-image.img"
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$BUILD/run-vtoy-image.img" --offset 67584 >/dev/null ||
+    [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$BUILD/run-vtoy-image.img" --offset 67584 Users/me/note.txt)" != "written through ventoy" ]; then
+    echo "the image inside the Ventoy stick does not hold what the session wrote" >&2
+    fail=1
+fi
+if [ "$(sha256sum "$FOREIGN" | cut -d' ' -f1)" != "$before" ]; then
+    echo "a Ventoy boot changed the machine's own drive" >&2
+    fail=1
+fi
+rm -f "$FOREIGN" "$VBOOT" "$VDISK" "$BUILD/run-vtoy-image.img" "$BUILD/run-small.img"
+if [ "$fail" -ne 0 ]; then
+    tail -n 30 "$LOG8" >&2 || true
+    tail -n 30 "$LOG9" >&2 || true
+    exit 1
+fi
+echo "M16 acceptance passed (nine boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png build/usbroot.png)"
 exit 0

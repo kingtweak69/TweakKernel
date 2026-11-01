@@ -26,17 +26,33 @@ start. Your disks were only read, never written. ...
 
 ### Ventoy
 
-Ventoy can boot either image's kernel. It cannot give the kernel the
-TweakOS root inside `tweakos-usb.img`, so a Ventoy boot always ends at the
-summary above.
+Put `tweakos-usb.img` (uncompressed) on the Ventoy stick like any other
+image. TweakKernel 0.16.3 and later find their root inside it:
 
-Ventoy presents an `.img` file as a disk only while the firmware runs.
-Once TweakKernel takes over, it sees the Ventoy stick as it really is: an
-exFAT partition holding files. The TweakFS root is a file on that
-partition, not a partition the kernel can mount.
+- **Normal mode** (just press Enter). Ventoy leaves a note for the booted
+  system: which disk the image is on, and where each run of the image's
+  sectors lies on that disk. That note is the UEFI variable
+  `VentoyOsParam`, the same one Linux ISOs use. The loader passes it on,
+  and the kernel finds the Ventoy stick (Ventoy's disk GUID at offset 0x180
+  of its first sector). It then serves the image as a disk of its own,
+  `vtoy0`. Reads and writes go to the image file in place, so what you save
+  stays on the stick. The file never changes size or position, so Ventoy's
+  own partition is not disturbed.
+- **Memdisk mode** (`Ctrl+D` in Ventoy's menu, or `F1` on some versions).
+  Ventoy copies the whole image into memory (variable `VentoyRamDisk`), and
+  the kernel runs from that copy (`vtoyram`). This works when normal mode
+  doesn't, but **changes are lost at power-off**, and the screen says so.
 
-For the TweakOS shell, write `tweakos-usb.img` to a stick of its own (see
-below).
+The loader prints which it found: `tweakboot: Ventoy image …` or
+`tweakboot: booted by Ventoy in memdisk mode`.
+
+If Ventoy's normal mode says "No bootfile found for UEFI", use memdisk mode
+for now. That message comes from Ventoy, before TweakKernel runs.
+
+In QEMU, `make qemu` simulates both modes (`scripts/mkventoy.py`). It
+splits the image into three out-of-order fragments on a pretend Ventoy
+stick, and hands the loader the same parameter block through a test file.
+Ventoy itself does not run there.
 
 **Your drives are not written.** The kernel writes only to TweakFS
 volumes, which on a PC means the stick's own root. FAT, NTFS and every other partition are opened read-only or not

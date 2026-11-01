@@ -19,7 +19,9 @@ import tweakfs  # noqa: E402
 
 SECTOR = 512
 ESP_LBA, ESP_SECTORS = 2048, 65536          # 32 MiB FAT16
-ROOT_LBA, ROOT_MIB = 2048 + 65536, 192      # TweakFS root
+import os  # noqa: E402
+ROOT_LBA = 2048 + 65536
+ROOT_MIB = int(os.environ.get("TWEAK_ROOT_MIB", "192"))  # TweakFS root (smaller for tests)
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 
 

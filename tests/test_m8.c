@@ -24,6 +24,7 @@
 #include "tweak/heap.h"
 #include "tweak/hid.h"
 #include "tweak/usbstor.h"
+#include "tweak/ventoy.h"
 #include "tweak/input.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -863,6 +864,66 @@ static void test_usbstor(void) {
     CHECK(scsi_sense_key(dsense, 8) == 2);
 }
 
+
+/* Ventoy: VentoyOsParam and the image location data, as Ventoy lays them
+ * out (packed), and the image-to-disk sector mapping. */
+static void put32le(u8 *p, u32 v) {
+    for (int i = 0; i < 4; i++) p[i] = (u8)(v >> (8 * i));
+}
+static void put64le(u8 *p, u64 v) {
+    for (int i = 0; i < 8; i++) p[i] = (u8)(v >> (8 * i));
+}
+
+static void test_ventoy(void) {
+    static const u8 guid[16] = VTOY_GUID_BYTES;
+    u8 param[512];
+    memset(param, 0, sizeof(param));
+    memcpy(param, guid, 16);
+    for (int i = 0; i < 16; i++) param[17 + i] = (u8)(0xA0 + i);
+    put64le(param + 33, 64ull << 30);
+    memcpy(param + 45, "/TweakOS/tweakos-usb.img", 24);
+    put64le(param + 429, 225ull << 20);
+    u8 sum = 0;
+    for (int i = 0; i < 512; i++) sum = (u8)(sum + param[i]);
+    param[16] = (u8)(0x100 - sum);
+    u8 loc[28 + 3 * 16];
+    memcpy(loc, guid, 16);
+    put32le(loc + 16, 2048);
+    put32le(loc + 20, 512);
+    put32le(loc + 24, 3);
+    /* image sectors 0-9 at disk 1000, 10-19 at disk 5000, 20-29 at disk 100 */
+    const u32 starts[3] = {0, 10, 20};
+    const u64 disk[3] = {1000, 5000, 100};
+    for (int i = 0; i < 3; i++) {
+        put32le(loc + 28 + 16 * i, 10);
+        put32le(loc + 28 + 16 * i + 4, starts[i]);
+        put64le(loc + 28 + 16 * i + 8, disk[i]);
+    }
+    TweakVentoy v;
+    const VtoyRegion *r = 0;
+    CHECK(vtoy_parse(param, 512, loc, sizeof(loc), &v, &r) == 0 && v.present == VTOY_MODE_DISK);
+    CHECK(v.region_count == 3 && v.image_sector_size == 2048 && v.disk_sector_size == 512);
+    CHECK(v.image_size == (225ull << 20) && v.disk_size == (64ull << 30) && v.disk_guid[0] == 0xA0 && v.disk_guid[15] == 0xAF);
+    CHECK(strcmp(v.image_path, "/TweakOS/tweakos-usb.img") == 0);
+    /* byte 0 -> disk 1000; image sector 1 (2048 B) = 4 disk sectors on */
+    CHECK(vtoy_disk_sector(&v, r, 0) == 1000 && vtoy_disk_sector(&v, r, 512) == 1001 && vtoy_disk_sector(&v, r, 2048) == 1004);
+    CHECK(vtoy_disk_sector(&v, r, 10ull * 2048) == 5000 && vtoy_disk_sector(&v, r, 29ull * 2048 + 1536) == 100 + 9 * 4 + 3);
+    CHECK(vtoy_disk_sector(&v, r, 30ull * 2048) == ~0ull);
+    /* refused: wrong checksum, wrong GUID, missing or bad location data */
+    param[100] ^= 1;
+    CHECK(vtoy_parse(param, 512, loc, sizeof(loc), &v, &r) == -2);
+    param[100] ^= 1;
+    param[0] ^= 1;
+    CHECK(vtoy_parse(param, 512, loc, sizeof(loc), &v, &r) == -1);
+    param[0] ^= 1;
+    CHECK(vtoy_parse(param, 512, 0, 0, &v, &r) == -3);
+    put32le(loc + 24, 4); /* more regions than the data holds */
+    CHECK(vtoy_parse(param, 512, loc, sizeof(loc), &v, &r) == -4);
+    put32le(loc + 24, 3);
+    put32le(loc + 20, 4096);
+    CHECK(vtoy_parse(param, 512, loc, sizeof(loc), &v, &r) == -4);
+}
+
 static void test_hid(void) {
     HidIface h[HID_MAX_IFACES];
     CHECK(hid_parse_config(k_kbd_config, sizeof(k_kbd_config), h, HID_MAX_IFACES) == 1);
@@ -1060,6 +1121,7 @@ int main(int argc, char **argv) {
     test_hid();
     test_hub();
     test_usbstor();
+    test_ventoy();
     test_sys_display();
     printf("M8 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;

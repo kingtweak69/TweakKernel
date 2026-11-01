@@ -847,7 +847,12 @@ static int scsi(UsbDisk *u, const u8 *cdb, u8 cdb_len, int in, u32 len, int smal
         if (key != 2 && key != 6) { /* not NOT READY or UNIT ATTENTION: a real failure */
             return 1;
         }
-        delay_ticks(10);
+        /* Interrupts are off here, so the tick does not advance: wait by
+         * spinning (a few milliseconds), draining events meanwhile. */
+        for (u32 i = 0; i < 200000; i++) {
+            drain_events();
+            arch_pause();
+        }
     }
     return 1;
 }

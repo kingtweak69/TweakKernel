@@ -1115,3 +1115,29 @@ A QEMU check for the console, serial and allocation fixes: 2560×1600, no serial
 (`-serial none`), the TweakOS stick and a foreign NVMe drive. It boots to
 the session and the drive is unchanged.
 
+### Booting through Ventoy (0.16.3)
+
+Ventoy boots an image file on its own exFAT/NTFS partition, and the
+firmware-level disk it emulates is gone once the kernel runs. To keep the
+TweakFS root reachable:
+
+- **Loader** (`probe_ventoy`): reads Ventoy's `VentoyOsParam` UEFI variable
+  (normal mode). The loader checks its GUID and checksum and copies the
+  image location data (runs of image sectors and where they lie on the
+  Ventoy disk) into the handoff (`TweakHandoff.vtoy`, boot protocol v2). In
+  memdisk mode it reads `VentoyRamDisk` (address and size of the in-memory
+  copy) and reserves that range.
+- **Kernel** (`kernel/core/vtoydev.c`): after the USB disks are registered
+  and before the volume scan, it finds the Ventoy disk (Ventoy's GUID at
+  0x180 of sector 0) and registers `vtoy0`. That device maps each image
+  sector through the run list and coalesces contiguous runs into single
+  reads and writes. In memdisk mode it maps the copy into its own kernel
+  window (`TWEAK_RAMDISK_BASE`, PML4[260]) and registers `vtoyram`.
+- **Parsing** (`kernel/core/ventoy.c`): shared by the loader and the kernel,
+  with host tests in M8.
+
+Found along the way: a USB stick that answers its first command with UNIT
+ATTENTION, which is normal, used to hang the storage setup. The retry
+waited for timer ticks with interrupts off. It now spins a bounded time
+instead.
+

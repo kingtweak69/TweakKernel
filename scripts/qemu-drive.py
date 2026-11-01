@@ -141,6 +141,21 @@ USBROOT2 = [
     ("echo TweakOS from USB again", "tsh| TweakOS from USB again"),
 ]
 
+# Ventoy (simulated): the root is inside an image file, read and written in
+# place on the "Ventoy stick" (normal mode), or a copy in memory (memdisk).
+VENTOY = [
+    ("vols", ["tweakfs  TWEAKOS", "rw  (root)"]),
+    ("mkdir /Users/me", None),
+    ("echo written through ventoy > /Users/me/note.txt", None),
+    ("cat /Users/me/note.txt", "tsh| written through ventoy"),
+    ("echo TweakOS Native from Ventoy ok", "tsh| TweakOS Native from Ventoy ok"),
+]
+VENTOYRAM = [
+    ("echo hello from memory > /Users/x.txt", None),
+    ("cat /Users/x.txt", "tsh| hello from memory"),
+    ("echo TweakOS Native from Ventoy memdisk ok", "tsh| TweakOS Native from Ventoy memdisk ok"),
+]
+
 # (log line that means the boot is as far as it gets, commands)
 SCRIPTS = {
     "session": ("tsh: ready", None),
@@ -151,6 +166,8 @@ SCRIPTS = {
     "laptop": ("Hold the power button to turn off.", []),
     "usbroot": ("tsh: ready", USBROOT),
     "usbroot2": ("tsh: ready", USBROOT2),
+    "ventoy": ("tsh: ready", VENTOY),
+    "ventoyram": ("tsh: ready", VENTOYRAM),
 }
 
 KEYS = {

@@ -23,6 +23,10 @@
  * half. */
 #define TWEAK_FBWIN_BASE 0xFFFF818000000000ULL
 #define TWEAK_FBWIN_SIZE (1ULL << 30)
+/* Ventoy memdisk window (PML4[260]): the in-memory copy of the image Ventoy
+ * booted, wherever it is. */
+#define TWEAK_RAMDISK_BASE 0xFFFF820000000000ULL
+#define TWEAK_RAMDISK_SIZE (4ULL << 30)
 #define TWEAK_IDENT_LIMIT (4ULL << 30)
 #define TWEAK_PMM_MAX_PHYS (4ULL << 30)
 

@@ -2,6 +2,7 @@
 
 #include "tweak/layout.h"
 #include "tweak/version.h"
+#include "tweak/ventoy.h"
 
 /* Little-endian bytes of the magic are the ASCII string "TWKBOOT1". */
 #define TWEAK_HANDOFF_MAGIC 0x31544F4F424B5754ULL
@@ -91,4 +92,5 @@ typedef struct {
     PhysRegion mem[TWEAK_MAX_MEM_REGIONS];
     PhysReserve reserve[TWEAK_MAX_RESERVES];
     LoadedSegment segments[TWEAK_MAX_SEGMENTS];
+    TweakVentoy vtoy; /* v2: booted by Ventoy from an image file */
 } TweakHandoff;

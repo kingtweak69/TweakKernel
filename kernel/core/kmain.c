@@ -10,6 +10,7 @@
 #include "kernel/drivers/xhci.h"
 #include "tweak/process.h"
 #include "tweak/uefi_mem.h"
+#include "tweak/ventoy.h"
 #include "tweak/version.h"
 #include "tweak/vmm.h"
 #include "kernel/core/fbcon.h"
@@ -189,6 +190,8 @@ void kmain(TweakHandoff *handoff) {
         xhci_settle(500);
         usb_disks = xhci_storage_start(); /* M16: USB sticks are disks too */
     }
+    /* Booted by Ventoy from an image file: that image is a disk too. */
+    ventoy_attach(&handoff->vtoy);
     /* Volumes: NVMe disks first, then USB ones, so numbering of the
      * machine's own disks does not depend on what is plugged in. */
     u32 vols = 0;

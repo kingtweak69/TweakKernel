@@ -11,7 +11,7 @@
  * caller's syscall. SMP needs a per-device lock (or per-CPU queues). */
 
 #define BLK_SECTOR 512u
-#define BLK_MAX_DEVICES 4u
+#define BLK_MAX_DEVICES 8u
 
 typedef struct BlockDev {
     char name[16];

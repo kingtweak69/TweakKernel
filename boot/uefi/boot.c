@@ -1,6 +1,7 @@
 #include "efi.h"
 
 #include "tweak/bootinfo.h"
+#include "tweak/ventoy.h"
 #include "tweak/elf.h"
 #include "tweak/layout.h"
 #include "tweak/string.h"
@@ -136,7 +137,15 @@ static const EFI_GUID g_sfsp_guid = {0x964E5B22, 0x6459, 0x11d2, {0x8E, 0x39, 0x
 static const EFI_GUID g_gop_guid = {0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
 static const EFI_GUID g_acpi20_guid = {0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}};
 
+/* Reads a file from the loader's own volume; 0 when it is missing (or
+ * `must` is set and it fails, which stops the boot). */
+static void *read_file(CHAR16 *path, UINT64 max, int must, UINTN *size_out);
+
 static void *read_kernel(UINTN *size_out) {
+    return read_file(u"\\EFI\\TWEAK\\KERNEL.ELF", 16ULL << 20, 1, size_out);
+}
+
+static void *read_file(CHAR16 *path, UINT64 max, int must, UINTN *size_out) {
     EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
     EFI_STATUS st = g_bs->HandleProtocol(g_image, (EFI_GUID *)&g_loaded_guid, (void **)&loaded);
     if (EFI_ERROR(st) || loaded == 0 || loaded->DeviceHandle == 0) {
@@ -153,9 +162,12 @@ static void *read_kernel(UINTN *size_out) {
         fail("open volume");
     }
     EFI_FILE_PROTOCOL *file = 0;
-    CHAR16 path[] = u"\\EFI\\TWEAK\\KERNEL.ELF";
     st = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(st) || file == 0) {
+        if (!must) {
+            root->Close(root);
+            return 0;
+        }
         fail("open \\\\EFI\\\\TWEAK\\\\KERNEL.ELF");
     }
     st = file->SetPosition(file, 0xFFFFFFFFFFFFFFFFULL);
@@ -164,7 +176,12 @@ static void *read_kernel(UINTN *size_out) {
     }
     UINT64 size = 0;
     st = file->GetPosition(file, &size);
-    if (EFI_ERROR(st) || size < 64 || size > (16ULL << 20)) {
+    if (EFI_ERROR(st) || size < 64 || size > max) {
+        if (!must) {
+            file->Close(file);
+            root->Close(root);
+            return 0;
+        }
         fail("kernel size");
     }
     st = file->SetPosition(file, 0);
@@ -330,6 +347,96 @@ static void exit_boot_services(TweakHandoff *h, void *map, UINTN map_bytes) {
     fail("ExitBootServices");
 }
 
+/* ---- Ventoy: the image file this boot came from (see tweak/ventoy.h) ---- */
+static const EFI_GUID g_vtoy_guid = {0x77772020, 0x2e77, 0x6576, {0x6e, 0x74, 0x6f, 0x79, 0x2e, 0x6e, 0x65, 0x74}};
+
+static UINT64 le64(const UINT8 *p) {
+    UINT64 v = 0;
+    for (int i = 7; i >= 0; i--) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+/* Reads VentoyOsParam (Ventoy's normal mode). Without it, a test copy may
+ * sit next to the kernel: \EFI\TWEAK\VTOYTEST.BIN, the 512-byte block
+ * followed by the location data (make qemu uses this; Ventoy never writes
+ * that file). */
+static void probe_ventoy(TweakHandoff *h) {
+    UINT8 param[VTOY_OS_PARAM_SIZE];
+    UINTN size = sizeof(param);
+    UINT32 attr = 0;
+    const UINT8 *loc = 0;
+    UINT32 loc_len = 0;
+    EFI_RUNTIME_SERVICES *rt = g_st->RuntimeServices;
+    EFI_STATUS st = rt && rt->GetVariable ? rt->GetVariable(u"VentoyOsParam", (EFI_GUID *)&g_vtoy_guid, &attr,
+                                                             &size, param)
+                                          : 1;
+    if (EFI_ERROR(st) && rt && rt->GetVariable) {
+        /* Memdisk mode: Ventoy copied the whole image into memory. */
+        UINT64 ram[2] = {0, 0}; /* PhyAddr, DiskSize */
+        UINTN rsize = sizeof(ram);
+        UINT8 *test = 0;
+        UINTN tsize = 0;
+        EFI_STATUS rs = rt->GetVariable(u"VentoyRamDisk", (EFI_GUID *)&g_vtoy_guid, &attr, &rsize, ram);
+        if (EFI_ERROR(rs) || rsize < sizeof(ram)) {
+            test = read_file(u"\\EFI\\TWEAK\\VTOYRAM.IMG", 512u << 20, 0, &tsize);
+            ram[0] = (UINT64)(UINTN)test;
+            ram[1] = tsize;
+        }
+        if (ram[0] && ram[1] >= (1u << 20) && (ram[0] & 4095) == 0) {
+            if (add_reserve(h, ram[0], (ram[1] + 4095) & ~4095ULL, TWEAK_RESERVE_HANDOFF) == 0) {
+                h->vtoy.present = VTOY_MODE_RAM;
+                h->vtoy.ram_phys = ram[0];
+                h->vtoy.ram_size = ram[1];
+                h->vtoy.image_size = ram[1];
+                blog(test ? "tweakboot: Ventoy memdisk test image (VTOYRAM.IMG)\n"
+                          : "tweakboot: booted by Ventoy in memdisk mode\n");
+                return;
+            }
+        }
+    }
+    if (!EFI_ERROR(st) && size >= VTOY_OS_PARAM_SIZE) {
+        UINT64 addr = le64(param + 437);
+        UINT32 len = (UINT32)le64(param + 445);
+        if (addr && addr < (1ULL << 46) && len <= (1u << 20)) {
+            loc = (const UINT8 *)(UINTN)addr;
+            loc_len = len;
+        }
+        blog("tweakboot: booted by Ventoy\n");
+    } else {
+        UINTN tsize = 0;
+        UINT8 *test = read_file(u"\\EFI\\TWEAK\\VTOYTEST.BIN", 1u << 20, 0, &tsize);
+        if (!test || tsize < VTOY_OS_PARAM_SIZE) {
+            return;
+        }
+        tweak_memcpy(param, test, VTOY_OS_PARAM_SIZE);
+        loc = test + VTOY_OS_PARAM_SIZE;
+        loc_len = (UINT32)(tsize - VTOY_OS_PARAM_SIZE);
+        blog("tweakboot: Ventoy test parameters (VTOYTEST.BIN)\n");
+    }
+    TweakVentoy v;
+    const VtoyRegion *regions = 0;
+    int rc = vtoy_parse(param, VTOY_OS_PARAM_SIZE, loc, loc_len, &v, &regions);
+    if (rc != 0) {
+        blog("tweakboot: Ventoy parameters not usable (memdisk mode?)\n");
+        return;
+    }
+    UINTN bytes = v.region_count * sizeof(VtoyRegion);
+    UINTN pages = (bytes + 4095) / 4096;
+    void *copy = alloc_pages(pages, EfiLoaderData);
+    if (!copy || add_reserve(h, (UINT64)(UINTN)copy, pages * 4096, TWEAK_RESERVE_HANDOFF) != 0) {
+        blog("tweakboot: Ventoy region list: no memory\n");
+        return;
+    }
+    tweak_memcpy(copy, regions, bytes);
+    v.regions_phys = (UINT64)(UINTN)copy;
+    h->vtoy = v;
+    blog("tweakboot: Ventoy image ");
+    blog(v.image_path);
+    blog("\n");
+}
+
 static void load_cr3(UINT64 pml4) {
     __asm__ volatile("mov %0, %%cr3" ::"r"(pml4) : "memory");
 }
@@ -429,6 +536,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *system) {
     if (add_reserve(handoff, (UINT64)(UINTN)map, 16 * 4096, TWEAK_RESERVE_HANDOFF) != 0) {
         fail("reserve memory map");
     }
+    probe_ventoy(handoff);
     blog("tweakboot: exiting boot services\n");
     exit_boot_services(handoff, map, 16 * 4096);
     blog("tweakboot: jump\n");
