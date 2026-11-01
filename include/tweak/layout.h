@@ -17,6 +17,12 @@
  * the first user address space copies the kernel half. */
 #define TWEAK_MMIO_BASE 0xFFFF810000000000ULL
 #define TWEAK_MMIO_SIZE (1ULL << 30)
+/* Framebuffer window (PML4[259]): the firmware's framebuffer, wherever it
+ * is in physical memory (laptops put it far above 4 GiB, past the HHDM).
+ * Mapped at boot, before the first user address space copies the kernel
+ * half. */
+#define TWEAK_FBWIN_BASE 0xFFFF818000000000ULL
+#define TWEAK_FBWIN_SIZE (1ULL << 30)
 #define TWEAK_IDENT_LIMIT (4ULL << 30)
 #define TWEAK_PMM_MAX_PHYS (4ULL << 30)
 

@@ -16,6 +16,7 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use tweak_rt::display::Framebuffer;
 use tweak_rt::handle::wait_any;
@@ -47,6 +48,15 @@ struct Console {
     fb: Option<Framebuffer>,
     cols: u32,
     rows: u32,
+    /// Cell size in pixels: CELL_W x CELL_H times `scale` (2 on very wide
+    /// screens, so the text stays readable).
+    cw: u32,
+    chh: u32,
+    scale: u32,
+    /// What is on screen, cell by cell (character, colour): scrolling
+    /// redraws from here and never reads the framebuffer, which is very
+    /// slow on real hardware.
+    cells: Vec<(u8, u32)>,
     cx: u32,
     cy: u32,
     fg: u32,
@@ -62,14 +72,23 @@ struct Console {
 
 impl Console {
     fn new(fb: Option<Framebuffer>, out: i64) -> Console {
+        let scale = match &fb {
+            Some(f) if f.width >= 2400 => 2,
+            _ => 1,
+        };
+        let (cw, chh) = (CELL_W * scale, CELL_H * scale);
         let (cols, rows) = fb
             .as_ref()
-            .map(|f| (f.width / CELL_W, f.height / CELL_H))
+            .map(|f| (f.width / cw, f.height / chh))
             .unwrap_or((80, 25));
         let mut c = Console {
             fb,
             cols,
             rows,
+            cw,
+            chh,
+            scale,
+            cells: vec![(b' ', FG); (cols * rows) as usize],
             cx: 0,
             cy: 0,
             fg: FG,
@@ -105,21 +124,36 @@ impl Console {
         if let Some(fb) = &self.fb {
             fb.fill(0, 0, fb.width, fb.height, fb.color(BG));
         }
+        for c in self.cells.iter_mut() {
+            *c = (b' ', FG);
+        }
         self.cx = 0;
         self.cy = 0;
+    }
+
+    fn set_cell(&mut self, col: u32, row: u32, ch: u8, fg: u32) {
+        if col < self.cols && row < self.rows {
+            self.cells[(row * self.cols + col) as usize] = (ch, fg);
+        }
+        self.glyph(col, row, ch, fg, self.bg);
     }
 
     fn glyph(&self, col: u32, row: u32, ch: u8, fg: u32, bg: u32) {
         let Some(fb) = &self.fb else { return };
         let g = &font::FONT[(ch & 0x7F) as usize];
         let (fg, bg) = (fb.color(fg), fb.color(bg));
-        let x0 = col * CELL_W;
-        let y0 = row * CELL_H;
+        let s = self.scale;
+        let x0 = col * self.cw;
+        let y0 = row * self.chh;
         for (gy, bits) in g.iter().enumerate() {
-            for dy in 0..2u32 {
-                let y = y0 + gy as u32 * 2 + dy;
-                for gx in 0..8u32 {
-                    fb.put(x0 + gx, y, if bits & (1 << gx) != 0 { fg } else { bg });
+            for dy in 0..2 * s {
+                let y = y0 + gy as u32 * 2 * s + dy;
+                for gx in 0..8 * s {
+                    fb.put(
+                        x0 + gx,
+                        y,
+                        if bits & (1 << (gx / s)) != 0 { fg } else { bg },
+                    );
                 }
             }
         }
@@ -141,17 +175,23 @@ impl Console {
         self.cx = 0;
         self.cy += 1;
         if self.cy >= self.rows {
-            if let Some(fb) = &self.fb {
-                fb.copy_rows(0, CELL_H, (self.rows - 1) * CELL_H);
-                fb.fill(
-                    0,
-                    (self.rows - 1) * CELL_H,
-                    fb.width,
-                    CELL_H,
-                    fb.color(self.bg),
-                );
+            /* Up by half a screen, redrawn from `cells`: one redraw per
+             * rows/2 lines, and no reads from video memory. */
+            let keep = self.rows / 2;
+            let drop = (self.rows - keep) as usize;
+            let cols = self.cols as usize;
+            self.cells.copy_within(drop * cols.., 0);
+            let n = self.cells.len();
+            for c in self.cells[keep as usize * cols..n].iter_mut() {
+                *c = (b' ', FG);
             }
-            self.cy = self.rows - 1;
+            for row in 0..self.rows {
+                for col in 0..self.cols {
+                    let (ch, fg) = self.cells[(row * self.cols + col) as usize];
+                    self.glyph(col, row, ch, fg, self.bg);
+                }
+            }
+            self.cy = keep;
         }
     }
 
@@ -179,7 +219,7 @@ impl Console {
                 } else {
                     b'?'
                 };
-                self.glyph(self.cx, self.cy, b, self.fg, self.bg);
+                self.set_cell(self.cx, self.cy, b, self.fg);
                 self.mirror.push(b as char);
                 self.cx += 1;
                 if self.cx >= self.cols {
@@ -228,7 +268,7 @@ impl Console {
         }
         if self.cx > 0 {
             self.cx -= 1;
-            self.glyph(self.cx, self.cy, b' ', self.fg, self.bg);
+            self.set_cell(self.cx, self.cy, b' ', self.fg);
             self.mirror.pop();
         }
     }

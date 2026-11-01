@@ -304,7 +304,8 @@ def main() -> int:
         # console (no session: the laptop boot) 0xE6C36A on black.
         fgc, bgc = (b"\xe6\xc3\x6a", b"\x00\x00\x00") if which == "laptop" else (b"\xe6\xe1\xd6", b"\x14\x16\x1a")
         fg = sum(1 for i in range(0, len(pix), 3) if pix[i:i + 3] == fgc)
-        bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] == bgc) * 7
+        bgs = (bgc, b"\x10\x11\x0e") if which == "laptop" else (bgc,)  # kernel console: black, or its own after a redraw
+        bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] in bgs) * 7
         print(f"drive: screenshot {w}x{h}: {fg} text pixels, ~{bg} background pixels")
         if fg < 2000 or bg < (w * h) // 2:
             print("drive: the screen does not show the console", file=sys.stderr)

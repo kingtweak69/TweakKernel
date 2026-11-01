@@ -16,12 +16,23 @@ _start:
     rep stosb
     movq %r12, %rdi
 
-    /* 'K' on COM1 proves the kernel entry ran before C. */
+    /* 'K' on COM1 proves the kernel entry ran before C. Laptops usually
+     * have no COM1, and an absent port can read "never ready": wait a
+     * bounded time, and not at all when the line status reads all ones
+     * (nothing there). */
     movw $0x3FD, %dx
+    movl $100000, %ecx
 1:
     inb %dx, %al
+    cmpb $0xFF, %al
+    je 3f
     testb $0x20, %al
-    jz 1b
+    jnz 4f
+    pause
+    decl %ecx
+    jnz 1b
+    jmp 3f
+4:
     movw $0x3F8, %dx
     movb $'K', %al
     outb %al, %dx
@@ -29,6 +40,7 @@ _start:
     outb %al, %dx
     movb $'\n', %al
     outb %al, %dx
+3:
     movw $0xE9, %dx
     movb $'K', %al
     outb %al, %dx

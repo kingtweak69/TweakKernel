@@ -147,7 +147,7 @@ $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) linker/kernel.ld
 	$(LD) -nostdlib -static -z max-page-size=0x1000 -T $(ROOT)/linker/kernel.ld -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/boot/%.o: %.c
+$(BUILD)/boot/%.o: %.c $(wildcard $(ROOT)/include/tweak/*.h) $(wildcard $(ROOT)/boot/uefi/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(BOOT_CFLAGS) -c $< -o $@
 

@@ -87,7 +87,9 @@ static void print_handoff(const TweakHandoff *h) {
 
 void kmain(TweakHandoff *handoff) {
     FbInfo fb = {0};
-    if (handoff && handoff->fb.base != 0 && handoff->fb.base < TWEAK_IDENT_LIMIT) {
+    /* The loader identity-maps the framebuffer wherever it is (also above
+     * 4 GiB), so the console can draw from the first line. */
+    if (handoff && handoff->fb.base != 0) {
         fb = handoff->fb;
     }
     console_init(handoff ? &fb : 0);
@@ -120,6 +122,13 @@ void kmain(TweakHandoff *handoff) {
         panic("vmm self-test failed");
     }
     klog("vmm: self-test ok hhdm=%p\n", (void *)TWEAK_HHDM_BASE);
+    if (fbcon_ready()) {
+        if (fbcon_map_window(TWEAK_FBWIN_BASE, TWEAK_FBWIN_SIZE) == 0) {
+            klog("fb: window %p -> phys %p\n", (void *)TWEAK_FBWIN_BASE, (void *)handoff->fb.base);
+        } else {
+            klog("fb: does not fit the framebuffer window\n");
+        }
+    }
 
     if (heap_grow(4 * TWEAK_PAGE_SIZE) != 0) {
         panic("heap backing failed");

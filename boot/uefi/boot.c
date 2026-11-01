@@ -21,7 +21,20 @@ static UINT8 inb(UINT16 port) {
     return value;
 }
 
+/* Most laptops have no COM1. An absent port can read back "never ready",
+ * so it is detected once (scratch register) and then left alone. */
+static int g_serial;
+
 static void serial_init(void) {
+    outb(0x3F8 + 7, 0xA5);
+    if (inb(0x3F8 + 7) != 0xA5) {
+        return;
+    }
+    outb(0x3F8 + 7, 0x5A);
+    if (inb(0x3F8 + 7) != 0x5A) {
+        return;
+    }
+    g_serial = 1;
     outb(0x3F8 + 1, 0x00);
     outb(0x3F8 + 3, 0x80);
     outb(0x3F8 + 0, 0x03);
@@ -32,10 +45,12 @@ static void serial_init(void) {
 }
 
 static void serial_putc(char c) {
-    for (UINT32 i = 0; i < 100000 && (inb(0x3F8 + 5) & 0x20) == 0; i++) {
+    if (g_serial) {
+        for (UINT32 i = 0; i < 100000 && (inb(0x3F8 + 5) & 0x20) == 0; i++) {
+        }
+        outb(0x3F8, (UINT8)c);
     }
-    outb(0x3F8, (UINT8)c);
-    outb(0xE9, (UINT8)c);
+    outb(0xE9, (UINT8)c); /* QEMU's debug console; ignored elsewhere */
 }
 
 static void serial_write(const char *s) {
@@ -95,9 +110,12 @@ static void hex64(UINT64 value) {
     blog(out);
 }
 
+/* Below 4 GiB: the kernel reaches the handoff, the page tables and the
+ * memory map through its identity map and HHDM, which cover 4 GiB. Laptop
+ * firmware hands out high memory when it is free to. */
 static void *alloc_pages(UINTN pages, UINT32 type) {
-    EFI_PHYSICAL_ADDRESS addr = 0;
-    EFI_STATUS st = g_bs->AllocatePages(AllocateAnyPages, type, pages, &addr);
+    EFI_PHYSICAL_ADDRESS addr = 0xFFFFFFFFULL;
+    EFI_STATUS st = g_bs->AllocatePages(AllocateMaxAddress, type, pages, &addr);
     if (EFI_ERROR(st) || addr == 0) {
         return 0;
     }

@@ -1072,3 +1072,38 @@ are only read.
   A stick pulled out while mounted fails its I/O, and TweakFS then goes
   read-only.
 
+### First boot on a real laptop
+
+The first real-hardware boot (an AMD laptop) stopped right after the
+loader's "exiting boot services": the kernel never drew anything. These
+were the causes, all things QEMU hides:
+
+- **The framebuffer was at 504 GiB.** The kernel used the framebuffer only
+  below 4 GiB, and later reached it through the HHDM, which also covers
+  4 GiB. The early console now uses it wherever the loader identity-mapped
+  it. Right after the kernel's page tables are set up, the framebuffer is
+  mapped into its own kernel window (`TWEAK_FBWIN_BASE`, PML4[259]) and
+  drawn through that.
+- **The kernel's first instruction waited for COM1 forever.** Laptops have
+  no serial port, and an absent port can read "never ready". The wait in
+  `boot.S` is now bounded (and skipped when the port reads all ones). The
+  loader and the kernel's UART driver detect the port once (scratch
+  register) and leave it alone if it is absent, instead of spending 100,000
+  reads on every character.
+- **The loader could allocate above 4 GiB.** Its page tables, handoff and
+  memory map are now allocated below 4 GiB (`AllocateMaxAddress`), where
+  the kernel can reach them.
+- **The loader was stale.** Its objects did not depend on any header, so
+  it kept announcing an old version (and would have kept an old handoff
+  layout). It now rebuilds when the headers change.
+- **Consoles read video memory.** Both the kernel console and `tsh`
+  scrolled by copying the framebuffer onto itself, and reads from video
+  memory are very slow on real hardware. Both now keep the text themselves
+  and scroll by half a screen, redrawing from that copy with writes only.
+  On wide screens they draw larger glyphs (the kernel ×2 from 1600 pixels
+  and ×3 from 2400; `tsh` ×2 from 2400).
+
+A QEMU check for the last three: 2560×1600, no serial port at all
+(`-serial none`), the TweakOS stick and a foreign NVMe drive. It boots to
+the session and the drive is unchanged.
+
