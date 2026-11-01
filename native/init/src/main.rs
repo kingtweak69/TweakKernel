@@ -3,7 +3,9 @@
 //! TweakKernel starts it from `TweakOS/System/init` once the boot checks
 //! pass. It proves the native process model end to end (spawn with
 //! arguments and environment, a stdout pipe, the exit code), then starts
-//! the session shell and restarts it if it exits.
+//! the session program and restarts it if it exits. The session program is
+//! `tsh` unless `TweakOS/Config/session` names another one (first line:
+//! a program in the system directory, or a path, then arguments).
 
 #![no_std]
 #![no_main]
@@ -68,6 +70,64 @@ fn self_test() -> bool {
     ok
 }
 
+/// The session shell's terminal mode: `tsh --stdio` with a scripted stdin,
+/// as TweakShell runs it. Its output must hold the command's result.
+fn stdio_test() -> bool {
+    let (in_rd, in_wr) = match pipe::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            log!("init: pipe failed: {}", e);
+            return false;
+        }
+    };
+    let (out_rd, out_wr) = match pipe::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            log!("init: pipe failed: {}", e);
+            return false;
+        }
+    };
+    let path = alloc::format!("{}tsh", system_dir());
+    let root_env = alloc::format!("TWEAKOS_ROOT={}", tweak_rt::fs::root_volume());
+    let child = Command::new(&path)
+        .arg("--stdio")
+        .env("TWEAKOS=native")
+        .env(&root_env)
+        .handle(0, in_rd.0.raw())
+        .handle(1, out_wr.0.raw())
+        .handle(2, out_wr.0.raw())
+        .spawn();
+    drop(in_rd);
+    drop(out_wr);
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            log!("init: spawn tsh --stdio failed: {}", e);
+            return false;
+        }
+    };
+    let script = b"echo terminal mode works\r\nexit\r\n";
+    if pipe::write_all_raw(in_wr.0.raw(), script).is_err() {
+        return false;
+    }
+    drop(in_wr);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 512];
+    while let Ok(n) = out_rd.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&out);
+    let status = child.wait();
+    let ok = matches!(status, Ok(s) if s.reason == 1 && s.code == 0)
+        && text.contains("terminal mode works\r\n")
+        && text.contains("\x1b[38;2;");
+    log!("init: tsh --stdio {}", if ok { "ok" } else { "FAILED" });
+    ok
+}
+
 fn main() -> i32 {
     let args: Vec<&str> = tweak_rt::start::args().collect();
     log!(
@@ -89,13 +149,28 @@ fn main() -> i32 {
         log!("init: self-test FAILED");
         return 1;
     }
+    if !stdio_test() {
+        log!("init: self-test FAILED");
+        return 1;
+    }
     log!("init: self-test ok");
-    let shell = alloc::format!("{}tsh", system_dir());
+    let config = alloc::format!("{}:/TweakOS/Config/session", tweak_rt::fs::root_volume());
+    let setting = tweak_rt::fs::read_to_string(&config).unwrap_or_default();
+    let mut words = setting.lines().next().unwrap_or("").split_whitespace();
+    let program = words.next().unwrap_or("tsh");
+    let session_args: Vec<&str> = words.collect();
+    let shell = if program.contains(':') || program.starts_with('/') {
+        String::from(program)
+    } else {
+        alloc::format!("{}{}", system_dir(), program)
+    };
+    log!("init: session program {} {:?}", shell, session_args);
     let root = tweak_rt::fs::root_volume();
     let root_env = alloc::format!("TWEAKOS_ROOT={}", root);
     let home = alloc::format!("HOME={}:/Users", root);
     for attempt in 1..=3 {
         match Command::new(&shell)
+            .args(&session_args)
             .env("TWEAKOS=native")
             .env(&root_env)
             .env(&home)

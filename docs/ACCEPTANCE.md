@@ -346,7 +346,7 @@ the session shell with a text file.
 | Boot | Evidence | What it shows |
 |---|---|---|
 | 2 | `snap trial good` → `trial armed`, `snap` shows `trial fallback: 1 more unconfirmed boot allowed`; afterwards `tweakfs.py snaps` shows `(trial fallback, 1 boots left)` | A trial is recorded on disk |
-| 3 | `vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back`, `init: cannot start ...tsh`, `init: no session, idling`, and no `boot confirmed` | The broken boot is counted and never confirmed |
+| 3 | `vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back`, `init: spawn tsh --stdio failed`, `init: self-test FAILED` (since M14 init's self-test starts the session shell), and no `boot confirmed` | The broken boot is counted and never confirmed |
 | 4 | `vol: 2 unconfirmed trial, rollback to snapshot 3: done`, then `init: session started`, `tsh: ready` | The kernel fell back while mounting and the system works again |
 | 4 | `snap trial good 2`, `snap confirm` (`tfs: volume 2 boot confirmed, trial ended`), `snap confirm` again (`no trial to confirm`) | Confirming ends a trial |
 | after | `tweakfs.py check` passes; `TweakOS/System/tsh` is an ELF file again; no trial or rollback pending | |
@@ -404,4 +404,17 @@ QEMU's hub configuration descriptor, hub descriptors (valid, USB 3 type,
 0 and 16 ports, short), port speeds from `wPortStatus`, route strings at
 every tier including too deep and bad port numbers, and the release of
 held keys when a keyboard disappears.
+
+## M14 acceptance
+
+Banner `TweakKernel 0.14.0-m14`. Every boot's init self-test now also runs
+the session shell the way a terminal (TweakShell) hosts it.
+
+| Evidence | What it shows |
+|---|---|
+| `tsh-stdio: ready`, `tsh-stdio\| 2:/> echo terminal mode works`, `tsh-stdio\| terminal mode works`, `init: tsh --stdio ok` | `tsh --stdio` read a scripted stdin pipe, echoed and ran the command, wrote its output with ANSI color sequences to the stdout pipe, and exited 0 on `exit` |
+| `init: session program 2:/TweakOS/System/tsh []` | init read its session setting (none on this disk, so `tsh`) |
+
+TweakShell's own run on TweakKernel (its `targets/tweakkernel`) sets
+`TweakOS/Config/session` to start TweakShell, which starts `tsh --stdio`.
 

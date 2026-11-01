@@ -11,7 +11,8 @@ usage: qemu-drive.py MONITOR_SOCKET SERIAL_LOG OUT_DIR TIMEOUT_SECONDS [SCRIPT]
 SCRIPT names the boot of the same disk: `session` (the first, default),
 `reboot` (after the session scheduled a rollback; it starts a boot trial and
 breaks the shell), `broken` (the trial boot that cannot start a session) and
-`recovered` (the boot that falls back).
+`recovered` (the boot that falls back). The broken boot ends when init's
+self-test cannot start the session shell.
 Exit status 0 when every step passed.
 """
 
@@ -121,7 +122,7 @@ RECOVERED = [
 SCRIPTS = {
     "session": ("tsh: ready", None),
     "reboot": ("tsh: ready", REBOOT),
-    "broken": ("init: no session, idling", []),
+    "broken": ("init: self-test FAILED", []),
     "recovered": ("tsh: ready", RECOVERED),
 }
 

@@ -995,3 +995,19 @@ first, and returns their pages. Boot-time devices go through the same path:
 to drain before init starts. A control endpoint halted by a refused
 optional request is reset and moved past it.
 
+## M14: a terminal-hosted session
+
+Version `0.14.0-m14`. For TweakShell to run on TweakKernel, the session
+shell has to work inside a terminal instead of owning the screen:
+
+- `tsh --stdio` reads bytes from its inherited stdin pipe and writes UTF-8
+  text with ANSI sequences (true colour, backspace, clear) to its stdout
+  pipe. There is no terminal driver, so line editing and echo stay in tsh:
+  Enter is CR or CRLF, DEL/BS erase, 0x03 interrupts the running program
+  (bytes typed while it runs are kept), 0x04 on an empty line ends the
+  session, escape sequences are skipped. Its log mirror is tagged
+  `tsh-stdio|`.
+- init starts the program named in `TweakOS/Config/session` (first line:
+  a program in the system directory or a path, then arguments) instead of
+  `tsh`, and its self-test runs `tsh --stdio` over pipes.
+

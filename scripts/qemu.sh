@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.13.0-m13" \
+    "TweakKernel 0.14.0-m14" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -207,6 +207,8 @@ for needle in \
     "init: hello| hello from native TweakOS" \
     "init: hello|   argv[1] = world" \
     "init: pipe ok" \
+    "init: tsh --stdio ok" \
+    "init: session program 2:/TweakOS/System/tsh []" \
     "init: self-test ok" \
     "init: session started" \
     "tsh: display " \
@@ -433,7 +435,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.13.0-m13" \
+    "TweakKernel 0.14.0-m14" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -489,8 +491,8 @@ rm -f "$LOG3" "$LOG4"
 boot "$LOG3" broken
 for needle in \
     "vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back" \
-    "init: cannot start" \
-    "init: no session, idling"
+    "init: spawn tsh --stdio failed" \
+    "init: self-test FAILED"
 do
     if ! grep -qF "$needle" "$LOG3"; then
         echo "missing serial marker (trial boot): $needle" >&2
@@ -543,5 +545,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 60 "$LOG4" >&2 || true
     exit 1
 fi
-echo "M13 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+echo "M14 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0

@@ -54,10 +54,14 @@ struct Console {
     mirror: String,
     /// While set, output goes here instead of the screen (`>` and `>>`).
     capture: Option<String>,
+    /// `--stdio`: the stdout pipe handle (text with ANSI sequences, for a
+    /// terminal such as TweakShell) instead of the framebuffer; 0 = none.
+    out: i64,
+    obuf: Vec<u8>,
 }
 
 impl Console {
-    fn new(fb: Option<Framebuffer>) -> Console {
+    fn new(fb: Option<Framebuffer>, out: i64) -> Console {
         let (cols, rows) = fb
             .as_ref()
             .map(|f| (f.width / CELL_W, f.height / CELL_H))
@@ -72,12 +76,32 @@ impl Console {
             bg: BG,
             mirror: String::new(),
             capture: None,
+            out,
+            obuf: Vec::new(),
         };
         c.clear();
         c
     }
 
+    /// Sends buffered terminal output (`--stdio`).
+    fn flush(&mut self) {
+        if self.out != 0 && !self.obuf.is_empty() {
+            let _ = pipe::write_all_raw(self.out, &self.obuf);
+            self.obuf.clear();
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.obuf.extend_from_slice(bytes);
+        if self.obuf.len() >= 1024 {
+            self.flush();
+        }
+    }
+
     fn clear(&mut self) {
+        if self.out != 0 {
+            self.emit(b"\x1b[2J\x1b[H");
+        }
         if let Some(fb) = &self.fb {
             fb.fill(0, 0, fb.width, fb.height, fb.color(BG));
         }
@@ -103,7 +127,17 @@ impl Console {
 
     fn newline(&mut self) {
         let line = core::mem::take(&mut self.mirror);
-        log!("tsh| {}", line);
+        /* the debug log mirrors the session; a terminal-hosted tsh is tagged
+         * apart from the console one */
+        if self.out != 0 {
+            log!("tsh-stdio| {}", line);
+        } else {
+            log!("tsh| {}", line);
+        }
+        if self.out != 0 {
+            self.emit(b"\r\n");
+            return;
+        }
         self.cx = 0;
         self.cy += 1;
         if self.cy >= self.rows {
@@ -134,6 +168,11 @@ impl Console {
                     self.put(' ');
                 }
             }
+            c if self.out != 0 => {
+                let mut tmp = [0u8; 4];
+                self.emit(c.encode_utf8(&mut tmp).as_bytes());
+                self.mirror.push(c);
+            }
             c => {
                 let b = if (' '..='~').contains(&c) {
                     c as u8
@@ -162,6 +201,18 @@ impl Console {
     }
 
     fn colored(&mut self, color: u32, s: &str) {
+        if self.out != 0 && self.capture.is_none() {
+            let sgr = alloc::format!(
+                "\x1b[38;2;{};{};{}m",
+                color >> 16,
+                (color >> 8) & 0xFF,
+                color & 0xFF
+            );
+            self.emit(sgr.as_bytes());
+            self.write(s);
+            self.emit(b"\x1b[39m");
+            return;
+        }
         let old = self.fg;
         self.fg = color;
         self.write(s);
@@ -169,6 +220,12 @@ impl Console {
     }
 
     fn backspace(&mut self) {
+        if self.out != 0 {
+            if self.mirror.pop().is_some() {
+                self.emit(b"\x08 \x08");
+            }
+            return;
+        }
         if self.cx > 0 {
             self.cx -= 1;
             self.glyph(self.cx, self.cy, b' ', self.fg, self.bg);
@@ -177,6 +234,9 @@ impl Console {
     }
 
     fn cursor(&self, on: bool) {
+        if self.out != 0 {
+            return; /* the terminal draws its own cursor */
+        }
         self.glyph(
             self.cx,
             self.cy,
@@ -260,6 +320,10 @@ struct Shell {
     con: Console,
     kbd: Option<Keyboard>,
     cwd: String,
+    /// `--stdio`: the stdin pipe handle (bytes typed in the terminal); 0 = none.
+    stdin: i64,
+    /// Input read while a program ran, not yet consumed.
+    pending: Vec<u8>,
 }
 
 impl Shell {
@@ -278,8 +342,25 @@ impl Shell {
         self.con.put('\n');
     }
 
-    /// Ctrl+C from the keyboard while a program runs.
+    /// Ctrl+C from the keyboard (or a 0x03 byte on stdin) while a program runs.
     fn interrupted(&mut self) -> bool {
+        if self.stdin != 0 {
+            let mut buf = [0u8; 256];
+            let mut hit = false;
+            while let Ok(Some(n)) = pipe::try_read_raw(self.stdin, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                for &b in &buf[..n] {
+                    if b == 3 {
+                        hit = true;
+                    } else {
+                        self.pending.push(b);
+                    }
+                }
+            }
+            return hit;
+        }
         let Some(k) = &self.kbd else { return false };
         let mut ev = [KeyEvent::default(); 16];
         let n = k.poll(&mut ev).unwrap_or(0);
@@ -325,7 +406,11 @@ impl Shell {
             Ok(c) => c,
             Err(e) => return self.error(path, e),
         };
-        let kh = self.kbd.as_ref().map(|k| k.handle()).unwrap_or(0);
+        let kh = if self.stdin != 0 {
+            self.stdin
+        } else {
+            self.kbd.as_ref().map(|k| k.handle()).unwrap_or(0)
+        };
         let mut buf = [0u8; 1024];
         loop {
             let hs = [rd.0.raw(), kh];
@@ -346,6 +431,7 @@ impl Shell {
                 Ok(Some(n)) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
                     self.con.write(&text);
+                    self.con.flush();
                 }
                 Ok(None) => {}
                 Err(e) => return self.error("read", e),
@@ -788,7 +874,70 @@ impl Shell {
         true
     }
 
+    /// `--stdio`: a line from the stdin pipe, echoed and edited here (there
+    /// is no terminal driver). Escape sequences (arrow keys) are skipped.
+    fn read_line_stdio(&mut self) -> Option<String> {
+        let mut line = String::new();
+        let mut esc = 0u8; /* 1 after ESC, 2 inside a CSI/SS3 sequence */
+        loop {
+            self.con.flush();
+            if self.pending.is_empty() {
+                let mut buf = [0u8; 256];
+                match pipe::read_raw(self.stdin, &mut buf) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                }
+            }
+            let bytes = core::mem::take(&mut self.pending);
+            for (i, &b) in bytes.iter().enumerate() {
+                if esc == 1 {
+                    esc = if b == b'[' || b == b'O' { 2 } else { 0 };
+                    continue;
+                }
+                if esc == 2 {
+                    if (0x40..=0x7E).contains(&b) {
+                        esc = 0;
+                    }
+                    continue;
+                }
+                match b {
+                    0x1B => esc = 1,
+                    b'\r' | b'\n' => {
+                        self.con.put('\n');
+                        /* keep what was typed ahead; a CRLF pair is one Enter */
+                        let rest = &bytes[i + 1..];
+                        let rest = if b == b'\r' && rest.first() == Some(&b'\n') {
+                            &rest[1..]
+                        } else {
+                            rest
+                        };
+                        self.pending.extend_from_slice(rest);
+                        return Some(line);
+                    }
+                    0x7F | 0x08 if line.pop().is_some() => self.con.backspace(),
+                    0x03 => {
+                        self.con.line("^C");
+                        return Some(String::new());
+                    }
+                    0x04 if line.is_empty() => return None,
+                    b'\t' => {
+                        line.push(' ');
+                        self.con.put(' ');
+                    }
+                    0x20..=0x7E => {
+                        line.push(b as char);
+                        self.con.put(b as char);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn read_line(&mut self) -> Option<String> {
+        if self.stdin != 0 {
+            return self.read_line_stdio();
+        }
         let mut line = String::new();
         let mut ev = [KeyEvent::default(); 32];
         self.con.cursor(true);
@@ -830,18 +979,36 @@ impl Shell {
 }
 
 fn main() -> i32 {
-    let fb = match Framebuffer::open() {
-        Ok(fb) => Some(fb),
-        Err(e) => {
-            log!("tsh: no display ({}), running on the debug log only", e);
-            None
+    // `--stdio`: run inside a terminal (TweakShell): read stdin, write
+    // stdout, leave the display and keyboard to the terminal.
+    let stdio = tweak_rt::start::args().any(|a| a == "--stdio");
+    let (stdin, stdout) = if stdio {
+        (tweak_rt::start::inherited(0), tweak_rt::start::inherited(1))
+    } else {
+        (0, 0)
+    };
+    if stdio && (stdin == 0 || stdout == 0) {
+        log!("tsh: --stdio needs stdin and stdout handles");
+        return 2;
+    }
+    let fb = if stdio {
+        None
+    } else {
+        match Framebuffer::open() {
+            Ok(fb) => Some(fb),
+            Err(e) => {
+                log!("tsh: no display ({}), running on the debug log only", e);
+                None
+            }
         }
     };
-    let kbd = Keyboard::open().ok();
+    let kbd = if stdio { None } else { Keyboard::open().ok() };
     let mut sh = Shell {
-        con: Console::new(fb),
+        con: Console::new(fb, stdout),
         kbd,
         cwd: alloc::format!("{}:/", fs::root_volume()),
+        stdin,
+        pending: Vec::new(),
     };
     if let Some(fb) = &sh.con.fb {
         log!(
@@ -855,7 +1022,11 @@ fn main() -> i32 {
     sh.con.colored(ACCENT, "TweakOS Native");
     sh.con.line(" on TweakKernel. Type 'help' for commands.");
     sh.con.line("");
-    log!("tsh: ready");
+    if stdio {
+        log!("tsh-stdio: ready");
+    } else {
+        log!("tsh: ready");
+    }
     // The session is up with a keyboard: this boot works, so a running boot
     // trial (after an update) ends here and the update stays.
     if sh.kbd.is_some() {
@@ -872,10 +1043,12 @@ fn main() -> i32 {
     loop {
         sh.prompt();
         let Some(line) = sh.read_line() else {
-            log!("tsh: no keyboard, exiting");
-            return 1;
+            sh.con.flush();
+            log!("tsh: no input, exiting");
+            return if stdio { 0 } else { 1 };
         };
         if !sh.exec(line.trim()) {
+            sh.con.flush();
             return 0;
         }
     }
