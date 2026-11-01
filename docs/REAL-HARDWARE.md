@@ -3,27 +3,17 @@
 TweakKernel is an x86-64 UEFI kernel. It runs on Intel and AMD PCs and
 laptops that boot UEFI. It does not run on Macs with Apple chips.
 
-## What the boot stick does today
+## The two images
 
-`build/disk.img` is a whole-disk image: a GPT disk with one EFI system
-partition holding the TweakKernel loader (`EFI/BOOT/BOOTX64.EFI`) and the
-kernel. Written to a USB stick, it boots the kernel.
+| Image | Made by | What it boots |
+|---|---|---|
+| `build/tweakos-usb.img` (about 225 MB) | `make usb` | **TweakOS Native from the stick.** The EFI partition (loader and kernel) and a TweakFS root with init, the session shell and a Windows test program. The kernel reads and writes the stick through USB mass storage (M16), starts the shell, and what you save stays on the stick. |
+| `build/disk.img` (about 35 MB) | `make` | **The kernel only.** It boots, runs its self-tests and shows a hardware summary. There is no shell, because there is no TweakOS root. |
 
-The kernel then:
-
-- **On screen:** prints its boot log on the firmware's framebuffer. The log
-  covers memory, the display mode, the timer, the PCI devices it drives
-  (NVMe, xHCI) and the CPU, then the kernel self-tests (M1–M5).
-- **Disks:** finds the machine's NVMe drives and lists their partitions
-  and volumes.
-- **USB:** finds USB keyboards, mice and hubs. A PS/2 keyboard works too;
-  many laptop keyboards are PS/2 inside.
-- **TweakOS:** looks for TweakOS (`TweakOS/System/init`) on every volume.
-  The stick does not carry TweakOS yet, because the kernel has no USB
-  storage driver, and your own drive has none. So the boot ends with:
+On a machine without TweakOS, the kernel-only image ends with:
 
 ```text
-TweakKernel 0.15.0-m15 is running on this machine.
+TweakKernel 0.16.0-m16 is running on this machine.
   cpu      <your CPU>
   memory   <N> MiB usable
   display  <W>x<H>
@@ -34,8 +24,22 @@ No TweakOS root was found on these disks, so there is no shell to
 start. Your disks were only read, never written. ...
 ```
 
+### Ventoy
+
+Ventoy can boot either image's kernel. It cannot give the kernel the
+TweakOS root inside `tweakos-usb.img`, so a Ventoy boot always ends at the
+summary above.
+
+Ventoy presents an `.img` file as a disk only while the firmware runs.
+Once TweakKernel takes over, it sees the Ventoy stick as it really is: an
+exFAT partition holding files. The TweakFS root is a file on that
+partition, not a partition the kernel can mount.
+
+For the TweakOS shell, write `tweakos-usb.img` to a stick of its own (see
+below).
+
 **Your drives are not written.** The kernel writes only to TweakFS
-volumes. FAT, NTFS and every other partition are opened read-only or not
+volumes, which on a PC means the stick's own root. FAT, NTFS and every other partition are opened read-only or not
 at all. This is tested: the fifth boot of `make qemu` is a machine whose
 NVMe drive has an EFI partition and other data. It boots the stick, and the
 drive's SHA-256 is checked to be the same afterwards. The screenshot of the
@@ -44,9 +48,9 @@ so have backups, as you would for any experimental OS.
 
 ## Writing the stick
 
-**The stick is erased.** Use one with nothing you need (64 MB is enough).
+**The stick is erased.** Use one with nothing you need (256 MB is enough).
 
-- **Windows:** [Rufus](https://rufus.ie). Choose the stick and `disk.img`,
+- **Windows:** [Rufus](https://rufus.ie). Choose the stick and the image,
   and answer "DD image" if Rufus asks. balenaEtcher works too.
 - **Linux:** `sudo dd if=disk.img of=/dev/sdX bs=4M conv=fsync status=progress`,
   where `/dev/sdX` is the stick, not a partition. Check with `lsblk` first:
@@ -61,8 +65,12 @@ so have backups, as you would for any experimental OS.
 2. **Pick the stick in the one-time boot menu.** It is often F12 (Dell,
    Lenovo, Acer), F9 (HP) or Esc/F8 (ASUS). It may be listed as "UEFI: <stick
    name>".
-3. **Watch the log.** To turn the machine off, hold the power button.
-   Nothing needs shutting down.
+3. **Watch the log.** With `tweakos-usb.img` it ends in the TweakOS
+   session: type `help`. `vols` lists the volumes (the stick's root is
+   marked `(root)`), and files you create under `/Users` stay on the stick.
+   To turn the machine off, hold the power button. The root is consistent
+   after every command (TweakFS commits each change), so nothing needs
+   shutting down.
 
 ## What to report
 
@@ -85,9 +93,13 @@ hardware. Also useful:
     every PC still provides;
   - touchpads that aren't USB or PS/2 mice (I2C-HID) are not supported.
 
-## Next: TweakOS on the stick
+## Limits of the stick
 
-The next milestone adds USB mass storage (Bulk-Only Transport, SCSI) to the
-xHCI driver, so one stick holds both the EFI partition and a TweakFS root.
-The kernel then starts init and the session shell from the stick, and
-nothing is installed on the laptop's own drive.
+- **Root size.** It is 192 MiB, whatever the stick's size.
+- **USB enclosures.** Sticks that only speak USB Attached SCSI (UAS),
+  rather than Bulk-Only, are not used. Most sticks speak Bulk-Only; some
+  fast USB-3 SSD enclosures don't.
+- **Sector size.** It must be 512 bytes. Nearly every stick has 512-byte
+  sectors.
+- **Plug in before power-on.** A stick plugged in after boot is
+  recognised but not mounted.

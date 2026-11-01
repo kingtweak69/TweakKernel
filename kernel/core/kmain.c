@@ -163,11 +163,6 @@ void kmain(TweakHandoff *handoff) {
     /* M7: storage. Must run before the first user address space exists, so
      * every user PML4 inherits the kernel MMIO window. */
     u32 ctrls = nvme_init();
-    u32 vols = 0;
-    for (u32 i = 0; i < blk_count(); i++) {
-        vols += volume_scan(blk_get(i), i);
-    }
-    klog("storage: nvme=%u disks=%u volumes=%u\n", ctrls, blk_count(), vols);
     {
         char brand[49];
         arch_cpu_brand(brand);
@@ -179,10 +174,19 @@ void kmain(TweakHandoff *handoff) {
         klog("ps2: no controller\n");
     }
     /* M12: USB keyboards and mice, polled from the timer tick. */
+    u32 usb_disks = 0;
     if (xhci_init()) {
         timer_set_hook(xhci_poll);
         xhci_settle(500);
+        usb_disks = xhci_storage_start(); /* M16: USB sticks are disks too */
     }
+    /* Volumes: NVMe disks first, then USB ones, so numbering of the
+     * machine's own disks does not depend on what is plugged in. */
+    u32 vols = 0;
+    for (u32 i = 0; i < blk_count(); i++) {
+        vols += volume_scan(blk_get(i), i);
+    }
+    klog("storage: nvme=%u usb=%u disks=%u volumes=%u\n", ctrls, usb_disks, blk_count(), vols);
     display_init(&handoff->fb);
     process_enter();
 }

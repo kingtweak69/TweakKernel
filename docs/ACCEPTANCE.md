@@ -445,3 +445,20 @@ MiB of random data, and it holds no TweakOS. The boot must:
 
 See `docs/REAL-HARDWARE.md` for writing the stick and booting it.
 
+## M16 acceptance
+
+Banner `TweakKernel 0.16.0-m16`. `make qemu` boots seven times.
+
+| Boot | Evidence | What it shows |
+|---|---|---|
+| 1–4 | `usb: port 1 super-speed 46f4:0001 storage, bulk in 81 out 2`, `usb: usb0 QEMU QEMU HARDDISK, 33 MiB`, `vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL`, `storage: nvme=1 usb=1 disks=2 volumes=4`; M7 checks volume 3 | The boot stick is read as a disk through USB mass storage; the NVMe volumes keep numbers 0–2 |
+| 5 | as before (laptop boot) | unchanged |
+| 6 | stick = `tweakos-usb.img` only, plus the laptop's foreign NVMe drive: `vol: 2 usb0 part 2 tweakfs label=TWEAKOS`, `native: starting init`, `init: tsh --stdio ok`; typed: `vols`, `mkdir`, `echo >`, `cp`, `sum`, `run "/Games/Hello World.exe"` (exit 119), `snap create stick`, `cat` | TweakOS Native runs entirely from the stick, reading and writing it over USB |
+| 7 | the same stick again: `cat /Users/me/note.txt` → `written to the stick`, `snap` lists `stick` | Writes persist on the stick |
+| after | `tweakfs.py check` of the stick passes; the stick holds `Users/me/note.txt`; the foreign drive's SHA-256 is unchanged | TweakFS stays consistent over USB, and the PC's drive is never written |
+
+The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
+with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
+malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),
+READ CAPACITY(10/16) and sense keys.
+

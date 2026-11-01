@@ -118,6 +118,29 @@ RECOVERED = [
     ("echo TweakOS Native recovered", "tsh| TweakOS Native recovered"),
 ]
 
+# M16: TweakOS on a USB stick (EFI partition + TweakFS root), on a PC whose
+# own NVMe drive holds something else. Everything below reads and writes the
+# stick through USB mass storage.
+USBROOT = [
+    ("vols", ["tsh| 0:  fat16  TWEAKKERNEL", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
+    ("mkdir /Users/me", None),
+    ("echo written to the stick > /Users/me/note.txt", None),
+    ('cp "/Games/Hello World.exe" /Users/me/copy.exe', "tsh| copied"),
+    ('sum "/Games/Hello World.exe"', "/Games/Hello World.exe"),
+    ("sum /Users/me/copy.exe", "/Users/me/copy.exe"),
+    ('run "/Games/Hello World.exe"', "tsh| [exit 119]"),
+    ("snap create stick", "tsh| snapshot stick taken"),
+    ("cat /Users/me/note.txt", "tsh| written to the stick"),
+    ("echo TweakOS from USB ok", "tsh| TweakOS from USB ok"),
+]
+
+# The same stick booted again: what was written is there.
+USBROOT2 = [
+    ("cat /Users/me/note.txt", "tsh| written to the stick"),
+    ("snap", "tsh|   1  stick"),
+    ("echo TweakOS from USB again", "tsh| TweakOS from USB again"),
+]
+
 # (log line that means the boot is as far as it gets, commands)
 SCRIPTS = {
     "session": ("tsh: ready", None),
@@ -126,6 +149,8 @@ SCRIPTS = {
     "recovered": ("tsh: ready", RECOVERED),
     # A PC that is not set up for TweakOS: the final report must be on screen.
     "laptop": ("Hold the power button to turn off.", []),
+    "usbroot": ("tsh: ready", USBROOT),
+    "usbroot2": ("tsh: ready", USBROOT2),
 }
 
 KEYS = {
@@ -265,7 +290,7 @@ def main() -> int:
             break
         print(f"drive: ok  {command!r}")
     time.sleep(0.5)
-    if which not in ("session", "laptop"):
+    if which not in ("session", "laptop", "usbroot"):
         mon.cmd("quit")
         return 0 if ok else 1
     shot = "screen" if which == "session" else which
@@ -277,7 +302,7 @@ def main() -> int:
         write_png(f"{out_dir}/{shot}.png", w, h, pix)
         # The session console draws 0xE6E1D6 on 0x14161A; the kernel's own
         # console (no session: the laptop boot) 0xE6C36A on black.
-        fgc, bgc = (b"\xe6\xe1\xd6", b"\x14\x16\x1a") if which == "session" else (b"\xe6\xc3\x6a", b"\x00\x00\x00")
+        fgc, bgc = (b"\xe6\xc3\x6a", b"\x00\x00\x00") if which == "laptop" else (b"\xe6\xe1\xd6", b"\x14\x16\x1a")
         fg = sum(1 for i in range(0, len(pix), 3) if pix[i:i + 3] == fgc)
         bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] == bgc) * 7
         print(f"drive: screenshot {w}x{h}: {fg} text pixels, ~{bg} background pixels")

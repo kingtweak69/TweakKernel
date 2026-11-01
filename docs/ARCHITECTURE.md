@@ -1028,3 +1028,47 @@ program's: 64 threads per process (`PROC_THREAD_MAX`, was 16) and 128 in
 the system (`THREAD_CAP`, was 32). The scheduler's table check
 (`sched_check`) now takes up to `SCHED_SLOTS_MAX` (256) slots, and a static
 assertion keeps `THREAD_CAP` within it.
+
+## M16: TweakOS on a USB stick
+
+Version `0.16.0-m16`. TweakOS Native can run from a USB stick on a PC that
+has other systems on its own drives. Nothing is installed and those drives
+are only read.
+
+- **USB mass storage** (`kernel/drivers/xhci.c`, `kernel/core/usbstor.c`):
+  - **Enumeration.** The xHCI enumeration job recognises a Bulk-Only
+    Transport interface (class 8, SCSI transparent, protocol 0x50) and
+    configures its bulk IN and OUT endpoints, including the SuperSpeed burst
+    size.
+  - **Setup.** At boot, `xhci_storage_start` sends INQUIRY, TEST UNIT READY
+    and READ CAPACITY(10), or (16) for large disks, and registers each
+    512-byte-sector disk as a block device (`usb0`, …).
+  - **Commands.** Reads and writes are READ/WRITE(10) (or (16)), up to
+    64 KiB per command, through a bounce buffer of 16 pages that become one
+    chained TD. Flush is SYNCHRONIZE CACHE; a stick that refuses it has no
+    cache to flush.
+  - **Errors.** A stalled endpoint is reset in the controller, its dequeue
+    pointer is moved past the failed TD, and the halt is cleared in the
+    device. Transport errors get a Bulk-Only reset. NOT READY and UNIT
+    ATTENTION are retried after REQUEST SENSE.
+  - **Waiting.** Block I/O runs synchronously in the caller's context with
+    interrupts off and drains the event ring itself, so the timer's
+    `xhci_poll` never competes for events. Other devices' events pass
+    through as usual.
+- **Boot order:** USB is brought up before the volume scan, and NVMe disks
+  are scanned first. The machine's own volumes keep their numbers whatever
+  is plugged in; the stick's come after. `native_boot` prefers TweakFS
+  volumes, so init starts from the stick's root.
+- **The stick image** (`make usb` → `build/tweakos-usb.img`,
+  `scripts/mkusb.py`): GPT with the EFI system partition (loader, kernel) and
+  a 192 MiB TweakFS root holding `init`, `tsh`, `hello` and a Windows test
+  program.
+- **Not handled yet:**
+  - USB Attached SCSI (UAS-only enclosures);
+  - sectors other than 512 bytes;
+  - disks plugged in after boot (configured, not mounted);
+  - more than two USB disks.
+
+  A stick pulled out while mounted fails its I/O, and TweakFS then goes
+  read-only.
+

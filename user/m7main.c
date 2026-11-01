@@ -28,7 +28,11 @@ static void test_volumes(void) {
           m7_streq(v.label, "TWEAKGAMES") && v.partition == 1 && v.cluster_bytes == 512);
     CHECK(tweak_volume_info(1, &v, sizeof(v)) == 0 && v.fs_type == 16 && m7_streq(v.label, "TWEAKDATA2") &&
           v.partition == 2);
-    CHECK(tweak_volume_info(3, &v, sizeof(v)) == -TWEAK_ERR_NOENT); /* 2 is the TweakFS root (M9) */
+    /* 2 is the TweakFS root (M9); 3 is the boot stick's EFI partition, read
+     * over USB mass storage (M16); there is no fifth. */
+    CHECK(tweak_volume_info(3, &v, sizeof(v)) == 0 && v.fs_type == 16 && m7_streq(v.label, "TWEAKKERNEL") &&
+          v.partition == 1);
+    CHECK(tweak_volume_info(4, &v, sizeof(v)) == -TWEAK_ERR_NOENT);
     CHECK(tweak_volume_info(0, &v, 16) == -TWEAK_ERR_INVAL);
     CHECK(tweak_volume_info(0, (TweakVolumeInfo *)0x10, sizeof(v)) == -TWEAK_ERR_FAULT);
     say("m7: volumes\n");

@@ -56,6 +56,7 @@ KERNEL_SRCS := \
 	kernel/core/pipe.c \
 	kernel/core/input.c \
 	kernel/core/hid.c \
+	kernel/core/usbstor.c \
 	kernel/core/display.c \
 	kernel/core/native.c \
 	kernel/core/tfs.c \
@@ -91,7 +92,7 @@ BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
 
 .PHONY: all test qemu check clean
 
-all: $(BUILD)/disk.img $(BUILD)/data.img
+all: $(BUILD)/disk.img $(BUILD)/data.img $(BUILD)/tweakos-usb.img
 
 $(BUILD)/tweak_build.h: | $(BUILD)
 	@id=$$(git -C $(ROOT) rev-parse --short HEAD 2>/dev/null || echo nogit); \
@@ -216,6 +217,19 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
+# M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
+$(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(NATIVE_OUT)/.built $(PE_IMAGES) \
+		scripts/mkusb.py scripts/mkimage.py scripts/mkdata.py scripts/tweakfs.py
+	$(PYTHON) $(ROOT)/scripts/mkusb.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
+		"TweakOS/System/init=$(NATIVE_OUT)/init" \
+		"TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
+		"TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
+		"Games/Hello World.exe=$(PE_DIR)/hello.exe"
+.PHONY: usb
+usb: $(BUILD)/tweakos-usb.img
+
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
 		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
@@ -227,7 +241,7 @@ $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.
 test: $(BUILD)/kernel.elf $(BUILD)/host-tests
 	$(BUILD)/host-tests $(BUILD)/kernel.elf
 
-qemu: $(BUILD)/disk.img $(BUILD)/data.img
+qemu: $(BUILD)/disk.img $(BUILD)/data.img $(BUILD)/tweakos-usb.img
 	sh $(ROOT)/scripts/qemu.sh
 
 check: test qemu
@@ -252,7 +266,7 @@ test: test-m3
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -283,7 +297,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -303,7 +317,7 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/display.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \

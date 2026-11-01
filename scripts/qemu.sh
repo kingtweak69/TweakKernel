@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.15.0-m15" \
+    "TweakKernel 0.16.0-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -184,7 +184,9 @@ for needle in \
     "nvme: nvme0" \
     "vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES" \
     "vol: 1 nvme0 part 2 fat16 label=TWEAKDATA2" \
-    "storage: nvme=1 disks=1 volumes=3" \
+    "storage: nvme=1 usb=1 disks=2 volumes=4" \
+    "usb: usb0 QEMU     QEMU HARDDISK   , 33 MiB" \
+    "vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL" \
     "m7: volumes" \
     "m7: files" \
     "m7: fragmented read" \
@@ -436,7 +438,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.15.0-m15" \
+    "TweakKernel 0.16.0-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -566,7 +568,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.15.0-m15 is running on this machine." \
+    "TweakKernel 0.16.0-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
@@ -588,10 +590,73 @@ if [ "$DRIVE_RC" -ne 0 ]; then
     echo "laptop boot: the report did not reach the screen (drive $DRIVE_RC)" >&2
     fail=1
 fi
-rm -f "$FOREIGN"
 if [ "$fail" -ne 0 ]; then
     tail -n 40 "$LOG5" >&2 || true
     exit 1
 fi
-echo "M15 acceptance passed (five boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png)"
+
+# Boots 6 and 7 (M16): TweakOS on a USB stick, on the same PC. The stick
+# (build/tweakos-usb.img: EFI partition + TweakFS root) is the only boot
+# disk; the kernel reads and writes it through USB mass storage, starts the
+# session from it, and what the session writes is there at the next boot.
+# The PC's own drive is still never written.
+LOG6="$BUILD/serial-usb.log"
+LOG7="$BUILD/serial-usb2.log"
+STICK="$BUILD/run-stick.img"
+cp "$BUILD/tweakos-usb.img" "$STICK"
+SAVED_IMG="$IMG"
+SAVED_RUNDATA="$RUNDATA"
+IMG="$STICK"
+RUNDATA="$FOREIGN"
+USB_INPUT="-device usb-kbd,bus=xhci.0,port=2"
+boot "$LOG6" usbroot
+RC6="$DRIVE_RC"
+boot "$LOG7" usbroot2
+RC7="$DRIVE_RC"
+USB_INPUT=""
+IMG="$SAVED_IMG"
+RUNDATA="$SAVED_RUNDATA"
+for needle in \
+    "usb: usb0 QEMU     QEMU HARDDISK" \
+    "vol: 2 usb0 part 2 tweakfs label=TWEAKOS" \
+    "native: starting init" \
+    "init: tsh --stdio ok" \
+    "tsh| TweakOS from USB ok"
+do
+    if ! grep -qF "$needle" "$LOG6"; then
+        echo "missing serial marker (USB root boot): $needle" >&2
+        fail=1
+    fi
+done
+if ! grep -qF "tsh| TweakOS from USB again" "$LOG7"; then
+    echo "missing serial marker (USB root, second boot): what the first boot wrote" >&2
+    fail=1
+fi
+if grep -q "PANIC:\|FAIL" "$LOG6" "$LOG7"; then
+    echo "a USB root boot panicked or failed a self-test" >&2
+    fail=1
+fi
+if [ "$RC6" -ne 0 ] || [ "$RC7" -ne 0 ]; then
+    echo "USB root boots: the session script failed (drive $RC6, $RC7)" >&2
+    fail=1
+fi
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$STICK" --offset 67584 >/dev/null; then
+    echo "TweakFS on the stick does not check after two boots" >&2
+    fail=1
+fi
+if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$STICK" --offset 67584 Users/me/note.txt)" != "written to the stick" ]; then
+    echo "the stick does not hold what the session wrote" >&2
+    fail=1
+fi
+if [ "$(sha256sum "$FOREIGN" | cut -d' ' -f1)" != "$before" ]; then
+    echo "a USB root boot changed the machine's own drive" >&2
+    fail=1
+fi
+rm -f "$FOREIGN" "$STICK"
+if [ "$fail" -ne 0 ]; then
+    tail -n 40 "$LOG6" >&2 || true
+    tail -n 20 "$LOG7" >&2 || true
+    exit 1
+fi
+echo "M16 acceptance passed (seven boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png build/usbroot.png)"
 exit 0

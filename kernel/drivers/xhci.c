@@ -2,12 +2,14 @@
 
 #include "kernel/platform/pc/pci.h"
 #include "tweak/arch.h"
+#include "tweak/blk.h"
 #include "tweak/console.h"
 #include "tweak/hid.h"
 #include "tweak/layout.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/usbstor.h"
 
 /* xHCI 1.x host controller, polled (M12; hubs and hot-plug in M13).
  *
@@ -30,9 +32,18 @@
  * and everything behind it and frees their pages. At boot, xhci_init queues
  * a job per root port and xhci_settle waits for the queue to drain.
  *
+ * M16: USB mass storage (Bulk-Only Transport, SCSI). The job configures
+ * the two bulk endpoints of a storage interface; the disk itself is set up
+ * and read and written synchronously from kernel context (xhci_storage_start
+ * at boot, then the block device calls), with interrupts off so the
+ * timer's xhci_poll cannot take events meanwhile: the waits process the
+ * event ring themselves. Data goes through a per-disk bounce buffer of 16
+ * pages, one Normal TRB per page, chained into one TD.
+ *
  * Not handled: USB 3 hubs (their USB 2 half works), interrupts/MSI,
- * isochronous and bulk transfers, report-protocol HID. Every ring is one
- * 4 KiB page (255 TRBs and a link TRB back to the start).
+ * isochronous transfers, report-protocol HID, USB Attached SCSI, disks
+ * plugged in after boot (they are configured but not mounted). Every ring
+ * is one 4 KiB page (255 TRBs and a link TRB back to the start).
  *
  * The controller sees only pages this driver allocated for it. Event
  * fields from the controller (slot, endpoint, TRB pointer) are checked
@@ -156,6 +167,39 @@ typedef struct {
     HidKeyboard kbd;
 } Endpoint;
 
+#define MAX_DISKS 2
+#define DISK_PAGES 16u /* bounce buffer: 64 KiB per command */
+
+/* A USB mass storage device (M16). */
+typedef struct {
+    int used;
+    int dev;
+    int ready;           /* SCSI set up and registered as a block device */
+    u8 slot, dci_in, dci_out;
+    u16 mps_in, mps_out;
+    u8 burst_in, burst_out;
+    u8 iface;
+    u8 ep_in, ep_out;
+    Ring in, out;
+    u8 *page[DISK_PAGES];
+    u64 phys[DISK_PAGES];
+    u8 *cmd; /* CBW at 0, CSW at 64, sense at 128, small replies at 512 */
+    u64 cmd_phys;
+    u32 tag;
+    u32 block_size;
+    u64 blocks;
+    u16 vid, pid;
+    BlockDev blk;
+    /* the transfer being waited for */
+    volatile int done;
+    u32 cc;
+    u64 last_trb; /* the TD's last TRB */
+    u64 first_trb;
+    u64 td_ring;  /* the ring the TD is on (its physical base) */
+    u32 td_len;   /* bytes the TD asked for */
+    u32 got;      /* bytes it moved */
+} UsbDisk;
+
 enum { JOB_ROOT = 1, JOB_HUB = 2 };
 enum { OP_NONE, OP_CMD, OP_XFER, OP_DELAY };
 
@@ -188,6 +232,7 @@ static struct {
     int nif;
     HidIface ifs[HID_MAX_IFACES];
     UsbHub hub;
+    UsbStorageIface stor;
 } J;
 
 typedef struct {
@@ -205,6 +250,8 @@ typedef struct {
     u64 xfer_phys;
     Dev devs[MAX_DEVS];
     Endpoint eps[MAX_EPS];
+    UsbDisk disks[MAX_DISKS];
+    u32 disk_count;
     Job queue[JOB_QUEUE];
     u32 qhead, qcount;
     int ready;
@@ -407,8 +454,18 @@ static void ep_close(Endpoint *ep) {
 }
 
 /* Forgets a device's endpoints and pages (its slot is disabled by the job). */
+static void disk_close(UsbDisk *u);
+static Trb *event_next(void);
+static void event(const Trb *e);
+static void disk_event(UsbDisk *u, const Trb *e);
+
 static void dev_forget(int i) {
     Dev *d = &g_x.devs[i];
+    for (u32 k = 0; k < MAX_DISKS; k++) {
+        if (g_x.disks[k].used && g_x.disks[k].dev == i) {
+            disk_close(&g_x.disks[k]);
+        }
+    }
     for (u32 e = 0; e < MAX_EPS; e++) {
         if (g_x.eps[e].used && g_x.eps[e].dev == i) {
             ep_close(&g_x.eps[e]);
@@ -512,6 +569,417 @@ static void start_reads(Endpoint *ep) {
         ring_push(&ep->ring, ep->buf_phys + i * REPORT_SLOT, ep->mps, (TRB_NORMAL << 10) | TRB_IOC | TRB_ISP);
     }
     doorbell(ep->slot, ep->dci);
+}
+
+
+/* ------------------------------------------------- mass storage (M16) */
+
+static void disk_close(UsbDisk *u) {
+    if (!u->used) {
+        return;
+    }
+    if (u->ready) {
+        /* The block device stays registered; with the disk gone its calls
+         * fail with I/O errors. */
+        u->ready = 0;
+        klog("usb: storage %04x:%04x removed\n", u->vid, u->pid);
+    }
+    free_page(&u->in.phys);
+    free_page(&u->out.phys);
+    free_page(&u->cmd_phys);
+    for (u32 i = 0; i < DISK_PAGES; i++) {
+        free_page(&u->phys[i]);
+    }
+    BlockDev keep = u->blk;
+    tweak_memset(u, 0, sizeof(*u));
+    u->blk = keep;
+}
+
+static void bulk_ctx(u32 *ec, u32 type, u16 mps, u8 burst, const Ring *r) {
+    ec[0] = 0;
+    ec[1] = (3u << 1) | (type << 3) | ((u32)burst << 8) | ((u32)mps << 16); /* CErr 3 */
+    ec[2] = (u32)r->phys | 1u;
+    ec[3] = (u32)(r->phys >> 32);
+    ec[4] = 3072; /* average TRB length (the spec's suggestion for bulk) */
+}
+
+/* Prepares a disk record and the input context that adds both bulk
+ * endpoints; the job then sends Configure Endpoint. */
+static int disk_open(int di, const UsbStorageIface *s) {
+    u32 k = 0;
+    while (k < MAX_DISKS && g_x.disks[k].used) {
+        k++;
+    }
+    if (k == MAX_DISKS) {
+        return -1;
+    }
+    UsbDisk *u = &g_x.disks[k];
+    BlockDev keep = u->blk;
+    tweak_memset(u, 0, sizeof(*u));
+    u->blk = keep;
+    Dev *d = &g_x.devs[di];
+    u->dev = di;
+    u->slot = d->slot;
+    u->iface = s->iface;
+    u->ep_in = s->ep_in;
+    u->ep_out = s->ep_out;
+    u->dci_in = (u8)((s->ep_in & 0x0F) * 2 + 1);
+    u->dci_out = (u8)((s->ep_out & 0x0F) * 2);
+    u->mps_in = s->mps_in;
+    u->mps_out = s->mps_out;
+    u->burst_in = s->burst_in;
+    u->burst_out = s->burst_out;
+    u->used = 1;
+    u->cmd = dma_page(&u->cmd_phys);
+    int bad = !u->cmd || ring_init(&u->in) != 0 || ring_init(&u->out) != 0;
+    for (u32 i = 0; i < DISK_PAGES && !bad; i++) {
+        u->page[i] = dma_page(&u->phys[i]);
+        bad = !u->page[i];
+    }
+    if (bad) {
+        disk_close(u);
+        return -1;
+    }
+    u32 entries = u->dci_in > u->dci_out ? u->dci_in : u->dci_out;
+    u8 *in = d->in;
+    tweak_memset(in, 0, TWEAK_PAGE_SIZE);
+    ctx(in, 0)[1] = 1u | (1u << u->dci_in) | (1u << u->dci_out);
+    u32 *sc = ctx(in, 1);
+    sc[0] = d->route | ((u32)d->speed << 20) | (entries << 27);
+    sc[1] = (u32)d->root_port << 16;
+    sc[2] = d->tt_slot | ((u32)d->tt_port << 8);
+    bulk_ctx(ctx(in, 1 + u->dci_in), 6, u->mps_in, u->burst_in, &u->in);    /* bulk IN */
+    bulk_ctx(ctx(in, 1 + u->dci_out), 2, u->mps_out, u->burst_out, &u->out); /* bulk OUT */
+    return (int)k;
+}
+
+/* Synchronous waits run with interrupts off and drain the event ring
+ * themselves (every event still goes through event(), so keyboards, port
+ * changes and a running job see theirs). About 5 s at most. */
+static u64 irq_off(void) {
+    u64 flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    return flags;
+}
+
+static void irq_restore(u64 flags) {
+    if (flags & (1u << 9)) {
+        arch_sti();
+    }
+}
+
+static void drain_events(void) {
+    int any = 0;
+    for (u32 budget = 0; budget < RING_TRBS; budget++) {
+        Trb *e = event_next();
+        if (!e) {
+            break;
+        }
+        any = 1;
+        event(e);
+    }
+    if (any) {
+        wr64(g_x.rt, IR_ERDP, (g_x.ev_phys + (u64)g_x.ev_deq * sizeof(Trb)) | 8u);
+    }
+}
+
+#define SYNC_SPINS 200000000ull
+
+static int wait_flag(volatile int *flag) {
+    for (u64 i = 0; i < SYNC_SPINS; i++) {
+        drain_events();
+        if (*flag) {
+            return 0;
+        }
+        arch_pause();
+    }
+    return -1;
+}
+
+/* A command, waited for here (not by a job). */
+static struct {
+    volatile int done;
+    u64 trb;
+    u32 cc;
+} g_sync;
+
+static int sync_cmd(u64 param, u32 control) {
+    g_sync.done = 0;
+    g_sync.trb = ring_push(&g_x.cmd, param, 0, control);
+    doorbell(0, 0);
+    if (wait_flag(&g_sync.done) != 0) {
+        return -1;
+    }
+    return g_sync.cc == CC_SUCCESS ? 0 : -1;
+}
+
+/* One TD on a bulk ring: `len` bytes from (OUT) or into (IN) the bounce
+ * pages, or the command page at `cmd_off` when `cmd_off` >= 0. Returns the
+ * completion code, or -1 on a timeout; *got gets the bytes moved. */
+static int bulk(UsbDisk *u, int in, u32 len, int cmd_off, u32 *got) {
+    Ring *r = in ? &u->in : &u->out;
+    u32 n = cmd_off >= 0 || len == 0 ? 1 : (len + TWEAK_PAGE_SIZE - 1) / TWEAK_PAGE_SIZE;
+    u16 mps = in ? u->mps_in : u->mps_out;
+    u->done = 0;
+    u->td_ring = r->phys;
+    u->td_len = len;
+    u->got = 0;
+    for (u32 i = 0; i < n; i++) {
+        u64 buf = cmd_off >= 0 ? u->cmd_phys + (u32)cmd_off : u->phys[i];
+        u32 chunk = cmd_off >= 0 ? len : (len - i * TWEAK_PAGE_SIZE > TWEAK_PAGE_SIZE ? TWEAK_PAGE_SIZE : len - i * TWEAK_PAGE_SIZE);
+        u32 left = len - i * TWEAK_PAGE_SIZE - chunk; /* bytes after this TRB */
+        if (cmd_off >= 0) {
+            left = 0;
+        }
+        u32 td_size = (left + mps - 1) / mps;
+        if (td_size > 31) {
+            td_size = 31;
+        }
+        u32 control = (TRB_NORMAL << 10) | (in ? TRB_ISP : 0);
+        if (i + 1 < n) {
+            control |= 1u << 4; /* chain */
+        } else {
+            control |= TRB_IOC;
+        }
+        u64 at = ring_push(r, buf, chunk | (td_size << 17), control);
+        if (i == 0) {
+            u->first_trb = at;
+        }
+        u->last_trb = at;
+    }
+    doorbell(u->slot, in ? u->dci_in : u->dci_out);
+    int rc = wait_flag(&u->done);
+    u->last_trb = 0;
+    if (got) {
+        *got = u->got;
+    }
+    return rc != 0 ? -1 : (int)u->cc;
+}
+
+/* A control transfer on EP0, waited for here. */
+static int sync_control(UsbDisk *u, u8 type, u8 req, u16 value, u16 index) {
+    Dev *d = &g_x.devs[u->dev];
+    u64 setup = (u64)type | ((u64)req << 8) | ((u64)value << 16) | ((u64)index << 32);
+    ring_push(&d->ep0, setup, 8, (TRB_SETUP << 10) | TRB_IDT);
+    g_sync.done = 0;
+    g_sync.trb = ring_push(&d->ep0, 0, 0, (TRB_STATUS << 10) | TRB_IOC | (1u << 16));
+    g_sync.cc = 0;
+    doorbell(d->slot, 1);
+    if (wait_flag(&g_sync.done) != 0) {
+        return -1;
+    }
+    return g_sync.cc == CC_SUCCESS ? 0 : -1;
+}
+
+/* A halted bulk endpoint: reset it in the controller, move its dequeue
+ * pointer past the failed TD, and clear the halt in the device. */
+static int unhalt(UsbDisk *u, int in) {
+    u8 dci = in ? u->dci_in : u->dci_out;
+    Ring *r = in ? &u->in : &u->out;
+    if (sync_cmd(0, (TRB_RESET_EP << 10) | ((u32)dci << 16) | ((u32)u->slot << 24)) != 0) {
+        return -1;
+    }
+    if (sync_cmd((r->phys + (u64)r->enq * sizeof(Trb)) | r->cycle,
+                 (TRB_SET_DEQ << 10) | ((u32)dci << 16) | ((u32)u->slot << 24)) != 0) {
+        return -1;
+    }
+    return sync_control(u, 0x02, 1, 0, in ? u->ep_in : u->ep_out); /* CLEAR_FEATURE(ENDPOINT_HALT) */
+}
+
+/* Bulk-Only reset recovery (BOT 5.3.4). */
+static void bot_reset(UsbDisk *u) {
+    sync_control(u, 0x21, 0xFF, 0, u->iface); /* Bulk-Only Mass Storage Reset */
+    unhalt(u, 1);
+    unhalt(u, 0);
+}
+
+/* One SCSI command through BOT: CBW, data stage, CSW. Returns the SCSI
+ * status (0 good, 1 check condition) or -1 on a transport failure. */
+static int bot(UsbDisk *u, const u8 *cdb, u8 cdb_len, int in, u32 len, int small) {
+    u32 tag = ++u->tag;
+    usbstor_cbw(u->cmd, tag, len, in, 0, cdb, cdb_len);
+    u32 got = 0;
+    int cc = bulk(u, 0, USBSTOR_CBW_LEN, 0, &got);
+    if (cc != (int)CC_SUCCESS) {
+        bot_reset(u);
+        return -1;
+    }
+    if (len) {
+        cc = small ? bulk(u, in, len, 512, &got) : bulk(u, in, len, -1, &got);
+        if (cc == (int)CC_STALL) {
+            if (unhalt(u, in) != 0) {
+                bot_reset(u);
+                return -1;
+            }
+        } else if (cc != (int)CC_SUCCESS && cc != (int)CC_SHORT) {
+            bot_reset(u);
+            return -1;
+        }
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        cc = bulk(u, 1, USBSTOR_CSW_LEN, 64, &got);
+        if (cc == (int)CC_STALL && attempt == 0) {
+            unhalt(u, 1); /* a stalled CSW is read again once */
+            continue;
+        }
+        break;
+    }
+    u32 residue = 0;
+    int st = (cc == (int)CC_SUCCESS || cc == (int)CC_SHORT) ? usbstor_csw(u->cmd + 64, got, tag, &residue) : -1;
+    if (st < 0 || st == 2) {
+        bot_reset(u);
+        return -1;
+    }
+    return st;
+}
+
+/* A command that may report "not ready" or "unit attention" (removable
+ * media, the first commands after a reset): retried a few times. */
+static int scsi(UsbDisk *u, const u8 *cdb, u8 cdb_len, int in, u32 len, int small) {
+    for (int tries = 0; tries < 8; tries++) {
+        int st = bot(u, cdb, cdb_len, in, len, small);
+        if (st <= 0) {
+            return st;
+        }
+        u8 sense[16];
+        u8 sl = scsi_request_sense(sense, 18);
+        int key = bot(u, sense, sl, 1, 18, 1) == 0 ? scsi_sense_key(u->cmd + 512, 18) : -1;
+        if (key != 2 && key != 6) { /* not NOT READY or UNIT ATTENTION: a real failure */
+            return 1;
+        }
+        delay_ticks(10);
+    }
+    return 1;
+}
+
+static int disk_io(BlockDev *b, u64 lba, u32 count, void *buf, int write) {
+    UsbDisk *u = b->priv;
+    if (!u || !u->ready) {
+        return -1;
+    }
+    u64 flags = irq_off();
+    int rc = 0;
+    u8 *p = buf;
+    u32 per = DISK_PAGES * TWEAK_PAGE_SIZE / BLK_SECTOR;
+    while (count && rc == 0) {
+        u32 n = count < per ? count : per;
+        u32 bytes = n * BLK_SECTOR;
+        if (write) {
+            for (u32 i = 0; i * TWEAK_PAGE_SIZE < bytes; i++) {
+                u32 c = bytes - i * TWEAK_PAGE_SIZE < TWEAK_PAGE_SIZE ? bytes - i * TWEAK_PAGE_SIZE : TWEAK_PAGE_SIZE;
+                tweak_memcpy(u->page[i], p + i * TWEAK_PAGE_SIZE, c);
+            }
+        }
+        u8 cdb[16];
+        u8 cl = scsi_rw(cdb, write, lba, n);
+        if (scsi(u, cdb, cl, !write, bytes, 0) != 0) {
+            rc = -1;
+            break;
+        }
+        if (!write) {
+            for (u32 i = 0; i * TWEAK_PAGE_SIZE < bytes; i++) {
+                u32 c = bytes - i * TWEAK_PAGE_SIZE < TWEAK_PAGE_SIZE ? bytes - i * TWEAK_PAGE_SIZE : TWEAK_PAGE_SIZE;
+                tweak_memcpy(p + i * TWEAK_PAGE_SIZE, u->page[i], c);
+            }
+        }
+        p += bytes;
+        lba += n;
+        count -= n;
+    }
+    irq_restore(flags);
+    return rc;
+}
+
+static int disk_read(BlockDev *b, u64 lba, u32 count, void *buf) {
+    return disk_io(b, lba, count, buf, 0);
+}
+
+static int disk_write(BlockDev *b, u64 lba, u32 count, const void *buf) {
+    return disk_io(b, lba, count, (void *)buf, 1);
+}
+
+static int disk_flush(BlockDev *b) {
+    UsbDisk *u = b->priv;
+    if (!u || !u->ready) {
+        return -1;
+    }
+    u64 flags = irq_off();
+    u8 cdb[16];
+    u8 cl = scsi_sync_cache(cdb);
+    int st = scsi(u, cdb, cl, 0, 0, 1);
+    irq_restore(flags);
+    /* Many sticks have no cache to flush and refuse the command: fine. */
+    return st < 0 ? -1 : 0;
+}
+
+/* Boot: SCSI bring-up of every configured disk, then a block device each. */
+u32 xhci_storage_start(void) {
+    u32 n = 0;
+    for (u32 k = 0; k < MAX_DISKS; k++) {
+        UsbDisk *u = &g_x.disks[k];
+        if (!u->used || u->ready) {
+            continue;
+        }
+        u64 flags = irq_off();
+        u8 cdb[16];
+        u8 cl = scsi_inquiry(cdb, 36);
+        int st = scsi(u, cdb, cl, 1, 36, 1);
+        char vendor[9] = {0}, product[17] = {0};
+        if (st == 0) {
+            tweak_memcpy(vendor, u->cmd + 512 + 8, 8);
+            tweak_memcpy(product, u->cmd + 512 + 16, 16);
+            if ((u->cmd[512] & 0x1F) != 0) {
+                st = -2; /* not a direct-access block device (a CD-ROM, say) */
+            }
+        }
+        if (st == 0) {
+            cl = scsi_test_unit_ready(cdb);
+            st = scsi(u, cdb, cl, 0, 0, 1);
+        }
+        if (st == 0) {
+            cl = scsi_read_capacity10(cdb);
+            st = scsi(u, cdb, cl, 1, 8, 1);
+            int c = st == 0 ? scsi_capacity10(u->cmd + 512, 8, &u->blocks, &u->block_size) : -1;
+            if (c == 1) {
+                cl = scsi_read_capacity16(cdb);
+                st = scsi(u, cdb, cl, 1, 32, 1);
+                c = st == 0 ? scsi_capacity16(u->cmd + 512, 32, &u->blocks, &u->block_size) : -1;
+            }
+            if (c != 0) {
+                st = -1;
+            }
+        }
+        irq_restore(flags);
+        if (st != 0 || u->block_size != BLK_SECTOR) {
+            klog("usb: storage %04x:%04x not used (%s)\n", u->vid, u->pid,
+                 st == -2 ? "not a disk" : st != 0 ? "no answer" : "sectors are not 512 bytes");
+            continue;
+        }
+        for (u32 i = 0; i < 8 && vendor[i]; i++) {
+            if (vendor[i] < 32 || vendor[i] > 126) vendor[i] = '?';
+        }
+        for (u32 i = 0; i < 16 && product[i]; i++) {
+            if (product[i] < 32 || product[i] > 126) product[i] = '?';
+        }
+        BlockDev *b = &u->blk;
+        tweak_memset(b, 0, sizeof(*b));
+        b->name[0] = 'u', b->name[1] = 's', b->name[2] = 'b', b->name[3] = (char)('0' + g_x.disk_count);
+        b->sectors = u->blocks;
+        b->read = disk_read;
+        b->write = disk_write;
+        b->flush = disk_flush;
+        b->priv = u;
+        u->ready = 1;
+        if (blk_register(b) != 0) {
+            u->ready = 0;
+            klog("usb: storage %04x:%04x not used (too many disks)\n", u->vid, u->pid);
+            continue;
+        }
+        g_x.disk_count++;
+        n++;
+        klog("usb: %s %s %s, %u MiB\n", b->name, vendor, product, (unsigned)(u->blocks >> 11));
+    }
+    return n;
 }
 
 /* Runs the current job until it waits (returns 0) or ends (returns 1). */
@@ -736,8 +1204,33 @@ enumerate:
     }
     where(&g_x.devs[J.d], loc, sizeof(loc));
     J.nif = hid_parse_config(g_x.xfer, J.total, J.ifs, HID_MAX_IFACES);
+    if (J.nif <= 0 && usb_parse_storage(g_x.xfer, J.total, &J.stor) == 1) {
+        /* ---- mass storage: configure both bulk endpoints ---- */
+        J.k = (u32)disk_open(J.d, &J.stor);
+        if ((int)J.k < 0) {
+            where(&g_x.devs[J.d], loc, sizeof(loc));
+            klog("usb: port %s: storage not set up (no slot or memory)\n", loc);
+            return 1;
+        }
+        g_x.disks[J.k].vid = J.vid;
+        g_x.disks[J.k].pid = J.pid;
+        AWAIT(wait_xfer(&g_x.devs[J.d], 0x00, 9, J.stor.config, 0, 0)); /* SET_CONFIGURATION */
+        if (!ok()) {
+            disk_close(&g_x.disks[J.k]);
+            goto fail;
+        }
+        AWAIT(wait_cmd(g_x.devs[J.d].in_phys, (TRB_CONFIG_EP << 10) | ((u32)g_x.devs[J.d].slot << 24)));
+        if (!ok()) {
+            disk_close(&g_x.disks[J.k]);
+            goto fail;
+        }
+        where(&g_x.devs[J.d], loc, sizeof(loc));
+        klog("usb: port %s %s-speed %04x:%04x storage, bulk in %x out %x mps %u\n", loc,
+             speed_name(g_x.devs[J.d].speed), J.vid, J.pid, J.stor.ep_in, J.stor.ep_out, J.stor.mps_in);
+        return 1;
+    }
     if (J.nif <= 0) {
-        klog("usb: port %s %s-speed %04x:%04x, not a boot keyboard, mouse or hub\n", loc,
+        klog("usb: port %s %s-speed %04x:%04x, not a boot keyboard, mouse, hub or storage\n", loc,
              speed_name(g_x.devs[J.d].speed), J.vid, J.pid);
         return 1; /* stays addressed and unused */
     }
@@ -918,6 +1411,32 @@ static void report(Endpoint *ep, const Trb *e) {
     doorbell(ep->slot, ep->dci);
 }
 
+/* A transfer event for a disk's TD: success on its last TRB, or a short
+ * packet or an error anywhere in it, ends the wait. */
+static void disk_event(UsbDisk *u, const Trb *e) {
+    u32 cc = e->status >> 24;
+    u32 residual = e->status & 0xFFFFFF;
+    u64 ptr = e->param;
+    if (cc == CC_SUCCESS && ptr != u->last_trb) {
+        return; /* an inner TRB (no IOC requested; tolerate it) */
+    }
+    /* Bytes moved: whole TRBs before the one reported, plus its part. */
+    u32 before = 0;
+    if (ptr >= u->td_ring && ptr < u->td_ring + (RING_TRBS - 1) * sizeof(Trb)) {
+        u32 at = (u32)((ptr - u->td_ring) / sizeof(Trb));
+        u32 first = (u32)((u->first_trb - u->td_ring) / sizeof(Trb));
+        u32 n = (at + (RING_TRBS - 1) - first) % (RING_TRBS - 1); /* the TD may wrap */
+        before = n * TWEAK_PAGE_SIZE; /* every TRB but the last is a full page */
+    }
+    u32 this_len = u->td_len - before < TWEAK_PAGE_SIZE ? u->td_len - before : TWEAK_PAGE_SIZE;
+    u->got = before + (residual < this_len ? this_len - residual : 0);
+    if (cc == CC_SUCCESS) {
+        u->got = u->td_len;
+    }
+    u->cc = cc;
+    u->done = 1;
+}
+
 static Endpoint *endpoint_of(u32 slot, u32 dci) {
     for (u32 i = 0; i < MAX_EPS; i++) {
         if (g_x.eps[i].used && !g_x.eps[i].dead && g_x.eps[i].slot == slot && g_x.eps[i].dci == dci) {
@@ -939,6 +1458,12 @@ static void event(const Trb *e) {
         return;
     }
     if (type == TRB_EV_COMMAND) {
+        if (!g_sync.done && g_sync.trb && e->param == g_sync.trb) {
+            g_sync.cc = cc;
+            g_sync.trb = 0;
+            g_sync.done = 1;
+            return;
+        }
         if (J.active && J.op == OP_CMD && e->param == J.trb) {
             J.cc = (int)cc;
             J.ev_slot = slot;
@@ -951,6 +1476,16 @@ static void event(const Trb *e) {
     }
     u32 dci = (e->control >> 16) & 0x1F;
     if (dci == 1) {
+        if (!g_sync.done && g_sync.trb && (e->param == g_sync.trb || cc != CC_SUCCESS)) {
+            for (u32 k = 0; k < MAX_DISKS; k++) {
+                if (g_x.disks[k].used && g_x.disks[k].slot == slot) {
+                    g_sync.cc = cc;
+                    g_sync.trb = 0;
+                    g_sync.done = 1;
+                    return;
+                }
+            }
+        }
         /* EP0: the end of the job's control transfer (success on the status
          * stage, or an error on any stage). */
         if (J.active && J.op == OP_XFER && slot == J.slot && (e->param == J.trb || cc != CC_SUCCESS)) {
@@ -958,6 +1493,13 @@ static void event(const Trb *e) {
             J.op = OP_NONE;
         }
         return;
+    }
+    for (u32 k = 0; k < MAX_DISKS; k++) {
+        UsbDisk *u = &g_x.disks[k];
+        if (u->used && u->slot == slot && (dci == u->dci_in || dci == u->dci_out) && !u->done && u->last_trb) {
+            disk_event(u, e);
+            return;
+        }
     }
     Endpoint *ep = endpoint_of(slot, dci);
     if (ep) {

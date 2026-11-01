@@ -15,3 +15,6 @@ void xhci_poll(void);
 void xhci_settle(u64 max_ticks);
 /* What enumeration found (for the boot report). */
 void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs);
+/* M16: sets up the USB mass storage devices found at boot and registers
+ * each as a block device; returns how many. */
+u32 xhci_storage_start(void);

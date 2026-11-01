@@ -23,6 +23,7 @@
 #include "tweak/elfexe.h"
 #include "tweak/heap.h"
 #include "tweak/hid.h"
+#include "tweak/usbstor.h"
 #include "tweak/input.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -790,6 +791,78 @@ static void test_hub(void) {
     reset_world("hub");
 }
 
+
+/* M16: a USB 3 stick (QEMU's usb-storage on a super-speed port): one
+ * interface, class 8 / SCSI / Bulk-Only, bulk IN 0x81 and OUT 0x02 with
+ * SuperSpeed companions. */
+static const u8 k_stick_config[] = {
+    9, 2, 44, 0, 1, 1, 0, 0x80, 50,
+    9, 4, 0, 0, 2, 8, 6, 0x50, 0,
+    7, 5, 0x81, 2, 0x00, 0x04, 0,
+    6, 48, 3, 0, 0, 0,
+    7, 5, 0x02, 2, 0x00, 0x04, 0,
+    6, 48, 15, 0, 0, 0,
+};
+
+static void test_usbstor(void) {
+    UsbStorageIface s;
+    CHECK(usb_parse_storage(k_stick_config, sizeof(k_stick_config), &s) == 1);
+    CHECK(s.config == 1 && s.iface == 0 && s.ep_in == 0x81 && s.ep_out == 0x02);
+    CHECK(s.mps_in == 1024 && s.mps_out == 1024 && s.burst_in == 3 && s.burst_out == 15);
+    /* Not storage: a hub, a CD-ROM-ish subclass, UAS (protocol 0x62). */
+    CHECK(usb_parse_storage(k_hub_config, sizeof(k_hub_config), &s) == 0);
+    u8 c[sizeof(k_stick_config)];
+    memcpy(c, k_stick_config, sizeof(c));
+    c[9 + 6] = 2;
+    CHECK(usb_parse_storage(c, sizeof(c), &s) == 0);
+    memcpy(c, k_stick_config, sizeof(c));
+    c[9 + 7] = 0x62;
+    CHECK(usb_parse_storage(c, sizeof(c), &s) == 0);
+    memcpy(c, k_stick_config, sizeof(c));
+    c[18 + 3] = 3; /* the IN endpoint is interrupt, not bulk */
+    CHECK(usb_parse_storage(c, sizeof(c), &s) == 0);
+    memcpy(c, k_stick_config, sizeof(c));
+    c[18] = 40; /* a descriptor runs past the end */
+    CHECK(usb_parse_storage(c, sizeof(c), &s) == -1);
+
+    /* CBW/CSW. */
+    u8 cbw[31], cdb[16];
+    u8 n = scsi_rw(cdb, 0, 0x12345678, 128);
+    CHECK(n == 10 && cdb[0] == 0x28 && cdb[2] == 0x12 && cdb[5] == 0x78 && cdb[7] == 0 && cdb[8] == 128);
+    usbstor_cbw(cbw, 7, 65536, 1, 0, cdb, n);
+    CHECK(cbw[0] == 'U' && cbw[1] == 'S' && cbw[2] == 'B' && cbw[3] == 'C' && cbw[4] == 7 && cbw[10] == 1);
+    CHECK(cbw[12] == 0x80 && cbw[14] == 10 && cbw[15] == 0x28);
+    u8 csw[13] = {'U', 'S', 'B', 'S', 7, 0, 0, 0, 0x10, 0, 0, 0, 0};
+    u32 residue = 0;
+    CHECK(usbstor_csw(csw, 13, 7, &residue) == 0 && residue == 16);
+    CHECK(usbstor_csw(csw, 13, 8, &residue) == -1 && usbstor_csw(csw, 12, 7, &residue) == -1);
+    csw[12] = 1;
+    CHECK(usbstor_csw(csw, 13, 7, &residue) == 1);
+    csw[12] = 3;
+    CHECK(usbstor_csw(csw, 13, 7, &residue) == -1);
+    csw[12] = 0;
+    csw[3] = 'X';
+    CHECK(usbstor_csw(csw, 13, 7, &residue) == -1);
+    /* Large disks need READ/WRITE(16). */
+    n = scsi_rw(cdb, 1, 0x100000000ull, 8);
+    CHECK(n == 16 && cdb[0] == 0x8A && cdb[5] == 1 && cdb[13] == 8);
+
+    /* Capacity: a 225 MiB stick; then one too big for READ CAPACITY(10). */
+    u64 blocks = 0;
+    u32 bs = 0;
+    const u8 cap10[8] = {0, 7, 0x0B, 0xFF, 0, 0, 2, 0};
+    CHECK(scsi_capacity10(cap10, 8, &blocks, &bs) == 0 && blocks == 0x70C00 && bs == 512);
+    const u8 big10[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 2, 0};
+    CHECK(scsi_capacity10(big10, 8, &blocks, &bs) == 1);
+    u8 cap16[32] = {0, 0, 0, 1, 0, 0, 0, 0xFF, 0, 0, 0x10, 0};
+    CHECK(scsi_capacity16(cap16, 32, &blocks, &bs) == 0 && blocks == 0x100000100ull && bs == 4096);
+    CHECK(scsi_capacity10(cap10, 7, &blocks, &bs) == -1);
+    const u8 sense[18] = {0x70, 0, 6};
+    CHECK(scsi_sense_key(sense, 18) == 6 && scsi_sense_key(sense, 2) == -1);
+    const u8 dsense[8] = {0x72, 2};
+    CHECK(scsi_sense_key(dsense, 8) == 2);
+}
+
 static void test_hid(void) {
     HidIface h[HID_MAX_IFACES];
     CHECK(hid_parse_config(k_kbd_config, sizeof(k_kbd_config), h, HID_MAX_IFACES) == 1);
@@ -986,6 +1059,7 @@ int main(int argc, char **argv) {
     test_sys_input();
     test_hid();
     test_hub();
+    test_usbstor();
     test_sys_display();
     printf("M8 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;
