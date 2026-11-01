@@ -25,6 +25,7 @@ void arch_cpu_describe(char vendor[13], u32 *family, u32 *model);
 
 void arch_paging_init(u64 pml4_phys);
 int arch_map4k(u64 virt, u64 phys, u64 flags);
+int arch_user_map_device4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags);
 int arch_map2m(u64 virt, u64 phys, u64 flags);
 int arch_unmap4k(u64 virt);
 /* Uncached (PCD|PWT), writable, NX kernel mapping for device registers. */

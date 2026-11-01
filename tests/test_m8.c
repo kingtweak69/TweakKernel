@@ -1066,6 +1066,14 @@ static void test_sys_display(void) {
     } else {
         printf("  display: simulated frames not contiguous, mapping cases skipped\n");
     }
+    /* A laptop framebuffer far above 4 GiB (seen on real hardware at
+     * 0x7e10000000): the session can still map it. */
+    FbInfo high = {0x7e10000000ULL, 16 * 4096, 64, 32, 128, TWEAK_FB_RGB};
+    display_init(&high);
+    Process *h = start("m8-highfb");
+    i64 hat = SYS1(TWEAK_SYS_DISPLAY_MAP, 0);
+    CHECK(hat > 0 && (hat & 0xFFFF) == 0 && leaf_prot_of(h, (u64)hat) == RW);
+    process_kill(h, 0, TWEAK_EXIT_KILLED, 0); /* unmapped, never handed to the PMM */
     FbInfo none = {0, 0, 0, 0, 0, TWEAK_FB_NONE};
     display_init(&none);
     for (int i = 0; i < 4; i++) pmm_free(fbp[i]);

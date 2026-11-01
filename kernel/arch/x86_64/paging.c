@@ -301,11 +301,11 @@ u64 arch_user_pml4_new(void) {
     return phys;
 }
 
-int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
+static int user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_limit) {
     if (((virt | phys | pml4_phys) & 0xFFF) != 0 || !g_use_hhdm || !pml4_phys || !phys) {
         return -1;
     }
-    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= TWEAK_PMM_MAX_PHYS || !user_leaf_flags_ok(flags)) {
+    if (virt == 0 || virt >= TWEAK_USER_LIMIT || phys >= phys_limit || !user_leaf_flags_ok(flags)) {
         return -1;
     }
     u64 *root = phys_ptr(pml4_phys & ~0xFFFULL);
@@ -329,6 +329,17 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
     invlpg(virt);
     return 0;
+}
+
+/* RAM the kernel manages (below TWEAK_PMM_MAX_PHYS). */
+int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
+    return user_map4k(pml4_phys, virt, phys, flags, TWEAK_PMM_MAX_PHYS);
+}
+
+/* Device memory (the framebuffer), anywhere the CPU can address: laptop
+ * firmware puts the framebuffer far above 4 GiB. Never freed to the PMM. */
+int arch_user_map_device4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
+    return user_map4k(pml4_phys, virt, phys, flags, 1ULL << 52);
 }
 
 int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {

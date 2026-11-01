@@ -645,8 +645,8 @@ int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
     u64 n = size / PAGE;
     for (u64 i = 0; i < n; i++) {
         arch_user_charge(vm->pages);
-        int bad = arch_user_map4k(vm->root, at + i * PAGE, phys + i * PAGE,
-                                  TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX);
+        int bad = arch_user_map_device4k(vm->root, at + i * PAGE, phys + i * PAGE,
+                                         TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX);
         arch_user_charge(0);
         if (bad) {
             unmap_view(vm, at, (u32)i);
