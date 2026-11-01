@@ -622,9 +622,11 @@ static void test_malformed(void) {
     CHECK(tweak_sem_release(sem, 0) == -TWEAK_ERR_INVAL);
     long w = tweak_handle_dup(sem, TWEAK_RIGHT_WAIT, 0);
     CHECK(tweak_sem_release(w, 1) == -TWEAK_ERR_PERM && tweak_close(w) == 0);
-    /* Thread exhaustion: threads run without handles and are counted out. */
+    /* Thread exhaustion: threads run without handles and are counted out.
+     * PROC_THREAD_MAX in include/tweak/kproc.h (64 since M15). */
+    enum { PROC_THREADS = 64 };
     unsigned long sbase = 0;
-    long res = tweak_vm_reserve(0, 16 * 8192, RW, TWEAK_VM_COMMIT);
+    long res = tweak_vm_reserve(0, PROC_THREADS * 8192, RW, TWEAK_VM_COMMIT);
     CHECK(res > 0);
     sbase = (unsigned long)res;
     int made = 0;
@@ -638,9 +640,9 @@ static void test_malformed(void) {
         }
         CHECK(tweak_close(h) == 0);
         made++;
-        CHECK(made < 16);
+        CHECK(made < PROC_THREADS);
     }
-    CHECK(made == 15); /* 16 threads per process including this one */
+    CHECK(made == PROC_THREADS - 1); /* including this one */
     CHECK(tweak_sem_release(sem, (unsigned long)made) == 0);
     tweak_sleep(3);
     /* All exited: a new thread can be created again. */

@@ -427,3 +427,5 @@ Banner `TweakKernel 0.15.0-m15`.
 |---|---|
 | `init: wall clock 20YY-MM-DD HH:MM:SS UTC` on every boot | `CLOCK_WALL` (97) returns the RTC time from boot plus elapsed ticks, and tweak-rt turns it into a UTC date |
 | M9 host tests: `CLOCK_WALL` is STATE before a clock is set, the exact boot time after it, plus 2.5 s after 250 ticks; `ABI_INFO` reports 98 calls and `WALL_CLOCK` | the call and its feature bit |
+| `m4: process exit` (in-kernel M4 suite) | a process can create 63 threads beside its first one (64 in all), and the 64th extra thread is refused with NOMEM |
+| M3 host tests: `sched takes a full-size table`, `sched rejects an oversized table` | the scheduler accepts the larger thread table |

@@ -1021,3 +1021,10 @@ Native (TweakWin's tlibc) need it for `CLOCK_REALTIME` and `time()`, and
 Windows programs need it for `GetSystemTime`. tweak-rt has
 `time::wall_ns()` and `time::utc()`. tsh has `date`, and init logs the time
 at start.
+
+M15 also raises the thread limits, which were sized for the first
+milestones and are too small for a C library's threads or a Windows
+program's: 64 threads per process (`PROC_THREAD_MAX`, was 16) and 128 in
+the system (`THREAD_CAP`, was 32). The scheduler's table check
+(`sched_check`) now takes up to `SCHED_SLOTS_MAX` (256) slots, and a static
+assertion keeps `THREAD_CAP` within it.

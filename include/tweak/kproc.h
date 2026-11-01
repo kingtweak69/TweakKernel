@@ -24,8 +24,9 @@
  */
 
 #define PROC_CAP 8
-#define THREAD_CAP 32
-#define PROC_THREAD_MAX 16
+#define THREAD_CAP 128
+#define PROC_THREAD_MAX 64
+_Static_assert(THREAD_CAP <= SCHED_SLOTS_MAX, "the scheduler takes the whole thread table");
 #define KSTACK_BYTES 16384u
 #define THREAD_APC_MAX 32u
 

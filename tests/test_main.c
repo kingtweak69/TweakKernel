@@ -289,6 +289,10 @@ static void test_m1(const char *kernel_elf) {
     expect(sched_check(blocked, 3) == 0 && sched_pick(blocked, 3, 0) == 2, "sched skips blocked");
     u8 zombie[2] = {PROC_ZOMBIE, PROC_BLOCKED};
     expect(sched_check(zombie, 2) == 0 && sched_pick(zombie, 2, 0) < 0, "sched skips zombie");
+    static u8 wide[SCHED_SLOTS_MAX + 1];
+    wide[SCHED_SLOTS_MAX - 1] = PROC_READY;
+    expect(sched_pick(wide, SCHED_SLOTS_MAX, 0) == SCHED_SLOTS_MAX - 1, "sched takes a full-size table");
+    expect(sched_check(wide, SCHED_SLOTS_MAX + 1) != 0, "sched rejects an oversized table");
 
     int port = port_create();
     expect(port >= 0, "port create");
