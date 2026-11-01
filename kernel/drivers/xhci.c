@@ -1139,6 +1139,13 @@ u32 xhci_init(void) {
     return 1;
 }
 
+void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
+    *devices = g_x.devices;
+    *keyboards = g_x.keyboards;
+    *mice = g_x.mice;
+    *hubs = g_x.hubs;
+}
+
 void xhci_settle(u64 max_ticks) {
     u64 deadline = timer_ticks() + max_ticks;
     while ((J.active || g_x.qcount) && timer_ticks() < deadline) {

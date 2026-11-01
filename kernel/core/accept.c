@@ -8,6 +8,10 @@
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
+#include "tweak/version.h"
+#include "tweak/blk.h"
+#include "tweak/display.h"
+#include "kernel/drivers/xhci.h"
 #include "tweak/native.h"
 #include "tweak/volume.h"
 
@@ -173,6 +177,54 @@ static int all_empty(void) {
     return proc_records_live() == 0 && thread_records_live() == 0;
 }
 
+static int m7_data_disk(void) {
+    if (volume_count() == 0) {
+        return 0;
+    }
+    const Volume *v = volume_get(0);
+    const char *want = "TWEAKGAMES";
+    if (v->kind != VOL_FAT) {
+        return 0;
+    }
+    for (int i = 0; want[i]; i++) {
+        if (v->fat.label[i] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* No TweakOS root on any volume: say so on screen, plainly, and idle (the
+ * timer keeps USB input polled). Returns 0 (nothing to run). */
+static int no_native(void) {
+    char brand[49];
+    arch_cpu_brand(brand);
+    TweakDisplayInfo di;
+    u32 dev = 0, kbd = 0, mice = 0, hubs = 0;
+    xhci_counts(&dev, &kbd, &mice, &hubs);
+    klog("\n");
+    klog("TweakKernel %s is running on this machine.\n", TWEAK_KERNEL_VERSION);
+    klog("  cpu      %s\n", brand);
+    klog("  memory   %u MiB usable\n", (unsigned)(pmm_usable_pages() >> 8));
+    if (display_info(&di) == 0) {
+        klog("  display  %ux%u\n", di.width, di.height);
+    }
+    for (u32 i = 0; i < blk_count(); i++) {
+        BlockDev *b = blk_get(i);
+        klog("  disk     %s, %u MiB\n", b->name, (unsigned)(b->sectors >> 11));
+    }
+    for (u32 i = 0; i < volume_count(); i++) {
+        const Volume *v = volume_get(i);
+        klog("  volume   %u: %s \"%s\" (read-only here)\n", i, v->kind == VOL_TFS ? "tweakfs" : "fat",
+             v->kind == VOL_TFS ? v->tfs->sb.label : v->fat.label);
+    }
+    klog("  usb      %u devices: %u keyboards, %u mice, %u hubs\n", dev, kbd, mice, hubs);
+    klog("No TweakOS root was found on these disks, so there is no shell to\n");
+    klog("start. Your disks were only read, never written. A photo of this\n");
+    klog("screen helps. Hold the power button to turn off.\n");
+    return 0;
+}
+
 int accept_idle(void) {
     g_new_work = 0;
     accept_check();
@@ -232,10 +284,11 @@ int accept_idle(void) {
             klog("m5: accounting procs=0 threads=0 objects=0 section-pages=0 free-pages=%u heap-pages=%u\n",
                  (unsigned)pmm_free_pages(), (unsigned)(heap_committed() / TWEAK_PAGE_SIZE));
             klog("M5_OK TweakKernel 0.6.0-m5\n");
-            /* M7 needs a data volume (QEMU attaches one as NVMe). */
-            if (volume_count() == 0) {
-                klog("m7: skipped, no data volume\n");
-                return 0;
+            /* M7 needs QEMU's test data disk (volume 0 "TWEAKGAMES"). On
+             * other machines, go straight to TweakOS Native. */
+            if (!m7_data_disk()) {
+                klog("m7: skipped, no test data disk\n");
+                return native_boot() == 0 ? 1 : no_native();
             }
             g_m7_started = 1;
             g_m7_pages = pmm_free_pages() + heap_committed() / TWEAK_PAGE_SIZE;
@@ -267,6 +320,7 @@ int accept_idle(void) {
             if (native_boot() == 0) {
                 return 1;
             }
+            no_native();
         } else {
             klog("m7: FAIL accounting procs=%u threads=%u objects=%u section-pages=%u leak=%d pages=%u/%u\n", procs,
                  threads, objs, (unsigned)spages, g_leak, (unsigned)now, (unsigned)g_m7_pages);

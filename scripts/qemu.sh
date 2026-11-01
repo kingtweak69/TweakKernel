@@ -546,5 +546,52 @@ if [ "$fail" -ne 0 ]; then
     tail -n 60 "$LOG4" >&2 || true
     exit 1
 fi
-echo "M15 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+# Boot 5: a PC that is not set up for TweakOS (a laptop). Its NVMe drive has
+# an EFI system partition and other data, and no TweakOS. The kernel must
+# boot, say plainly that there is no TweakOS root, and not change a byte of
+# the drive.
+LOG5="$BUILD/serial-laptop.log"
+FOREIGN="$BUILD/laptop-drive.img"
+cp "$IMG" "$FOREIGN"
+truncate -s 192M "$FOREIGN"
+python3 -c "import os,sys; f=open(sys.argv[1],'r+b'); f.seek(64<<20); f.write(os.urandom(64<<20))" "$FOREIGN"
+before="$(sha256sum "$FOREIGN" | cut -d' ' -f1)"
+SAVED_RUNDATA="$RUNDATA"
+RUNDATA="$FOREIGN"
+USB_INPUT="-device usb-kbd,bus=xhci.0,port=2"
+boot "$LOG5" laptop
+USB_INPUT=""
+RUNDATA="$SAVED_RUNDATA"
+for needle in \
+    "hw: cpu " \
+    "m7: skipped, no test data disk" \
+    "native: no TweakOS/System/init on any volume" \
+    "TweakKernel 0.15.0-m15 is running on this machine." \
+    "  cpu      " \
+    "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
+    "start. Your disks were only read, never written."
+do
+    if ! grep -qF "$needle" "$LOG5"; then
+        echo "missing serial marker (laptop boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:\|FAIL" "$LOG5"; then
+    echo "the laptop boot panicked or failed a self-test" >&2
+    fail=1
+fi
+if [ "$(sha256sum "$FOREIGN" | cut -d' ' -f1)" != "$before" ]; then
+    echo "the laptop boot changed the machine's own drive" >&2
+    fail=1
+fi
+if [ "$DRIVE_RC" -ne 0 ]; then
+    echo "laptop boot: the report did not reach the screen (drive $DRIVE_RC)" >&2
+    fail=1
+fi
+rm -f "$FOREIGN"
+if [ "$fail" -ne 0 ]; then
+    tail -n 40 "$LOG5" >&2 || true
+    exit 1
+fi
+echo "M15 acceptance passed (five boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png)"
 exit 0

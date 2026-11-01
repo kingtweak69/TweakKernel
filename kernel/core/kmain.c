@@ -168,6 +168,11 @@ void kmain(TweakHandoff *handoff) {
         vols += volume_scan(blk_get(i), i);
     }
     klog("storage: nvme=%u disks=%u volumes=%u\n", ctrls, blk_count(), vols);
+    {
+        char brand[49];
+        arch_cpu_brand(brand);
+        klog("hw: cpu %s, memory %u MiB usable\n", brand, (unsigned)(pmm_usable_pages() >> 8));
+    }
     /* M8: keyboard and display for the native session. */
     input_init();
     if (ps2_init() != 0) {

@@ -124,6 +124,8 @@ SCRIPTS = {
     "reboot": ("tsh: ready", REBOOT),
     "broken": ("init: self-test FAILED", []),
     "recovered": ("tsh: ready", RECOVERED),
+    # A PC that is not set up for TweakOS: the final report must be on screen.
+    "laptop": ("Hold the power button to turn off.", []),
 }
 
 KEYS = {
@@ -263,18 +265,21 @@ def main() -> int:
             break
         print(f"drive: ok  {command!r}")
     time.sleep(0.5)
-    if which != "session":
+    if which not in ("session", "laptop"):
         mon.cmd("quit")
         return 0 if ok else 1
-    ppm = f"{out_dir}/screen.ppm"
+    shot = "screen" if which == "session" else which
+    ppm = f"{out_dir}/{shot}.ppm"
     mon.cmd(f"screendump {ppm}")
     time.sleep(1)
     try:
         w, h, pix = read_ppm(ppm)
-        write_png(f"{out_dir}/screen.png", w, h, pix)
-        # Console text is drawn in the foreground colour 0xE6E1D6 on 0x14161A.
-        fg = sum(1 for i in range(0, len(pix), 3) if pix[i:i + 3] == b"\xe6\xe1\xd6")
-        bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] == b"\x14\x16\x1a") * 7
+        write_png(f"{out_dir}/{shot}.png", w, h, pix)
+        # The session console draws 0xE6E1D6 on 0x14161A; the kernel's own
+        # console (no session: the laptop boot) 0xE6C36A on black.
+        fgc, bgc = (b"\xe6\xe1\xd6", b"\x14\x16\x1a") if which == "session" else (b"\xe6\xc3\x6a", b"\x00\x00\x00")
+        fg = sum(1 for i in range(0, len(pix), 3) if pix[i:i + 3] == fgc)
+        bg = sum(1 for i in range(0, len(pix), 3 * 7) if pix[i:i + 3] == bgc) * 7
         print(f"drive: screenshot {w}x{h}: {fg} text pixels, ~{bg} background pixels")
         if fg < 2000 or bg < (w * h) // 2:
             print("drive: the screen does not show the console", file=sys.stderr)

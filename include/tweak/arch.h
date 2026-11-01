@@ -75,6 +75,9 @@ void arch_enter_user(struct InterruptFrame *frame) TWEAK_NORETURN;
  * XSAVE. FXSAVE uses only the first 512 bytes. */
 #define ARCH_FPU_BYTES 1024u
 int arch_fpu_init(void);
+/* The CPU's brand string (CPUID 0x80000002-4), NUL-terminated, at most 48
+ * characters; "unknown CPU" when the CPU has none. */
+void arch_cpu_brand(char out[49]);
 void arch_fpu_save(void *area);
 void arch_fpu_restore(const void *area);
 /* XCR0 components enabled for user state (TWEAK_XSTATE_*): x87|SSE always,

@@ -13,3 +13,5 @@ void xhci_poll(void);
 /* Boot: waits (up to max_ticks, with the tick running xhci_poll) until the
  * devices present at boot are set up, then logs what was found. */
 void xhci_settle(u64 max_ticks);
+/* What enumeration found (for the boot report). */
+void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs);

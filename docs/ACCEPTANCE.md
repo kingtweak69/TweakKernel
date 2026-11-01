@@ -429,3 +429,19 @@ Banner `TweakKernel 0.15.0-m15`.
 | M9 host tests: `CLOCK_WALL` is STATE before a clock is set, the exact boot time after it, plus 2.5 s after 250 ticks; `ABI_INFO` reports 98 calls and `WALL_CLOCK` | the call and its feature bit |
 | `m4: process exit` (in-kernel M4 suite) | a process can create 63 threads beside its first one (64 in all), and the 64th extra thread is refused with NOMEM |
 | M3 host tests: `sched takes a full-size table`, `sched rejects an oversized table` | the scheduler accepts the larger thread table |
+
+## Real hardware: the laptop boot
+
+A fifth QEMU boot stands in for a PC that is not set up for TweakOS. Its
+NVMe drive is a copy of the boot disk (GPT, EFI partition) followed by 64
+MiB of random data, and it holds no TweakOS. The boot must:
+
+- skip the M7 suite (`m7: skipped, no test data disk`), because that suite
+  needs QEMU's test disk;
+- find no init (`native: no TweakOS/System/init on any volume`);
+- print the hardware summary (`cpu`, `memory`, `display`, `disk`, `volume`,
+  `usb`), and the screenshot must show it on the kernel console;
+- leave the drive's SHA-256 unchanged.
+
+See `docs/REAL-HARDWARE.md` for writing the stick and booting it.
+
