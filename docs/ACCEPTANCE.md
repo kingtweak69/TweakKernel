@@ -384,3 +384,24 @@ interface, truncated); 20,000 mutated descriptors; interval conversion; and
 keyboard and mouse reports, including rollover and short reports, read back
 as events.
 
+## M13 acceptance
+
+In the first QEMU boot (banner `TweakKernel 0.13.0-m13`) the USB keyboard
+sits behind a USB hub (`usb-hub` on root port 2, `usb-kbd` on hub port 1)
+and the mouse is on root port 3. During the session the monitor plugs and
+unplugs devices.
+
+| Evidence | What it shows |
+|---|---|
+| `usb: port 6 full-speed 0409:55aa hub with 8 ports`, `usb: port 6.1 full-speed 0627:0001 keyboard ...`, `usb: devices=4 keyboards=1 mice=1 hubs=1` | The hub is set up and the keyboard behind it is found at boot |
+| `usb: port 6.1 first keyboard report`, and no `ps2: first key` | The session is typed through the hub |
+| `device_add usb-mouse,...,port=2.2` + `device_del mouse0` → `usb: port 6.2 ... mouse`, `usb: port 7 disconnected`, and `mouse` reports exactly `moved -7,+9 ... middle 1` | Hot-plug behind a hub and unplug on a root port; the new mouse works |
+| `device_add usb-kbd,...,port=4` → `usb: port 8 ... keyboard`; `device_del kbd0` → `usb: port 6.1 disconnected`; typing continues and `usb: port 8 first keyboard report` | Hot-plug on a root port; the keyboard behind the hub goes away cleanly |
+| `device_del hub` → `usb: port 6.2 disconnected`, then `usb: port 6 disconnected` | Unplugging a hub tears down what hangs off it, leaves first |
+
+Host evidence: `tests/test_m8.c` (455 checks, also under sanitizers) adds
+QEMU's hub configuration descriptor, hub descriptors (valid, USB 3 type,
+0 and 16 ports, short), port speeds from `wPortStatus`, route strings at
+every tier including too deep and bad port numbers, and the release of
+held keys when a keyboard disappears.
+

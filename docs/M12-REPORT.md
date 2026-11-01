@@ -48,7 +48,7 @@ Branch `develop/m7-acceptance`. Version `0.12.0-m12`. ABI 2; no new calls
 
 ## 4. Next
 
-1. USB hubs and hot-plug (needed for real PCs).
+1. USB hubs and hot-plug (done in M13).
 2. Report-protocol HID with a report descriptor parser (gamepads, gaming
    mice).
 3. Interrupts: IOAPIC and MSI, then interrupt-driven NVMe and xHCI.

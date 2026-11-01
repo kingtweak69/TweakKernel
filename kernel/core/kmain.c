@@ -176,6 +176,7 @@ void kmain(TweakHandoff *handoff) {
     /* M12: USB keyboards and mice, polled from the timer tick. */
     if (xhci_init()) {
         timer_set_hook(xhci_poll);
+        xhci_settle(500);
     }
     display_init(&handoff->fb);
     process_enter();

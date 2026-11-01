@@ -972,7 +972,26 @@ interrupt routing (no MSI or IOAPIC yet) at the cost of up to 10 ms of
 input latency. The HID decoder is pure code, so it is tested on the host
 with real and hostile descriptors; the controller logic is tested in QEMU.
 
-Not yet: hubs (a keyboard behind a hub, common on real hardware), hot-plug
-after boot, report-protocol HID (gaming mice with more buttons, absolute
-tablets), interrupts, and USB storage.
+Not yet (after M13): report-protocol HID (gaming mice with more buttons,
+absolute tablets, gamepads), USB 3 hubs, interrupts, and USB storage.
+
+## M13: USB hubs and hot-plug
+
+Version `0.13.0-m13`. On real PCs keyboards are often behind a hub, and
+people plug things in after boot. The xHCI driver now does both.
+
+All device work after the controller reset runs from the timer tick, which
+must never wait, so it is organised as **jobs**: "root port N changed" (from
+port status change events) and "port P of hub H changed" (from the hub's
+status-change endpoint). One job runs at a time. Each is a small coroutine:
+it submits a command or control transfer, records where it stopped, and
+resumes when the event ring delivers the completion. Every wait has a 2 s
+deadline. Both job kinds end in the same enumeration, which also handles
+route strings, transaction translators (low and full speed behind a high-speed
+hub) and hub slot contexts. A disconnect releases a keyboard's held keys,
+then disables the slots of the device and everything behind it, leaves
+first, and returns their pages. Boot-time devices go through the same path:
+`xhci_init` queues a job per root port and `xhci_settle` waits for the queue
+to drain before init starts. A control endpoint halted by a refused
+optional request is reset and moved past it.
 

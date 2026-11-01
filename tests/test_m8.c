@@ -11,7 +11,9 @@
  * M12 adds the USB HID layer (kernel/core/hid.c): configuration descriptor
  * parsing on real-device layouts, malformed and fuzzed descriptors, the
  * xHCI interval conversion, and keyboard/mouse boot reports turned into
- * input events read back through INPUT_READ. */
+ * input events read back through INPUT_READ. M13 adds hubs: hub interfaces
+ * and descriptors, port speeds, route strings, and releasing a vanished
+ * keyboard's keys. */
 #include "kstubs.h"
 
 #include "kernel/platform/pc/ps2.h"
@@ -738,6 +740,56 @@ static const u8 k_combo_config[] = {
     7, 5, 0x86, 3, 4, 0, 1,
 };
 
+/* QEMU's usb-hub: one hub interface with a 1-byte status-change endpoint. */
+static const u8 k_hub_config[] = {
+    9, 2, 25, 0, 1, 1, 0, 0xE0, 0,
+    9, 4, 0, 0, 1, 9, 0, 0, 0,
+    7, 5, 0x81, 3, 2, 0, 0xFF,
+};
+
+static void test_hub(void) {
+    HidIface h[HID_MAX_IFACES];
+    CHECK(hid_parse_config(k_hub_config, sizeof(k_hub_config), h, HID_MAX_IFACES) == 1);
+    CHECK(h[0].protocol == HID_PROTO_HUB && h[0].ep == 0x81 && h[0].max_packet == 2 && h[0].interval == 0xFF);
+    UsbHub hub;
+    const u8 hd[9] = {9, 0x29, 8, 0x60, 0, 50, 0, 0, 0xFF}; /* 8 ports, TT think time 3, 100 ms power good */
+    CHECK(usb_parse_hub(hd, 9, &hub) == 0 && hub.ports == 8 && hub.think_time == 3 && hub.power_good == 50);
+    u8 bad[9];
+    memcpy(bad, hd, 9);
+    bad[1] = 0x2A; /* a USB 3 hub descriptor */
+    CHECK(usb_parse_hub(bad, 9, &hub) == -1);
+    memcpy(bad, hd, 9);
+    bad[2] = 0;
+    CHECK(usb_parse_hub(bad, 9, &hub) == -1);
+    bad[2] = 16;
+    CHECK(usb_parse_hub(bad, 9, &hub) == -1);
+    CHECK(usb_parse_hub(hd, 6, &hub) == -1);
+    /* wPortStatus: connected, enabled, powered; low or high speed bits. */
+    CHECK(usb_hub_port_speed(0x0103) == 1 && usb_hub_port_speed(0x0303) == 2 && usb_hub_port_speed(0x0503) == 3);
+    /* Route strings: one nibble per hub tier below the root port. */
+    CHECK(usb_child_route(0, 0, 3) == 0x3 && usb_child_route(0x3, 1, 2) == 0x23 &&
+          usb_child_route(0x23, 2, 15) == 0xF23);
+    CHECK(usb_child_route(0x12345, 5, 1) == ~0u && usb_child_route(0, 0, 0) == ~0u && usb_child_route(0, 0, 16) == ~0u);
+    CHECK(usb_child_route(0x1234, 4, 9) == 0x91234);
+
+    /* A keyboard unplugged with keys down: they are released. */
+    Process *p = start("m13-hub");
+    TweakKeyEvent *ev = (TweakKeyEvent *)ubuf(p, 4096);
+    i64 k = SYS1(TWEAK_SYS_INPUT_OPEN, TWEAK_INPUT_KEYBOARD);
+    while (SYS3(TWEAK_SYS_INPUT_READ, k, ev, 64) > 0) {
+    }
+    HidKeyboard kb;
+    memset(&kb, 0, sizeof(kb));
+    u8 held[8] = {0x01, 0, 0x16, 0x07, 0, 0, 0, 0}; /* left ctrl + s + d */
+    hid_keyboard_report(&kb, held, 8);
+    hid_keyboard_release(&kb);
+    hid_keyboard_release(&kb); /* nothing more */
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 16) == 6 && ev[3].usage == 0xE0 && !ev[3].pressed && !ev[4].pressed &&
+          !ev[5].pressed && ev[5].mods == 0);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0);
+    reset_world("hub");
+}
+
 static void test_hid(void) {
     HidIface h[HID_MAX_IFACES];
     CHECK(hid_parse_config(k_kbd_config, sizeof(k_kbd_config), h, HID_MAX_IFACES) == 1);
@@ -933,6 +985,7 @@ int main(int argc, char **argv) {
     test_sys_pipe();
     test_sys_input();
     test_hid();
+    test_hub();
     test_sys_display();
     printf("M8 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;

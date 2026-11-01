@@ -33,14 +33,15 @@ int hid_parse_config(const u8 *d, u32 len, HidIface *out, int max) {
                 return -1;
             }
             cur = -1;
-            /* class HID, subclass boot, protocol keyboard or mouse; only the
-             * default alternate setting */
-            if (p[3] == 0 && p[5] == 3 && p[6] == 1 && (p[7] == HID_PROTO_KEYBOARD || p[7] == HID_PROTO_MOUSE) &&
-                n < max) {
+            /* class HID, subclass boot, protocol keyboard or mouse, or a hub;
+             * only the default alternate setting */
+            int boot = p[5] == 3 && p[6] == 1 && (p[7] == HID_PROTO_KEYBOARD || p[7] == HID_PROTO_MOUSE);
+            int hub = p[5] == 9;
+            if (p[3] == 0 && (boot || hub) && n < max) {
                 tweak_memset(&out[n], 0, sizeof(out[n]));
                 out[n].config = config;
                 out[n].iface = p[2];
-                out[n].protocol = p[7];
+                out[n].protocol = hub ? (u8)HID_PROTO_HUB : p[7];
                 cur = n;
             }
         } else if (p[1] == DT_ENDPOINT && cur >= 0) {
@@ -78,6 +79,27 @@ u8 hid_xhci_interval(u32 speed, u8 binterval) {
     return e < 3 ? 3 : e;
 }
 
+int usb_parse_hub(const u8 *d, u32 len, UsbHub *out) {
+    if (len < 7 || d[0] < 7 || d[1] != 0x29 || d[2] == 0 || d[2] > 15) {
+        return -1;
+    }
+    out->ports = d[2];
+    out->think_time = (u8)((d[3] >> 5) & 3);
+    out->power_good = d[5];
+    return 0;
+}
+
+u32 usb_hub_port_speed(u16 port_status) {
+    return (port_status & (1u << 9)) ? 2u : (port_status & (1u << 10)) ? 3u : 1u;
+}
+
+u32 usb_child_route(u32 route, u32 depth, u32 port) {
+    if (depth >= 5 || port == 0 || port > 15) {
+        return ~0u;
+    }
+    return route | (port << (4 * depth));
+}
+
 static int has(const u8 *keys, u8 usage) {
     for (int i = 0; i < 6; i++) {
         if (keys[i] == usage) {
@@ -113,6 +135,11 @@ void hid_keyboard_report(HidKeyboard *k, const u8 *r, u32 len) {
         }
     }
     tweak_memcpy(k->last, r, 8);
+}
+
+void hid_keyboard_release(HidKeyboard *k) {
+    u8 none[8] = {0};
+    hid_keyboard_report(k, none, 8);
 }
 
 void hid_mouse_report(const u8 *r, u32 len) {

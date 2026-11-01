@@ -30,8 +30,9 @@ BIG_CRC = f"{zlib.crc32(BIG) & 0xFFFFFFFF:08x}"
 # instead of typed keys.
 SCRIPT = [
     ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
-    # M12: this boot has a USB keyboard and mouse; everything is typed on the
-    # USB keyboard, and the mouse moves and clicks.
+    # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
+    # mouse; everything is typed on the USB keyboard, and the mouse moves
+    # and clicks.
     ("mouse", "tsh| move the mouse and click"),
     ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0", None),
     ("q", "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0"),
@@ -78,6 +79,17 @@ SCRIPT = [
     ("echo only until the next boot > /Users/test/temp.txt", None),
     ("cat /Users/test/temp.txt", "tsh| only until the next boot"),
     ("snap", "(rollback at next boot)"),
+    # M13: hot-plug. A mouse appears behind the hub and the first one goes;
+    # the new one must work. A keyboard appears on a root port and the hub's
+    # keyboard goes; typing must go on. Then the whole hub goes.
+    ("!device_add usb-mouse,bus=xhci.0,port=2.2,id=mouse1;device_del mouse0", "usb: port 6.2 full-speed 0627:0001 mouse"),
+    ("mouse", "tsh| move the mouse and click"),
+    ("!mouse_move -7 9;mouse_button 4;mouse_button 0", None),
+    ("q", "tsh| mouse: moved -7,+9  wheel +0  clicks: left 0 right 0 middle 1"),
+    ("!device_add usb-kbd,bus=xhci.0,port=4,id=kbd1", "usb: port 8 high-speed 0627:0001 keyboard"),
+    ("!device_del kbd0", "usb: port 6.1 disconnected"),
+    ("echo typed on the hot-plugged keyboard", "tsh| typed on the hot-plugged keyboard"),
+    ("!device_del hub", "usb: port 6 disconnected"),
     ("echo TweakOS Native session ok", "tsh| TweakOS Native session ok"),
 ]
 

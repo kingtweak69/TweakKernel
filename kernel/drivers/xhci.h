@@ -10,3 +10,6 @@ u32 xhci_init(void);
 /* Drains the event ring: input reports to the HID decoder. Called from the
  * timer tick; does nothing until xhci_init has finished. */
 void xhci_poll(void);
+/* Boot: waits (up to max_ticks, with the tick running xhci_poll) until the
+ * devices present at boot are set up, then logs what was found. */
+void xhci_settle(u64 max_ticks);

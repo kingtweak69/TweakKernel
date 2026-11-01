@@ -103,7 +103,7 @@ boot() {
     set -e
 }
 
-USB_INPUT="-device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0"
+USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0"
 boot "$LOG" session
 USB_INPUT=""
 if [ ! -f "$LOG" ]; then
@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.12.0-m12" \
+    "TweakKernel 0.13.0-m13" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -228,12 +228,19 @@ for needle in \
     "tfs: volume 2 rolled back to snapshot 1" \
     "tsh| base will be restored at the next boot" \
     "xhci: " \
-    "usb: devices=3 keyboards=1 mice=1" \
-    "keyboard ep 81" \
-    "mouse ep 81" \
-    "first keyboard report" \
-    "first mouse report" \
-    "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0"
+    "usb: port 6 full-speed 0409:55aa hub with 8 ports" \
+    "usb: port 6.1 full-speed 0627:0001 keyboard ep 81" \
+    "usb: port 7 high-speed 0627:0001 mouse ep 81" \
+    "usb: devices=4 keyboards=1 mice=1 hubs=1" \
+    "usb: port 6.1 first keyboard report" \
+    "usb: port 7 first mouse report" \
+    "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0" \
+    "usb: port 7 disconnected" \
+    "usb: port 6.2 first mouse report" \
+    "tsh| mouse: moved -7,+9  wheel +0  clicks: left 0 right 0 middle 1" \
+    "usb: port 8 first keyboard report" \
+    "usb: port 6.2 disconnected" \
+    "usb: port 6 disconnected"
 do
     if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
@@ -426,7 +433,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.12.0-m12" \
+    "TweakKernel 0.13.0-m13" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -435,7 +442,7 @@ for needle in \
     "tsh| no snapshots" \
     "tsh| TweakOS Native reboot ok" \
     "ps2: first key" \
-    "usb: devices=1 keyboards=0 mice=0"
+    "usb: devices=1 keyboards=0 mice=0 hubs=0"
 do
     if ! grep -qF "$needle" "$LOG2"; then
         echo "missing serial marker (second boot): $needle" >&2
@@ -536,5 +543,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 60 "$LOG4" >&2 || true
     exit 1
 fi
-echo "M12 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
+echo "M13 acceptance passed (four boots, QEMU status $QEMU_RC, screenshot build/screen.png)"
 exit 0
