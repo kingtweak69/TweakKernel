@@ -62,6 +62,19 @@ u64 pmm_free_pages(void) {
     return (u64)(SIM_PAGES - 1 - sim_live);
 }
 
+u64 pmm_usable_pages(void) {
+    return (u64)(SIM_PAGES - 1);
+}
+
+/* The boot report's hardware facts (no CPU or USB in the simulation). */
+void arch_cpu_brand(char out[49]) {
+    snprintf(out, 49, "host simulation");
+}
+
+void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
+    *devices = *keyboards = *mice = *hubs = 0;
+}
+
 void *arch_page_pointer(u64 phys, int hhdm) {
     (void)hhdm;
     if (phys / 4096 >= SIM_PAGES || !g_used[phys / 4096]) {
