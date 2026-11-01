@@ -43,6 +43,24 @@ static int heap_grow(u64 new_total) {
 }
 
 static volatile u32 g_worker_hits;
+static volatile int g_have_xhci;
+
+void input_driver_counters(void *info) {
+    TweakInputInfo *ii = info;
+    ps2_counters(&ii->ps2_present, &ii->ps2_irqs, &ii->ps2_bytes);
+    if (g_have_xhci) {
+        u32 devices = 0, hubs = 0;
+        xhci_counts(&devices, &ii->usb_keyboards, &ii->usb_mice, &hubs);
+    }
+}
+
+/* Every timer tick: USB (polled driver) and the PS/2 keyboard port. */
+static void input_tick(void) {
+    if (g_have_xhci) {
+        xhci_poll();
+    }
+    ps2_poll();
+}
 
 static void m0_worker(void) {
     g_worker_hits++;
@@ -185,8 +203,9 @@ void kmain(TweakHandoff *handoff) {
     }
     /* M12: USB keyboards and mice, polled from the timer tick. */
     u32 usb_disks = 0;
+    timer_set_hook(input_tick);
     if (xhci_init()) {
-        timer_set_hook(xhci_poll);
+        g_have_xhci = 1;
         xhci_settle(500);
         usb_disks = xhci_storage_start(); /* M16: USB sticks are disks too */
     }

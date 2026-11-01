@@ -24,6 +24,9 @@ void input_init(void);
 KObject *input_object(u32 device);
 /* Driver side: a key press/release with a HID usage (0 is ignored). */
 void input_key(u16 usage, int pressed);
+u32 input_key_count(void);
+/* Fills the driver counters of INPUT_INFO (PS/2 and USB; kmain.c). */
+void input_driver_counters(void *info);
 /* Driver side: relative motion, wheel steps and the buttons now held. A
  * motion event is merged into a pending one with the same buttons. */
 void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons);

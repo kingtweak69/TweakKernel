@@ -917,7 +917,7 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
                TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE |
                TWEAK_FEATURE_FS_SNAPSHOT | TWEAK_FEATURE_BOOT_TRIAL |
-               TWEAK_FEATURE_POINTER | TWEAK_FEATURE_WALL_CLOCK;
+               TWEAK_FEATURE_POINTER | TWEAK_FEATURE_WALL_CLOCK | TWEAK_FEATURE_INPUT_INFO;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -2379,6 +2379,17 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     case TWEAK_SYS_FS_BOOT_CONFIRM:
         ret = sys_fs_boot_confirm(a0);
         break;
+    case TWEAK_SYS_INPUT_INFO: {
+        TweakInputInfo ii;
+        tweak_memset(&ii, 0, sizeof(ii));
+        ii.size = sizeof(ii);
+        ii.version = 1;
+        input_driver_counters(&ii);
+        ii.keys = input_key_count();
+        ret = a1 < sizeof(ii) ? -TWEAK_ERR_INVAL
+              : copy_to_user(p->cr3, a0, &ii, sizeof(ii)) ? -TWEAK_ERR_FAULT : 0;
+        break;
+    }
     case TWEAK_SYS_CLOCK_WALL: {
         u64 ns = clock_now_ns();
         ret = ns ? (i64)ns : -TWEAK_ERR_STATE;

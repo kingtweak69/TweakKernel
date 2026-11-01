@@ -62,7 +62,14 @@ static u8 mod_bit(u16 usage) {
     }
 }
 
+static u32 g_keys;
+
+u32 input_key_count(void) {
+    return g_keys;
+}
+
 void input_key(u16 usage, int pressed) {
+    g_keys++;
     if (usage == 0 || g_in.obj.refs == 0) {
         return;
     }

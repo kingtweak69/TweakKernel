@@ -71,6 +71,10 @@ void arch_cpu_brand(char out[49]) {
     snprintf(out, 49, "host simulation");
 }
 
+void input_driver_counters(void *info) {
+    (void)info; /* no drivers in the simulation */
+}
+
 void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
     *devices = *keyboards = *mice = *hubs = 0;
 }

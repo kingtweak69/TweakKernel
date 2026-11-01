@@ -9,11 +9,17 @@
 #define STATUS 0x64
 #define CMD 0x64
 
-static void ps2_irq(u8 vector) {
-    (void)vector;
+static int g_present;
+static u32 g_irqs, g_bytes;
+
+/* Reads what the controller holds. From IRQ 1, and from every timer tick
+ * too: on some laptops the keyboard controller's interrupt never reaches
+ * the legacy PIC, and polling still gets the keys. */
+static void drain(void) {
     for (int i = 0; i < 16 && (arch_inb(STATUS) & 1); i++) {
         u8 st = arch_inb(STATUS);
         u8 b = arch_inb(DATA);
+        g_bytes++;
         if (st & 0x20) {
             continue; /* auxiliary (mouse) byte */
         }
@@ -28,7 +34,25 @@ static void ps2_irq(u8 vector) {
             input_key(usage, pressed);
         }
     }
+}
+
+static void ps2_irq(u8 vector) {
+    (void)vector;
+    g_irqs++;
+    drain();
     pic_eoi(1);
+}
+
+void ps2_poll(void) {
+    if (g_present) {
+        drain();
+    }
+}
+
+void ps2_counters(u32 *present, u32 *irqs, u32 *bytes) {
+    *present = (u32)g_present;
+    *irqs = g_irqs;
+    *bytes = g_bytes;
 }
 
 static int wait_write(void) {
@@ -87,6 +111,7 @@ int ps2_init(void) {
     arch_irq_install(33, ps2_irq);
     u8 mask = arch_inb(0x21);
     arch_outb(0x21, (u8)(mask & ~0x02));
-    klog("ps2: keyboard on irq1 cfg=%x\n", cfg);
+    g_present = 1;
+    klog("ps2: keyboard on irq1 cfg=%x (also polled)\n", cfg);
     return 0;
 }

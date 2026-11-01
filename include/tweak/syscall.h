@@ -122,7 +122,8 @@
 /* M11: boot trials (still ABI 2). */
 #define TWEAK_SYS_FS_BOOT_CONFIRM 96u
 #define TWEAK_SYS_CLOCK_WALL 97u /* M15: wall-clock nanoseconds since the Unix epoch */
-#define TWEAK_SYS_COUNT 98u
+#define TWEAK_SYS_INPUT_INFO 98u /* 0.16.5: what the input drivers have seen (TweakInputInfo) */
+#define TWEAK_SYS_COUNT 99u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -188,6 +189,7 @@
 #define TWEAK_FEATURE_BOOT_TRIAL (1u << 28)  /* M11: ROLLBACK_TRIAL, FS_BOOT_CONFIRM */
 #define TWEAK_FEATURE_POINTER (1u << 29)     /* M12: INPUT_OPEN(TWEAK_INPUT_POINTER) */
 #define TWEAK_FEATURE_WALL_CLOCK (1u << 30)  /* M15: CLOCK_WALL */
+#define TWEAK_FEATURE_INPUT_INFO (1u << 31)  /* INPUT_INFO */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -488,6 +490,19 @@ typedef struct {
     u32 time;   /* tick of the event */
 } TweakKeyEvent;
 _Static_assert(sizeof(TweakKeyEvent) == 8, "TweakKeyEvent v1 is 8 bytes");
+
+/* INPUT_INFO: counters of the input drivers, for diagnosing a keyboard
+ * that does nothing on real hardware. 32 bytes, version 1. */
+typedef struct {
+    u32 size, version;
+    u32 ps2_present;   /* an i8042 controller answered */
+    u32 ps2_irqs;      /* keyboard interrupts (IRQ 1) taken */
+    u32 ps2_bytes;     /* bytes read from the keyboard port (interrupt or poll) */
+    u32 usb_keyboards; /* USB boot keyboards in use */
+    u32 usb_mice;
+    u32 keys;          /* key events queued for programs */
+} TweakInputInfo;
+_Static_assert(sizeof(TweakInputInfo) == 32, "TweakInputInfo v1 is 32 bytes");
 
 /* INPUT_OPEN devices. */
 #define TWEAK_INPUT_KEYBOARD 0u

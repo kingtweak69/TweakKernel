@@ -273,6 +273,38 @@ impl Console {
         }
     }
 
+    /// The bottom row, until the first key: what the input drivers have
+    /// seen, refreshed every second.
+    fn input_status(&self) {
+        let Some(i) = tweak_rt::input::info() else {
+            return;
+        };
+        let text = alloc::format!(
+            "keyboard check: ps2 {} irq1 {} bytes {} | usb keyboards {} mice {} | keys {}   (press a key)",
+            if i.ps2_present != 0 { "yes" } else { "no" },
+            i.ps2_irqs,
+            i.ps2_bytes,
+            i.usb_keyboards,
+            i.usb_mice,
+            i.keys
+        );
+        let row = self.rows.saturating_sub(1);
+        for (col, b) in text.bytes().enumerate().take(self.cols as usize) {
+            self.glyph(col as u32, row, b, ACCENT, self.bg);
+        }
+    }
+
+    fn clear_status(&self) {
+        let row = self.rows.saturating_sub(1);
+        if row == self.cy {
+            return;
+        }
+        for col in 0..self.cols {
+            let (ch, fg) = self.cells[(row * self.cols + col) as usize];
+            self.glyph(col, row, ch, fg, self.bg);
+        }
+    }
+
     fn cursor(&self, on: bool) {
         if self.out != 0 {
             return; /* the terminal draws its own cursor */
@@ -364,6 +396,9 @@ struct Shell {
     stdin: i64,
     /// Input read while a program ran, not yet consumed.
     pending: Vec<u8>,
+    /// A key has arrived; until then a status line shows what the input
+    /// drivers see (real machines whose keyboard does nothing).
+    seen_key: bool,
 }
 
 impl Shell {
@@ -999,12 +1034,25 @@ impl Shell {
         self.con.cursor(true);
         loop {
             let n = match &self.kbd {
-                Some(k) => match k.read(&mut ev) {
-                    Ok(n) => n,
-                    Err(_) => return None,
+                Some(k) => loop {
+                    match k.poll(&mut ev) {
+                        Ok(0) => {}
+                        Ok(n) => break n,
+                        Err(_) => return None,
+                    }
+                    if self.seen_key {
+                        let _ = tweak_rt::handle::wait(k.handle(), None);
+                    } else {
+                        self.con.input_status();
+                        let _ = tweak_rt::handle::wait(k.handle(), Some(tweak_rt::time::HZ));
+                    }
                 },
                 None => return None,
             };
+            if !self.seen_key {
+                self.seen_key = true;
+                self.con.clear_status();
+            }
             for e in &ev[..n] {
                 let Some(key) = translate(e) else { continue };
                 self.con.cursor(false);
@@ -1065,6 +1113,7 @@ fn main() -> i32 {
         cwd: alloc::format!("{}:/", fs::root_volume()),
         stdin,
         pending: Vec::new(),
+        seen_key: false,
     };
     if let Some(fb) = &sh.con.fb {
         log!(

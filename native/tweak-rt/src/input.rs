@@ -56,6 +56,34 @@ impl Keyboard {
     }
 }
 
+/// What the kernel's input drivers have seen (`INPUT_INFO`): for finding out
+/// why a keyboard does nothing on a real machine.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct InputInfo {
+    pub size: u32,
+    pub version: u32,
+    pub ps2_present: u32,
+    pub ps2_irqs: u32,
+    pub ps2_bytes: u32,
+    pub usb_keyboards: u32,
+    pub usb_mice: u32,
+    pub keys: u32,
+}
+
+pub fn info() -> Option<InputInfo> {
+    let mut i = InputInfo::default();
+    let r = unsafe {
+        sys::call(
+            sys::INPUT_INFO,
+            &mut i as *mut InputInfo as u64,
+            core::mem::size_of::<InputInfo>() as u64,
+            0,
+        )
+    };
+    if r == 0 { Some(i) } else { None }
+}
+
 /// The mouse: pointer events from every mouse attached.
 pub struct Mouse {
     h: Handle,

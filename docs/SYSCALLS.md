@@ -755,3 +755,28 @@ Call 97 is appended. `ABI_INFO(1)` returns 98 and `ABI_INFO(2)` adds
 The value is the RTC reading taken at boot plus elapsed ticks, so it has
 tick resolution (10 ms). It moves forward with the tick and is never set
 from user mode. `TICKS` remains the monotonic clock.
+
+## 0.16.5 additive extension (still ABI 2)
+
+Call 98 is appended. `ABI_INFO(1)` returns 99 and `ABI_INFO(2)` adds
+`INPUT_INFO (1<<31)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 98 | `INPUT_INFO` | `TweakInputInfo*`, size (≥ 32) | 0; INVAL when the size is short |
+
+```c
+typedef struct {
+    u32 size, version;   /* 32, 1 */
+    u32 ps2_present;     /* an i8042 controller answered */
+    u32 ps2_irqs;        /* keyboard interrupts (IRQ 1) taken */
+    u32 ps2_bytes;       /* bytes read from the keyboard port */
+    u32 usb_keyboards, usb_mice;
+    u32 keys;            /* key events queued for programs */
+} TweakInputInfo;
+```
+
+It exists to diagnose a keyboard that does nothing on a real machine.
+`tsh` shows it on its bottom line until the first key arrives. The PS/2
+keyboard port is now also polled on every timer tick, for machines whose
+keyboard interrupt never reaches the legacy PIC.

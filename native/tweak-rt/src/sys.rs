@@ -48,6 +48,7 @@ pub const ROLLBACK_AT_BOOT: u64 = 1;
 pub const ROLLBACK_TRIAL: u64 = 2;
 pub const FS_BOOT_CONFIRM: u64 = 96;
 pub const CLOCK_WALL: u64 = 97;
+pub const INPUT_INFO: u64 = 98;
 pub const SNAPSHOT_SCHEDULED: u32 = 1;
 pub const SNAPSHOT_TRIAL: u32 = 2;
 

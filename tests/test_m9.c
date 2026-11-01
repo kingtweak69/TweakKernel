@@ -316,7 +316,14 @@ static void test_syscalls(void) {
     sim_ticks += 250;
     CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL + 2500000000ULL));
     CHECK(clock_now() == 1761436802ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 98);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 99);
+    /* INPUT_INFO: the input drivers' counters (none in the simulation). */
+    TweakInputInfo ii;
+    CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);
+    memcpy(&ii, out, sizeof(ii));
+    CHECK(ii.size == 32 && ii.version == 1 && ii.ps2_present == 0);
+    CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, 31, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK((u64)sys6(TWEAK_SYS_ABI_INFO, 2, 0, 0, 0, 0, 0) & TWEAK_FEATURE_INPUT_INFO);
     CHECK(sys6(TWEAK_SYS_ABI_INFO, 2, 0, 0, 0, 0, 0) & TWEAK_FEATURE_WALL_CLOCK);
 
     /* A failing device: the error is reported and the volume goes read-only. */
