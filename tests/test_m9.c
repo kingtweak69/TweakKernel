@@ -316,7 +316,7 @@ static void test_syscalls(void) {
     sim_ticks += 250;
     CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL + 2500000000ULL));
     CHECK(clock_now() == 1761436802ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 99);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 100);
     /* INPUT_INFO: the input drivers' counters (none in the simulation). */
     TweakInputInfo ii;
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);
@@ -325,6 +325,12 @@ static void test_syscalls(void) {
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, 31, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK((u64)sys6(TWEAK_SYS_ABI_INFO, 2, 0, 0, 0, 0, 0) & TWEAK_FEATURE_INPUT_INFO);
     CHECK(sys6(TWEAK_SYS_ABI_INFO, 2, 0, 0, 0, 0, 0) & TWEAK_FEATURE_WALL_CLOCK);
+    /* KLOG_READ (0.17.0): the newest bytes of the log (kstubs' ring holds
+     * "kstubs: log\n"), a zero capacity, and a buffer that isn't mapped. */
+    CHECK(sys6(TWEAK_SYS_KLOG_READ, (u64)(uptr)out, 5, 0, 0, 0, 0) == 5 && memcmp(out, " log\n", 5) == 0);
+    CHECK(sys6(TWEAK_SYS_KLOG_READ, (u64)(uptr)out, 4096, 0, 0, 0, 0) == 12 && memcmp(out, "kstubs: log\n", 12) == 0);
+    CHECK(sys6(TWEAK_SYS_KLOG_READ, (u64)(uptr)out, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_KLOG_READ, 0x10, 8, 0, 0, 0, 0) == -TWEAK_ERR_FAULT);
 
     /* A failing device: the error is reported and the volume goes read-only. */
     g_ram.fail_writes = 1;

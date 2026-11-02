@@ -232,7 +232,7 @@ static void test_m1(const char *kernel_elf) {
     expect(user_fault_contained(2, TWEAK_USER_CS) == 0, "nmi not contained");
     expect(user_fault_contained(18, TWEAK_USER_CS) == 0, "machine check not contained");
 
-    expect(!tweak_syscall_supported(99) && tweak_syscall_supported(TWEAK_SYS_EXIT), "syscall numbers");
+    expect(!tweak_syscall_supported(0x7FFF) && tweak_syscall_supported(TWEAK_SYS_KLOG_READ) && tweak_syscall_supported(TWEAK_SYS_EXIT), "syscall numbers");
     expect(TWEAK_ABI_VERSION == 2, "abi version");
     expect(tweak_syscall_supported(TWEAK_SYS_SLEEP) && tweak_syscall_supported(TWEAK_SYS_SPAWN) &&
                tweak_syscall_supported(TWEAK_SYS_WAIT) && tweak_syscall_supported(TWEAK_SYS_INHERIT),
