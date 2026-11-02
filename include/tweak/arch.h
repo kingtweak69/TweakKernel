@@ -23,6 +23,14 @@ void arch_outl(u16 port, u32 value);
 void arch_cpu_describe(char vendor[13], u32 *family, u32 *model);
 
 void arch_paging_init(u64 pml4_phys);
+/* M7: 1 << MAXPHYADDR (set from CPUID by arch_pat_init; 2^52 before). User
+ * leaves above it are refused. */
+void arch_paging_set_phys_limit(u64 limit);
+u64 arch_phys_limit(void);
+/* M7: program IA32_PAT (WB, WT, UC-, UC, WC, WT, UC-, UC) and read
+ * MAXPHYADDR. Returns 0, or -1 when the CPU has no PAT (WC then degrades to
+ * the MTRR default). */
+int arch_pat_init(void);
 int arch_map4k(u64 virt, u64 phys, u64 flags);
 int arch_map2m(u64 virt, u64 phys, u64 flags);
 int arch_unmap4k(u64 virt);
@@ -40,6 +48,8 @@ u64 arch_forge_stack(u64 stack_top, u64 entry);
 void arch_switch(u64 *old_rsp, u64 *new_rsp);
 
 void arch_paging_use_hhdm(void);
+/* Ensures the kernel PML4 entry covering virt exists (M7: MMIO slot). */
+int arch_kernel_slot(u64 virt);
 /* EFER.NXE is already set. NX writable kernel-half leaves, then new writable maps. */
 void arch_paging_apply_nx(void);
 u64 arch_user_pml4_new(void);

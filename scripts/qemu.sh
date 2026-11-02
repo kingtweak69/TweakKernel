@@ -1,11 +1,12 @@
 #!/bin/sh
-# Boot the TweakKernel disk image under QEMU and require the M0-M4 serial proof.
+# Boot the TweakKernel disk image under QEMU and require the M0-M6 serial proof.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 IMG="$BUILD/disk.img"
 LOG="$BUILD/serial.log"
-TIMEOUT="${QEMU_TIMEOUT:-45}"
+TIMEOUT="${QEMU_TIMEOUT:-60}"
+PYTHON_BIN="${PYTHON:-python3}"
 
 if [ ! -f "$IMG" ]; then
     echo "missing $IMG; run make first" >&2
@@ -33,6 +34,13 @@ pick_fw() {
     return 1
 }
 
+# TWEAK_FIRMWARE=bios boots the same image through QEMU's SeaBIOS (legacy
+# BIOS, as on Contabo VPSes) instead of OVMF.
+FIRMWARE="${TWEAK_FIRMWARE:-uefi}"
+if [ "$FIRMWARE" = bios ]; then
+    FW_ARGS=""
+    DISK_DEV="ide-hd,drive=disk,bootindex=0"
+else
 CODE=${OVMF_CODE:-$(pick_fw \
     /usr/share/OVMF/OVMF_CODE_4M.fd \
     /usr/share/ovmf/OVMF_CODE_4M.fd \
@@ -48,6 +56,9 @@ if [ -z "$CODE" ] || [ -z "$VARS_SRC" ]; then
     exit 1
 fi
 cp "$VARS_SRC" "$BUILD/OVMF_VARS.fd"
+    FW_ARGS="-drive if=pflash,format=raw,readonly=on,file=$CODE -drive if=pflash,format=raw,file=$BUILD/OVMF_VARS.fd -device qemu-xhci,id=xhci"
+    DISK_DEV="usb-storage,drive=disk,bootindex=0"
+fi
 
 case "$QEMU_BIN" in
     /opt/tweak-sys/*)
@@ -55,27 +66,60 @@ case "$QEMU_BIN" in
         ;;
 esac
 
-rm -f "$LOG" "$BUILD/debugcon.log"
+rm -f "$LOG" "$BUILD/debugcon.log" "$BUILD/m6-screen.ppm"
+# M7: an NVMe disk with a known first sector for the user-space driver to
+# read back, and an AMD IOMMU in front of every device.
+NVME_IMG="$BUILD/nvme.img"
+"$PYTHON_BIN" - "$NVME_IMG" <<'PY'
+import sys
+data = bytearray(16 << 20)
+sig = b"TWEAKNVME LBA0 " + bytes(range(256))
+data[:len(sig)] = sig
+data[512:512 + 12] = b"TWEAKNVME 1\0"
+data[4096 * 100:4096 * 100 + 16] = b"TWEAKNVME LBA800"
+open(sys.argv[1], "wb").write(data)
+PY
+# QEMU 10.1+ added amd-iommu's dma-remap property and defaults it to off:
+# the IOMMU then takes our tables and commands but emulated devices bypass
+# translation, so the NVMe would DMA to raw physical addresses. Older QEMU
+# always translates and rejects the property.
+if "$QEMU_BIN" -machine q35 -device amd-iommu,help 2>/dev/null | grep -q "dma-remap="; then
+    DEFAULT_IOMMU="-device amd-iommu,dma-remap=on"
+else
+    DEFAULT_IOMMU="-device amd-iommu"
+fi
+IOMMU_ARGS="${QEMU_IOMMU:-$DEFAULT_IOMMU}"
+MON="$BUILD/qemu-monitor.sock"
+rm -f "$MON"
+# M6: type into the guest's PS/2 keyboard once it is listening, then keep a
+# picture of the screen for the record.
+$PYTHON_BIN "$ROOT/scripts/qemu_monitor.py" "$MON" "$LOG" \
+    "m6: keyboard ready" "keys:a,b" \
+    "M6_OK" "screendump:$BUILD/m6-screen.ppm" &
+MON_PID=$!
 set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
+    -monitor unix:"$MON",server,nowait \
     -machine q35 \
-    -m 512M \
+    $IOMMU_ARGS \
+    -m "${QEMU_MEM:-6G}" \
     -smp 1 \
-    -cpu qemu64 \
+    -cpu "${QEMU_CPU:-qemu64}" \
     -no-reboot \
     -no-shutdown \
     -display none \
     -vga std \
     -nic none \
-    -drive if=pflash,format=raw,readonly=on,file="$CODE" \
-    -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
-    -device qemu-xhci,id=xhci \
+    $FW_ARGS \
     -drive id=disk,if=none,format=raw,file="$IMG" \
-    -device usb-storage,drive=disk,bootindex=0 \
+    -device "$DISK_DEV" \
+    -drive id=nvm,if=none,format=raw,file="$NVME_IMG" \
+    -device nvme,serial=tweak0001,drive=nvm \
     -serial file:"$LOG" \
     -debugcon file:"$BUILD/debugcon.log"
 QEMU_RC=$?
 set -e
+wait "$MON_PID" 2>/dev/null || true
 
 if [ ! -f "$LOG" ]; then
     echo "QEMU produced no serial log (status $QEMU_RC)" >&2
@@ -85,7 +129,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.6.0-m5" \
+    "TweakKernel 0.7.0-m6" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -151,14 +195,43 @@ for needle in \
     "m5: file" \
     "m5: completion" \
     "m5: accounting procs=0 threads=0 objects=0 section-pages=0" \
-    "M5_OK TweakKernel 0.6.0-m5"
+    "M5_OK TweakKernel 0.6.0-m5" \
+    "ps2: keyboard on irq1" \
+    "m6: terminal channel and tsh" \
+    "m6: framebuffer" \
+    "m6: keyboard scancodes" \
+    "m6: accounting procs=0 threads=0 objects=0 devices=released" \
+    "M6_OK TweakKernel 0.7.0-m6" \
+    "pat: wb wt uc- uc wc wt uc- uc" \
+    "pmm: above-4g" \
+    "acpi: rev=" \
+    "apic: lapic id=" \
+    "ioapic: id=" \
+    "timer: source=lapic" \
+    "via=ioapic" \
+    "pci: ecam seg=0" \
+    "nvme class=1.8.2 pcie msix" \
+    "functions via ecam" \
+    "iommu: amd-vi" \
+    "iommu: self-test ok" \
+    "TweakKernel 0.8.0-m7" \
+    "m7: claimed the nvme controller" \
+    "m7: config space filtered" \
+    "m7: msi-x vectors bound to events" \
+    "m7: controller enabled, admin queues in DMA memory" \
+    "m7: nvme read through iommu ok" \
+    "m7: iommu blocked device dma to unmapped, read-only and freed memory" \
+    "m7: released" \
+    "device: released " \
+    "m7: accounting procs=0 threads=0 objects=0 devices=0" \
+    "M7_OK TweakKernel 0.8.0-m7"
 do
     if ! grep -q "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2
         fail=1
     fi
 done
-if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
+if grep -q "m3: FAIL" "$LOG" || grep -q "m4: FAIL" "$LOG" || grep -q "m5: FAIL" "$LOG" || grep -q "m6: FAIL" "$LOG" || grep -q "m7: FAIL" "$LOG" || grep -q "acceptance: incomplete" "$LOG" || grep -q "PANIC:" "$LOG" || grep -q "fault: leaked" "$LOG" || grep -q "ud: leaked" "$LOG" ||
     grep -q "init: invalid accepted" "$LOG" || grep -q "reap: leak" "$LOG"; then
     echo "serial log contains PANIC or a leaked fault" >&2
     fail=1
@@ -261,6 +334,20 @@ if [ -n "$m5_line" ]; then
         [ -n "$n" ] && prev=$n
     done
 fi
+m6_line=$(first_line "M6_OK TweakKernel 0.7.0-m6")
+if [ -n "$m6_line" ]; then
+    prev=0
+    for earlier in "M5_OK TweakKernel 0.6.0-m5" "m6: terminal channel and tsh" "m6: framebuffer" \
+        "m6: keyboard ready" "m6: keyboard scancodes" "m6: done" "status=0 name=m6-main" "m6: accounting"
+    do
+        n=$(first_line "$earlier")
+        if [ -z "$n" ] || [ "$n" -ge "$m6_line" ] || [ "$n" -lt "$prev" ]; then
+            echo "M6_OK is not after (in order): $earlier" >&2
+            fail=1
+        fi
+        [ -n "$n" ] && prev=$n
+    done
+fi
 if [ "$QEMU_RC" -ne 124 ] && [ "$QEMU_RC" -ne 0 ]; then
     echo "unexpected QEMU failure: $QEMU_RC" >&2
     fail=1
@@ -270,5 +357,5 @@ if [ "$fail" -ne 0 ]; then
     tail -n 160 "$LOG" >&2 || true
     exit 1
 fi
-echo "M5 acceptance passed (QEMU status $QEMU_RC)"
+echo "M7 acceptance passed (QEMU status $QEMU_RC)"
 exit 0

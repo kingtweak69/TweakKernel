@@ -12,8 +12,17 @@
 #include "tweak/version.h"
 #include "tweak/vmm.h"
 #include "kernel/core/fbcon.h"
+#include "kernel/core/earlymark.h"
+#include "kernel/platform/pc/ps2.h"
+#include "tweak/dev.h"
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
+#include "kernel/platform/pc/apic.h"
+#include "kernel/platform/pc/delay.h"
+#include "tweak/device.h"
+#include "tweak/acpi.h"
+#include "tweak/pci.h"
+#include "tweak/iommu.h"
 #include "tweak_build.h"
 
 static u64 g_heap_mapped;
@@ -54,7 +63,7 @@ static void print_handoff(const TweakHandoff *h) {
     klog("entry=%p pml4=%p kernel-phys=%p-%p\n", (void *)h->kernel_entry, (void *)h->pml4_phys,
          (void *)h->kernel_phys_lo, (void *)h->kernel_phys_hi);
     if (h->rsdp_phys) {
-        klog("acpi: rsdp=%p recorded, not interpreted\n", (void *)h->rsdp_phys);
+        klog("acpi: rsdp=%p\n", (void *)h->rsdp_phys);
     } else {
         klog("acpi: rsdp not provided\n");
     }
@@ -78,11 +87,20 @@ static void print_handoff(const TweakHandoff *h) {
 }
 
 void kmain(TweakHandoff *handoff) {
+    early_mark(handoff, 5); /* cyan: kmain runs */
     FbInfo fb = {0};
-    if (handoff && handoff->fb.base != 0 && handoff->fb.base < TWEAK_IDENT_LIMIT) {
+    /* Any address: the loader identity-maps a framebuffer above 4 GiB too
+     * (laptops with resizable BAR put it hundreds of GiB up), and the
+     * console moves to its own mapping before the low half goes away. */
+    if (handoff && handoff->fb.base != 0) {
         fb = handoff->fb;
     }
     console_init(handoff ? &fb : 0);
+    /* Console setup clears the screen: redraw the whole row so a photo
+     * shows every step up to here, ending with blue (console set up). */
+    for (u32 step = 1; step <= 6; step++) {
+        early_mark(handoff, step);
+    }
     if (handoff == 0 || handoff->magic != TWEAK_HANDOFF_MAGIC ||
         handoff->version != TWEAK_HANDOFF_VERSION) {
         panic("bad TweakHandoff");
@@ -113,6 +131,42 @@ void kmain(TweakHandoff *handoff) {
     }
     klog("vmm: self-test ok hhdm=%p\n", (void *)TWEAK_HHDM_BASE);
 
+    /* M7: memory types, then RAM above 4 GiB. */
+    if (arch_pat_init() == 0) {
+        klog("pat: wb wt uc- uc wc wt uc- uc maxphys=%p\n", (void *)arch_phys_limit());
+    } else {
+        klog("pat: unavailable, write-combining degrades to MTRR types\n");
+    }
+    u64 hhdm_end = vmm_map_high(handoff->mem, handoff->mem_count);
+    if (pmm_init_high(handoff->mem, handoff->mem_count, hhdm_end) != 0) {
+        klog("pmm: high memory has no room for its bitmap, ignored\n");
+    }
+    for (u32 i = 0; i < handoff->reserve_count; i++) {
+        pmm_reserve(handoff->reserve[i].base, handoff->reserve[i].length);
+    }
+    if (handoff->fb.base && handoff->fb.size) {
+        pmm_reserve(handoff->fb.base, handoff->fb.size);
+    }
+    if (fbcon_ready() && handoff->fb.base && handoff->fb.size) {
+        u64 v = vmm_map_mmio(handoff->fb.base, handoff->fb.size, TWEAK_VMM_WC);
+        if (v) {
+            fbcon_use_mapping(v);
+            klog("fb: write-combining at %p\n", (void *)v);
+        }
+    }
+    if (fbcon_ready() && !fbcon_mapped() && handoff->fb.base + handoff->fb.size > TWEAK_HHDM_SIZE) {
+        /* Only the loader's identity map reaches it, and user address
+         * spaces don't carry that: stop drawing rather than fault later. */
+        klog("fb: no mapping above 4 GiB, console continues on serial only\n");
+        fbcon_detach();
+    }
+    int hi = pmm_high_self_test();
+    if (hi < 0) {
+        panic("high pmm self-test failed");
+    }
+    klog("pmm: above-4g %s pages=%u hhdm-end=%p total-free=%u\n", hi == 0 ? "self-test ok" : "none",
+         (unsigned)pmm_high_usable_pages(), (void *)hhdm_end, (unsigned)pmm_free_pages());
+
     if (heap_grow(4 * TWEAK_PAGE_SIZE) != 0) {
         panic("heap backing failed");
     }
@@ -135,6 +189,32 @@ void kmain(TweakHandoff *handoff) {
         panic("timer did not tick");
     }
     klog("timer: self-test ok ticks=%u source=pit\n", (unsigned)timer_ticks());
+    tsc_calibrate();
+
+    /* M7: ACPI tables, then move interrupts to the APICs when they exist. */
+    if (acpi_init(handoff->rsdp_phys) == 0 && apic_init() == 0 && apic_switch(100) == 0) {
+        u64 before = timer_ticks();
+        if (timer_wait_ticks(3, 400000000ULL) != 0) {
+            panic("lapic timer did not tick");
+        }
+        klog("timer: source=lapic ticks=%u->%u\n", (unsigned)before, (unsigned)timer_ticks());
+    } else {
+        klog("timer: source=pit (no usable APIC)\n");
+    }
+
+    (void)pci_init();
+    if (iommu_init() == 0) {
+        int rc = iommu_self_test();
+        if (rc != 0) {
+            klog("iommu: self-test failed rc=%d\n", rc);
+            panic("iommu self-test failed");
+        }
+        klog("iommu: self-test ok (domain map, lookup, unmap, invalidate, completion wait)\n");
+    }
+    device_init();
+
+    fbdev_init(&handoff->fb);
+    (void)ps2_init();
 
     task_init();
     task_spawn("m0-worker", m0_worker);

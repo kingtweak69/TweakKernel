@@ -27,6 +27,5 @@ void pit_init(u32 hz) {
     arch_outb(PIT_CH0, (u8)(div & 0xFF));
     arch_outb(PIT_CH0, (u8)((div >> 8) & 0xFF));
     arch_irq_install(32, pit_irq);
-    u8 mask = arch_inb(0x21);
-    arch_outb(0x21, (u8)(mask & ~0x01));
+    pic_unmask(0);
 }

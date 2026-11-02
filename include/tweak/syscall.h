@@ -90,7 +90,29 @@
 #define TWEAK_SYS_COMPLETION_GET 68u
 #define TWEAK_SYS_IO_SUBMIT 69u
 #define TWEAK_SYS_IO_CANCEL 70u
-#define TWEAK_SYS_COUNT 71u
+/* M6: devices, terminal channels, spawning with handles. */
+#define TWEAK_SYS_FB_ACQUIRE 71u
+#define TWEAK_SYS_INPUT_OPEN 72u
+#define TWEAK_SYS_INPUT_READ 73u
+#define TWEAK_SYS_TERM_CREATE 74u
+#define TWEAK_SYS_TERM_READ 75u
+#define TWEAK_SYS_TERM_WRITE 76u
+#define TWEAK_SYS_TERM_CONTROL 77u
+#define TWEAK_SYS_TERM_QUERY 78u
+#define TWEAK_SYS_SPAWN_EX 79u
+#define TWEAK_SYS_INHERIT_EX 80u
+/* M7: device handles (docs/DRIVERS.md). A driver claims one PCI function,
+ * maps its register windows, binds its MSI/MSI-X vectors to events and
+ * allocates DMA memory that only that device can reach (IOMMU). */
+#define TWEAK_SYS_DEVICE_LIST 81u
+#define TWEAK_SYS_DEVICE_CLAIM 82u
+#define TWEAK_SYS_DEVICE_CONFIG 83u
+#define TWEAK_SYS_DEVICE_MAP_REGION 84u
+#define TWEAK_SYS_DEVICE_IRQ 85u
+#define TWEAK_SYS_DMA_ALLOC 86u
+#define TWEAK_SYS_DMA_FREE 87u
+#define TWEAK_SYS_DEVICE_RESET 88u
+#define TWEAK_SYS_COUNT 89u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -133,6 +155,10 @@
 #define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
 #define TWEAK_FEATURE_FILE (1u << 18)
 #define TWEAK_FEATURE_COMPLETION (1u << 19)
+#define TWEAK_FEATURE_FB (1u << 20)
+#define TWEAK_FEATURE_INPUT (1u << 21)
+#define TWEAK_FEATURE_TERM (1u << 22)
+#define TWEAK_FEATURE_SPAWN_EX (1u << 23)
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -178,6 +204,7 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 #define TWEAK_VM_TYPE_FIXED 1u
 #define TWEAK_VM_TYPE_PRIVATE 2u
 #define TWEAK_VM_TYPE_SECTION 3u
+#define TWEAK_VM_TYPE_DEVICE 4u
 typedef struct {
     u64 base;
     u64 size;
@@ -305,4 +332,112 @@ typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
 _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_IO_REQUEST_VERSION 1u
 
+/* ---- M6 ---- */
+
+/* FB_ACQUIRE result, 32 bytes. format is the UEFI GOP pixel format, 4 bytes
+ * per pixel: 0 = bytes R,G,B,x (a u32 pixel is 0x00BBGGRR), 1 = bytes B,G,R,x
+ * (a u32 pixel is 0x00RRGGBB). */
+typedef struct {
+    u64 va;     /* first pixel in the caller's address space */
+    u64 size;   /* mapped bytes from va */
+    u32 width;
+    u32 height;
+    u32 stride; /* pixels per scanline */
+    u32 format;
+} TweakFbInfo;
+_Static_assert(sizeof(TweakFbInfo) == 32, "TweakFbInfo v1 is 32 bytes");
+
+/* TERM_CREATE writes {host, client}. */
+#define TWEAK_TERM_HOST 0u
+#define TWEAK_TERM_CLIENT 1u
+/* TERM_CONTROL ops. Host end: */
+#define TWEAK_TERM_INTERRUPT 1u /* flushes IN, raises EV_INTERRUPT */
+#define TWEAK_TERM_SUSPEND 2u   /* raises EV_SUSPEND */
+#define TWEAK_TERM_EOF 3u       /* the client's next read of an empty IN returns 0 */
+#define TWEAK_TERM_RESIZE 4u    /* arg = cols | rows << 16; raises EV_RESIZE */
+/* Client end: */
+#define TWEAK_TERM_SET_MODE 16u    /* arg = TWEAK_TERM_MODE_* */
+#define TWEAK_TERM_TAKE_EVENTS 17u /* returns and clears pending events */
+#define TWEAK_TERM_MODE_HIDDEN_INPUT 1u /* input is not echoed (a password prompt) */
+#define TWEAK_TERM_MODE_MASK 1u
+#define TWEAK_TERM_EV_INTERRUPT 1u
+#define TWEAK_TERM_EV_SUSPEND 2u
+#define TWEAK_TERM_EV_RESIZE 4u
+
+typedef struct { /* TERM_QUERY, 32 bytes */
+    u16 cols;
+    u16 rows;
+    u32 mode;
+    u32 events;
+    u32 in_used;  /* bytes queued host -> client */
+    u32 out_used; /* bytes queued client -> host */
+    u32 peer_open;
+    u32 side; /* TWEAK_TERM_HOST or TWEAK_TERM_CLIENT */
+    u32 reserved;
+} TweakTermInfo;
+_Static_assert(sizeof(TweakTermInfo) == 32, "TweakTermInfo v1 is 32 bytes");
+
+/* SPAWN_EX passes up to this many handles; the child reads them with
+ * INHERIT_EX(index). */
+#define TWEAK_SPAWN_HANDLES 4u
+
 int tweak_syscall_supported(u64 id);
+
+/* ---- M7 device ABI ---- */
+
+/* TweakDeviceBar.flags */
+#define TWEAK_BAR_MEM32 1u
+#define TWEAK_BAR_MEM64 2u
+#define TWEAK_BAR_IO 3u
+#define TWEAK_BAR_KIND_MASK 0xFu
+#define TWEAK_BAR_PREFETCH 0x10u
+
+typedef struct {
+    u64 size;
+    u32 index;
+    u32 flags;
+} TweakDeviceBar;
+
+typedef struct {
+    u32 address; /* segment << 16 | bus << 8 | device << 3 | function */
+    u16 vendor;
+    u16 device;
+    u8 class_code;
+    u8 subclass;
+    u8 prog_if;
+    u8 revision;
+    u16 msix_count;
+    u8 msi;
+    u8 claimed;
+    u32 bar_count;
+    u32 config_size;
+    TweakDeviceBar bar[6];
+} TweakDeviceInfo;
+
+/* DEVICE_CONFIG(handle, offset, width | TWEAK_CONFIG_WRITE, value): width
+ * 1, 2 or 4, naturally aligned. Reads return the value. Writes are refused
+ * for the BARs, expansion ROM, interrupt line/pin and the MSI/MSI-X
+ * capabilities (the kernel owns those); the command register keeps only
+ * I/O, memory, bus master, SERR, parity and INTx-disable bits. */
+#define TWEAK_CONFIG_WRITE 0x100u
+
+/* DEVICE_MAP_REGION(handle, bar index, flags, TweakRegionInfo *): uncached
+ * unless TWEAK_MAP_WC (prefetchable BARs only). Pages holding the MSI-X
+ * table or PBA are left unmapped. */
+#define TWEAK_MAP_WC 1u
+typedef struct {
+    u64 va;
+    u64 size;
+} TweakRegionInfo;
+
+/* DMA_ALLOC(handle, bytes, flags, TweakDmaInfo *): zeroed, pinned memory
+ * mapped read/write in the caller and at iova in the device's IOMMU domain
+ * (read-only for the device with TWEAK_DMA_DEVICE_READONLY). At most 4 MiB
+ * per buffer. DMA_FREE(handle, iova) revokes the device's access; the
+ * caller's view stays until it unmaps it (SECTION_UNMAP). */
+#define TWEAK_DMA_DEVICE_READONLY 1u
+typedef struct {
+    u64 va;
+    u64 iova;
+    u64 size;
+} TweakDmaInfo;

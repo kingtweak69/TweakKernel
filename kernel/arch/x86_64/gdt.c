@@ -42,8 +42,8 @@ void arch_gdt_init(void) {
     g_tss.iopb = sizeof(g_tss);
     write_desc(1, 0, 0, 0x9A, 0x20);
     write_desc(2, 0, 0, 0x92, 0x00);
-    /* STAR[63:48] is 0x28, so SYSRET loads SS from index 6 (0x30) and 64-bit
-     * CS from index 7 (0x38). Index 5 (selector 0x28/0x2B) is the SYSRET
+    /* STAR[63:48] is 0x2B, so SYSRET loads SS 0x33 (index 6) and 64-bit
+     * CS 0x3B (index 7). Index 5 (selector 0x28/0x2B) is the SYSRET
      * compatibility-mode CS base. SYSRET forges its CS/SS hidden state and
      * never reads these entries, so index 5's *contents* are unused; only
      * its slot position matters for that arithmetic.

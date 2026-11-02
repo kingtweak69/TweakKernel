@@ -353,7 +353,7 @@ static void test_vm(void) {
     CHECK(tweak_vm_reserve(fixed, 4096, RW, 2) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_reserve(0xFFFF800000000000UL, 4096, RW, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_reserve(0x7FFFFFFFF000UL, 8192, RW, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_vm_reserve(0xA00000, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* legacy window */
+    CHECK(tweak_vm_reserve(LEGACY_MAP_BASE, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* legacy window */
     CHECK(tweak_vm_reserve(0x400000, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* image */
     CHECK(tweak_vm_reserve(fixed, 16 * 4096, RW, 0) == (long)fixed);
     CHECK(tweak_vm_reserve(fixed + 4096, 4096, RW, 0) == -TWEAK_ERR_STATE);
@@ -395,7 +395,7 @@ static void test_vm(void) {
     CHECK(tweak_vm_commit(fixed + 4096, 4096, RW) == 0 && p[512] == 0); /* fresh zero page */
     CHECK(tweak_vm_decommit(fixed, 64 * 4096) == -TWEAK_ERR_FAULT);
     CHECK(tweak_vm_release(fixed + 4096) == -TWEAK_ERR_FAULT);
-    CHECK(tweak_vm_release(0xA00000) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_vm_release(LEGACY_MAP_BASE) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_release(fixed) == 0 && tweak_vm_release(fixed) == -TWEAK_ERR_FAULT);
     CHECK(tweak_vm_query(fixed, &q, sizeof(q)) == 0 && q.state == TWEAK_VM_STATE_FREE);
     CHECK(tweak_vm_query(0xFFFF800000000000UL, &q, sizeof(q)) == -TWEAK_ERR_INVAL);

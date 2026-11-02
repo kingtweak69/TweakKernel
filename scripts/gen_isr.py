@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate x86_64 ISR stubs and the IDT function table."""
 
+import sys
 from pathlib import Path
 
 ERR = {8, 10, 11, 12, 13, 14, 17, 21, 29, 30}
@@ -54,7 +55,8 @@ def main() -> None:
     hdr.append("static void (*const g_isr[256])(void) = {")
     hdr.append(",\n".join(f"    isr_{vec}" for vec in range(256)))
     hdr.append("};")
-    root = Path(__file__).resolve().parents[1] / "build"
+    # Output directory: argv[1] when given (make passes $(BUILD)), else build/.
+    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "build"
     root.mkdir(parents=True, exist_ok=True)
     (root / "isr.S").write_text("\n".join(asm) + "\n", encoding="utf-8")
     (root / "isr_table.h").write_text("\n".join(hdr) + "\n", encoding="utf-8")

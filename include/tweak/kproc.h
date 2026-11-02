@@ -74,6 +74,8 @@ typedef struct Process {
     int parent_slot;
     u64 parent_pid;
     i64 inherit_id;
+    i64 inherit_ex[4]; /* M6: handles passed by SPAWN_EX, 0 once closed */
+    u32 inherit_count;
     i64 exit_status;
     u32 exit_reason;
     u64 exit_detail;

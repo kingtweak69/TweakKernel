@@ -5,3 +5,4 @@ build/
 *.img
 *.fd
 .DS_Store
+hw-nvme.conf

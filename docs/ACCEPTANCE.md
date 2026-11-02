@@ -194,3 +194,36 @@ features in ring 3 on real hardware. XSAVE/AVX is host-simulated and reasoned
 for hardware: qemu64 has no XSAVE, so the kernel takes the FXSAVE fallback
 (the `fpu:` boot line reports which). The QEMU default timeout is 45 s;
 M5_OK appears after about 15–22 s under TCG.
+
+## M7 acceptance
+
+`make qemu` boots q35 with 6 GiB of RAM (`QEMU_MEM`), an AMD IOMMU
+(`QEMU_IOMMU`) and an NVMe disk whose first sectors `scripts/qemu.sh` writes
+with known signatures. Every M0–M6 marker is still required, then these, and
+no `m7: FAIL`, `acceptance: incomplete` or `PANIC:`. The banner is
+`TweakKernel 0.8.0-m7`.
+
+| Marker | Evidence |
+|---|---|
+| `pat: wb wt uc- uc wc wt uc- uc` | Kernel: PAT programmed and read back |
+| `pmm: above-4g` | Kernel: high RAM bitmap built and self-tested (or reported absent) |
+| `acpi: rev=` | Kernel: RSDP and XSDT/RSDT checksums valid, tables listed |
+| `apic: lapic id=`, `ioapic: id=` | Kernel: LAPIC enabled, IOAPICs mapped from the MADT |
+| `timer: source=lapic` | Kernel: the calibrated LAPIC timer ticks after the PIT is masked |
+| `via=ioapic` | Kernel: the keyboard IRQ is routed through the IOAPIC (the M6 keyboard test then passes on it) |
+| `pci: ecam seg=0`, `nvme class=1.8.2 pcie msix`, `functions via ecam` | Kernel: ECAM mapped, the NVMe controller found with MSI-X |
+| `iommu: amd-vi`, `iommu: self-test ok` | Kernel: IOMMU enabled with every function blocked; domain map/lookup/unmap and invalidation round-trip through the command buffer |
+| `m7: claimed the nvme controller` | Ring 3: listing, refusals (bridge, absent function, second claim), claim |
+| `m7: config space filtered` | Ring 3: config reads; BAR/interrupt-line writes refused; reserved command bits dropped |
+| `m7: msi-x vectors bound to events` | Ring 3: two MSI-X entries bound to events; bad index and non-event handle refused |
+| `m7: controller enabled, admin queues in DMA memory` | Ring 3: controller reset and enabled with queues in IOMMU-mapped memory |
+| `m7: nvme read through iommu ok` | Ring 3: Identify (serial `tweak0001`), namespace size, I/O queue pair, LBA 0 and LBA 800 read and checked |
+| `m7: iommu blocked device dma to unmapped, read-only and freed memory` | Ring 3: device writes into a device-read-only buffer, a freed buffer and a never-mapped IOVA leave memory untouched |
+| `m7: released`, `device: released ` | Ring 3 then kernel: FLR, unbind, unmap, close; the function is unclaimed and blocked again |
+| `m7: accounting procs=0 threads=0 objects=0 devices=0` | Kernel: no process, object, claimed device, vector or DMA buffer remains; pages balanced (a few page-table pages allowed for first-time register windows) |
+| `M7_OK TweakKernel 0.8.0-m7` | Kernel, after `m7-main` exited 0 and the accounting above |
+
+The same run must pass with `TWEAK_FIRMWARE=bios` (SeaBIOS) and with
+`QEMU_MEM=512M` (no RAM above 4 GiB). QEMU 8.2 limits are listed in
+`M7-REPORT.md`: no x2APIC under TCG, and no AMD-Vi fault events.
+

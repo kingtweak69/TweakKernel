@@ -26,6 +26,17 @@ link the kernel.
 
 ## Boot path
 
+Two loaders produce the same `TweakHandoff`: the UEFI application below,
+and the legacy BIOS loader in `boot/bios` (stage 1 in the protective MBR,
+stage 2 in a GPT BIOS boot partition; see the README's Firmware section).
+The BIOS loader fills `mem[]` from E820 (`efi_type` 0), takes the
+framebuffer from VESA (32 bpp, `TWEAK_FB_BGR` for the usual red-at-bit-16
+layout), scans for the RSDP, and reports the firmware vendor as
+`PC BIOS (legacy boot)`. Its page tables and handoff live between 1 and
+2 MiB, below the kernel's load address, and are reserved like the UEFI
+loader's.
+
+
 `BOOTX64.EFI` is an EFI application (PE32+ subsystem 10). It is produced by
 linking a position-independent ELF (`-shared -Bsymbolic`) with
 `linker/elf_x86_64_efi.lds`, then `scripts/elf2efi.sh` converts it with

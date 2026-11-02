@@ -33,7 +33,11 @@ void arch_syscall_init(void) {
     wrmsr(MSR_EFER, efer);
     arch_paging_apply_nx();
     /* M4: user x87/SSE is owned per thread (see fpu.c), not trapped with CR0.TS. */
-    wrmsr(MSR_STAR, ((u64)0x28 << 48) | ((u64)TWEAK_KERNEL_CS << 32));
+    /* SYSRET base 0x2B, not 0x28: Intel ORs RPL 3 into both selectors SYSRET
+     * loads, but AMD only into CS and takes SS as STAR[63:48] + 8 verbatim.
+     * With 0x28, ring 3 ran with SS 0x30 (RPL 0) on AMD, interrupts saved
+     * that, and the IRETQ back to it raised #GP(0x30). */
+    wrmsr(MSR_STAR, ((u64)0x2B << 48) | ((u64)TWEAK_KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, (u64)(uptr)syscall_entry);
     /* Compatibility-mode SYSCALL (AMD) must never dispatch through a
      * reset-state CSTAR. It is unreachable while the GDT exposes no DPL3
@@ -157,4 +161,35 @@ void arch_cpu_describe(char vendor[13], u32 *family, u32 *model) {
     u32 ext_model = (a >> 16) & 0xF;
     *family = base_family + ((base_family == 0xF) ? ext_family : 0);
     *model = base_model + ((base_family == 0x6 || base_family == 0xF) ? (ext_model << 4) : 0);
+}
+
+/* PAT entries: 0 WB, 1 WT, 2 UC-, 3 UC, 4 WC, 5 WT, 6 UC-, 7 UC (layout.h). */
+#define PAT_VALUE 0x0007040100070406ULL
+#define MSR_PAT 0x277u
+
+int arch_pat_init(void) {
+    u32 a, b, c, d;
+    cpuid(0x80000000u, &a, &b, &c, &d);
+    if (a >= 0x80000008u) {
+        cpuid(0x80000008u, &a, &b, &c, &d);
+        u32 bits = a & 0xFF;
+        if (bits >= 32 && bits <= 52) {
+            arch_paging_set_phys_limit(1ULL << bits);
+        }
+    }
+    cpuid(1, &a, &b, &c, &d);
+    if ((d & (1u << 16)) == 0) {
+        return -1;
+    }
+    u64 flags;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags)::"memory");
+    /* SDM 11.12.4: flush before changing memory types under live mappings. */
+    __asm__ volatile("wbinvd" ::: "memory");
+    wrmsr(MSR_PAT, PAT_VALUE);
+    __asm__ volatile("wbinvd" ::: "memory");
+    arch_load_cr3(arch_read_cr3());
+    if (flags & 0x200) {
+        __asm__ volatile("sti");
+    }
+    return rdmsr(MSR_PAT) == PAT_VALUE ? 0 : -1;
 }

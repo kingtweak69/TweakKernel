@@ -455,3 +455,133 @@ typedef struct { u32 size, version, op, flags;                        /* IO REQU
 * **Namespace.** Global, flat, case-sensitive; names 1–63 bytes of printable
   ASCII; a name holds no reference and vanishes with the object, so a lookup
   is never stale and an id is never resurrected.
+
+## M6 additive extension (still ABI 2)
+
+What a full-screen terminal emulator needs: the screen, the keyboard, a
+terminal channel to the program it runs, and a way to hand that channel to
+the program. `ABI_INFO(SYSCALLS)` is 81; features add `FB` (bit 20),
+`INPUT` (21), `TERM` (22) and `SPAWN_EX` (23). Handle types: `FB` 12,
+`INPUT` 13, `TERM` 14. `VM_QUERY` reports a mapped framebuffer as type
+`DEVICE` (4).
+
+| # | Name | Arguments | Result |
+| --- | --- | --- | --- |
+| 71 | `FB_ACQUIRE` | `TweakFbInfo *out` | FB handle (QUERY, MANAGE) |
+| 72 | `INPUT_OPEN` | | INPUT handle (READ, WAIT, QUERY) |
+| 73 | `INPUT_READ` | handle, buf, len | bytes, or AGAIN when empty |
+| 74 | `TERM_CREATE` | `i64 out[2]` | 0; `out` = {host, client} |
+| 75 | `TERM_READ` | handle, buf, len | bytes; 0 = EOF (client); AGAIN; STATE = peer gone |
+| 76 | `TERM_WRITE` | handle, buf, len | bytes (may be partial); AGAIN when full; STATE = peer gone |
+| 77 | `TERM_CONTROL` | handle, op, arg | 0, or the events for `TAKE_EVENTS` |
+| 78 | `TERM_QUERY` | handle, `TweakTermInfo *` | 0 |
+| 79 | `SPAWN_EX` | name, len, `const i64 *handles`, count ≤ 4 | PROC handle |
+| 80 | `INHERIT_EX` | index | the child's copy of `handles[index]`, or BADH |
+
+```c
+typedef struct { u64 va, size; u32 width, height, stride, format; } TweakFbInfo;  /* 32 bytes */
+typedef struct { u16 cols, rows; u32 mode, events, in_used, out_used,
+                 peer_open, side, reserved; } TweakTermInfo;                    /* 32 bytes */
+```
+
+`format` is the UEFI GOP pixel format: 0 = bytes R,G,B,x (a `u32` pixel is
+`0x00BBGGRR`), 1 = bytes B,G,R,x (`0x00RRGGBB`). `stride` is in pixels.
+
+### Contracts
+
+* **Framebuffer.** One owner at a time (`STATE` otherwise, and when there is
+  no linear framebuffer). The mapping is a device region: read/write,
+  no-exec, never a `VM_*` target; `SECTION_UNMAP(base)` removes it. The
+  frames belong to the display and are never freed. The mapping and the
+  handle each hold a reference, so ownership ends when both are gone
+  (process exit does both). While owned, the kernel console draws nothing
+  (serial keeps logging); on release it clears the screen and resumes.
+* **Keyboard.** One opener at a time; opening flushes keys nobody was
+  listening for. Bytes are raw PS/2 scancode set 1 (controller translation
+  on), queued by IRQ1 into a 512-byte ring; overflow drops the newest bytes.
+  Signaled while bytes are queued. Decoding is the reader's job.
+* **Terminal channel.** IN (host to client) holds 4 KiB, OUT (client to
+  host) 16 KiB; one call moves at most 4 KiB. Nothing blocks: `AGAIN` means
+  wait on the handle. An end is signaled when it can read, when its peer has
+  closed, when its last write returned `AGAIN` and room has appeared (until a
+  write succeeds), and — client end — while control events or an EOF are
+  pending. Delivered bytes are wiped from kernel memory (they may be a
+  password). Host controls: `INTERRUPT` (1; also discards queued IN),
+  `SUSPEND` (2), `EOF` (3; the client's next read of an empty IN returns 0
+  once), `RESIZE` (4; `arg = cols | rows << 16`, both nonzero). Client
+  controls: `SET_MODE` (16; `HIDDEN_INPUT` = 1 says input is not being
+  echoed), `TAKE_EVENTS` (17; returns and clears `INTERRUPT` 1, `SUSPEND` 2,
+  `RESIZE` 4). The other side's controls are `PERM`. There is no line
+  discipline: echo and line editing are the client program's.
+* **SPAWN_EX.** Validates every handle (any type but legacy MAP) before
+  creating anything; each is duplicated into the child with the rights the
+  parent holds. All or nothing. `INHERIT_EX` is `BADH` past the count or
+  once the child closed that handle.
+
+## M7 additive extension (still ABI 2): device handles
+
+Drivers are ordinary processes (see `DRIVERS.md`). A driver claims one PCI
+function and gets exactly that function's resources: its register windows,
+its interrupts, and DMA memory that the IOMMU lets that device (and nothing
+else) reach. New handle type `HANDLE_DEVICE` (15).
+
+| # | Call | Arguments | Result |
+|---|---|---|---|
+| 81 | `DEVICE_LIST` | `TweakDeviceInfo *out, max` | number of functions (fills up to `max`) |
+| 82 | `DEVICE_CLAIM` | `address` (`seg << 16 \| bus << 8 \| dev << 3 \| fn`) | device handle (READ, WRITE, MANAGE, QUERY) |
+| 83 | `DEVICE_CONFIG` | `h, offset, width \| TWEAK_CONFIG_WRITE (0x100), value` | value read, or 0 for a write |
+| 84 | `DEVICE_MAP_REGION` | `h, bar, flags (TWEAK_MAP_WC = 1), TweakRegionInfo *out` | 0 |
+| 85 | `DEVICE_IRQ` | `h, index, event handle (0 = unbind)` | the CPU vector used |
+| 86 | `DMA_ALLOC` | `h, bytes, flags (TWEAK_DMA_DEVICE_READONLY = 1), TweakDmaInfo *out` | 0 |
+| 87 | `DMA_FREE` | `h, iova` | 0 |
+| 88 | `DEVICE_RESET` | `h` | 0, or `NOSYS` without function-level reset |
+
+```c
+typedef struct { u64 size; u32 index; u32 flags; } TweakDeviceBar;   /* flags: 1 mem32, 2 mem64, 3 io; 0x10 prefetchable */
+typedef struct {
+    u32 address; u16 vendor, device;
+    u8 class_code, subclass, prog_if, revision;
+    u16 msix_count; u8 msi, claimed;      /* claimed: owned, or never claimable */
+    u32 bar_count, config_size;
+    TweakDeviceBar bar[6];
+} TweakDeviceInfo;                                                     /* 120 bytes */
+typedef struct { u64 va, size; } TweakRegionInfo;                      /* 16 bytes */
+typedef struct { u64 va, iova, size; } TweakDmaInfo;                   /* 24 bytes */
+```
+
+### Contracts
+
+* **Claiming.** Exclusive (`STATE` while owned). Only endpoints: bridges,
+  host bridges and the IOMMU are never claimable (`STATE`). Refused (`STATE`)
+  when the machine has no IOMMU, because a claimed device could otherwise
+  DMA anywhere. Claiming moves the function into a new IOMMU domain, masks
+  its MSI-X entries, and enables memory decoding and bus mastering with
+  INTx off.
+* **Config space.** Reads anywhere inside the function's config space (4 KiB
+  with ECAM, 256 bytes otherwise), widths 1/2/4, naturally aligned
+  (`INVAL`). Writes are `PERM` for the standard header from 0x10 (BARs,
+  ROM, interrupt line/pin) and for the MSI and MSI-X capabilities. The
+  command register keeps only I/O, memory, bus master, parity, SERR and
+  INTx-disable; status bits are write-1-to-clear.
+* **Register windows.** Memory BARs of at least a page; uncached, or
+  write-combining for prefetchable BARs (`INVAL` otherwise). A device region
+  as in M6: read/write, no-exec, removed with `SECTION_UNMAP(va)`. The pages
+  holding the MSI-X table and PBA are left unmapped (touching them faults):
+  only the kernel programs interrupt messages.
+* **Interrupts.** `index` is an MSI-X entry (or 0 for MSI). The event needs
+  `SIGNAL`; the device holds a reference to it while bound. Each interrupt
+  sets the event (auto-reset events wake one waiter). Rebinding replaces the
+  old binding. Needs an APIC (`INVAL` otherwise). No INTx.
+* **DMA.** Zeroed, pinned memory (a section, so at most 4 MiB), mapped in
+  the caller read/write and in the device's domain at `iova` (from 256 MiB
+  up, with an unmapped guard page after each buffer), device-writable unless
+  `TWEAK_DMA_DEVICE_READONLY`. At most 16 per device. `DMA_FREE` revokes the
+  device's access (IOTLB invalidated before it returns); the caller's view
+  stays until `SECTION_UNMAP`.
+* **Reset.** Function-level reset when the function supports it; the
+  standard header is restored and bound interrupts reprogrammed.
+* **Release.** The device lives while its handle or a register-window
+  mapping does. On release the kernel masks its interrupts and frees their
+  vectors, stops bus mastering, resets it (FLR when supported), blocks it in
+  the IOMMU, and only then unpins its DMA memory.
+
