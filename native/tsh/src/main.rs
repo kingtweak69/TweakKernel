@@ -649,10 +649,35 @@ impl Shell {
         self.con
             .line("  mouse           show mouse motion and clicks until a key is pressed");
         self.con
+            .line("  log [word]      the kernel log (lines with <word>; e.g. log gpu)");
+        self.con
             .line("  sleep <s>       wait up to 60 seconds (keys typed meanwhile are kept)");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
+    }
+
+    fn kernel_log(&mut self, word: Option<&str>) {
+        let mut buf = vec![0u8; 64 * 1024];
+        let Some(n) = tweak_rt::time::kernel_log(&mut buf) else {
+            self.con.line("log: this kernel has no log to read (TweakKernel 0.17.0 or later)");
+            return;
+        };
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        // The ring may start in the middle of a line: drop that part.
+        let lines: Vec<&str> = text.lines().skip(if n == buf.len() { 1 } else { 0 }).collect();
+        match word {
+            Some(w) => {
+                for l in lines.iter().filter(|l| l.contains(w)) {
+                    self.con.line(l);
+                }
+            }
+            None => {
+                for l in &lines[lines.len().saturating_sub(60)..] {
+                    self.con.line(l);
+                }
+            }
+        }
     }
 
     fn snap(&mut self, args: &[&str]) {
@@ -945,6 +970,7 @@ impl Shell {
             },
             "snap" | "snapshot" => self.snap(rest),
             "mouse" => self.mouse(),
+            "log" | "dmesg" => self.kernel_log(rest.first().copied()),
             "sleep" => match rest.first().and_then(|a| a.parse::<u64>().ok()) {
                 Some(secs) if secs <= 60 => tweak_rt::time::sleep_ticks(secs * tweak_rt::time::HZ),
                 _ => self.con.line("usage: sleep <seconds, 0-60>"),

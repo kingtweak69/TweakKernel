@@ -31,6 +31,8 @@ BIG_CRC = f"{zlib.crc32(BIG) & 0xFFFFFFFF:08x}"
 # instead of typed keys.
 SCRIPT = [
     ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
+    # 0.17.0: the kernel log, filtered: QEMU's standard VGA from the GPU survey.
+    ("log gpu", ["tsh| gpu: 0:1.0 QEMU 1234:1111 class 0300", "tsh| gpu: the screen"]),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.

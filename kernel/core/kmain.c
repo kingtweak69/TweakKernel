@@ -17,6 +17,7 @@
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
 #include "kernel/drivers/nvme.h"
+#include "kernel/drivers/gpu.h"
 #include "kernel/platform/pc/ps2.h"
 #include "kernel/platform/pc/rtc.h"
 #include "tweak/clock.h"
@@ -208,6 +209,8 @@ void kmain(TweakHandoff *handoff) {
     /* M7: storage. Must run before the first user address space exists, so
      * every user PML4 inherits the kernel MMIO window. */
     u32 ctrls = nvme_init();
+    /* 0.17.0: what GPUs this machine has (read-only). */
+    gpu_survey(handoff->fb.base);
     {
         char brand[49];
         arch_cpu_brand(brand);

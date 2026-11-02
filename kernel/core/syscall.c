@@ -2398,6 +2398,19 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
               : copy_to_user(p->cr3, a0, &ii, sizeof(ii)) ? -TWEAK_ERR_FAULT : 0;
         break;
     }
+    case TWEAK_SYS_KLOG_READ: {
+        const char *sa, *sb;
+        u64 na, nb;
+        if (a1 == 0) {
+            ret = -TWEAK_ERR_INVAL;
+            break;
+        }
+        klog_segments(a1, &sa, &na, &sb, &nb);
+        ret = (na && copy_to_user(p->cr3, a0, sa, na)) || (nb && copy_to_user(p->cr3, a0 + na, sb, nb))
+                  ? -TWEAK_ERR_FAULT
+                  : (i64)(na + nb);
+        break;
+    }
     case TWEAK_SYS_CLOCK_WALL: {
         u64 ns = clock_now_ns();
         ret = ns ? (i64)ns : -TWEAK_ERR_STATE;

@@ -185,6 +185,9 @@ for needle in \
     "vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES" \
     "vol: 1 nvme0 part 2 fat16 label=TWEAKDATA2" \
     "storage: nvme=1 usb=1 disks=2 volumes=4" \
+    "gpu: 0:1.0 QEMU 1234:1111 class 0300" \
+    "gpu: the screen (framebuffer 0x" \
+    ") is on 0:1.0 (1234:1111) bar0" \
     "usb: usb0 QEMU     QEMU HARDDISK   , 33 MiB" \
     "vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL" \
     "m7: volumes" \

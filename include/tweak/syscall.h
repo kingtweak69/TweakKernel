@@ -123,7 +123,8 @@
 #define TWEAK_SYS_FS_BOOT_CONFIRM 96u
 #define TWEAK_SYS_CLOCK_WALL 97u /* M15: wall-clock nanoseconds since the Unix epoch */
 #define TWEAK_SYS_INPUT_INFO 98u /* 0.16.5: what the input drivers have seen (TweakInputInfo) */
-#define TWEAK_SYS_COUNT 99u
+#define TWEAK_SYS_KLOG_READ 99u  /* 0.17.0: buffer, capacity -> the newest kernel log bytes */
+#define TWEAK_SYS_COUNT 100u
 
 #define TWEAK_ABI_VERSION 2u
 

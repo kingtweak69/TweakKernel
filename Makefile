@@ -73,6 +73,8 @@ KERNEL_SRCS := \
 	kernel/platform/pc/rtc.c \
 	kernel/drivers/nvme.c \
 	kernel/drivers/xhci.c \
+	kernel/drivers/gpu.c \
+	kernel/core/amdip.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
 	kernel/arch/x86_64/paging.c \
@@ -382,3 +384,16 @@ test-sanitize-m9: $(BUILD)/user_blobs.c $(BUILD)/data.img $(BUILD)/tfs-test.img
 	$(BUILD)/san-tfs-host $(BUILD)/tfs-test.img $(BUILD)/san-tfs-test-out.img | tail -1
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m9-host $(M9_HOST_SRCS)
 	$(BUILD)/san-m9-host $(BUILD)/data.img
+
+# 0.17.0: the AMD IP discovery parser (GPU survey).
+GPU_HOST_SRCS := tests/test_gpu.c kernel/core/amdip.c kernel/core/string.c
+$(BUILD)/gpu-host-tests: $(GPU_HOST_SRCS) include/tweak/amdip.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ $(GPU_HOST_SRCS)
+.PHONY: test-gpu test-sanitize-gpu
+test-gpu: $(BUILD)/gpu-host-tests
+	$(BUILD)/gpu-host-tests
+test: test-gpu
+test-sanitize: test-sanitize-gpu
+test-sanitize-gpu:
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-gpu-host $(GPU_HOST_SRCS)
+	$(BUILD)/san-gpu-host

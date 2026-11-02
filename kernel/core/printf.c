@@ -5,9 +5,29 @@
 #include "kernel/core/fbcon.h"
 #include "kernel/platform/pc/uart.h"
 
+static char g_ring[TWEAK_KLOG_RING];
+static u64 g_ring_total;
+
 static void putc_both(char c) {
     uart_putc(c);
     fbcon_putc(c);
+    if (c != '\r') {
+        g_ring[g_ring_total % TWEAK_KLOG_RING] = c;
+        g_ring_total++;
+    }
+}
+
+void klog_segments(u64 cap, const char **a, u64 *na, const char **b, u64 *nb) {
+    u64 n = g_ring_total < TWEAK_KLOG_RING ? g_ring_total : TWEAK_KLOG_RING;
+    if (cap < n) {
+        n = cap;
+    }
+    const u64 start = (g_ring_total - n) % TWEAK_KLOG_RING;
+    const u64 first = TWEAK_KLOG_RING - start < n ? TWEAK_KLOG_RING - start : n;
+    *a = g_ring + start;
+    *na = first;
+    *b = g_ring;
+    *nb = n - first;
 }
 
 void console_init(const FbInfo *fb) {

@@ -164,6 +164,15 @@ void console_write(const char *s, u64 n) {
     if (!sim_quiet) fwrite(s, 1, n, stdout);
 }
 
+void klog_segments(u64 cap, const char **a, u64 *na, const char **b, u64 *nb) {
+    static const char text[] = "kstubs: log\n";
+    u64 n = cap < sizeof(text) - 1 ? cap : sizeof(text) - 1;
+    *a = text + sizeof(text) - 1 - n;
+    *na = n;
+    *b = text;
+    *nb = 0;
+}
+
 void klog(const char *fmt, ...) {
     if (sim_quiet) return;
     va_list ap;

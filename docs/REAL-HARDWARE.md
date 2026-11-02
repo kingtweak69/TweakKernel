@@ -99,6 +99,7 @@ hardware. Also useful:
   - `storage:` and `vol:` (drives and volumes),
   - `usb:` (USB devices),
   - `ps2:` (PS/2 controller),
+  - `gpu:` (graphics, 0.17.0: see below),
   - any `PANIC` or `FAIL`.
 - **If the screen stays black or the machine resets,** note how far the log
   got.
@@ -110,6 +111,29 @@ hardware. Also useful:
   - touchpads that aren't USB or PS/2 mice (I2C-HID) are not supported;
   - up to four USB (xHCI) controllers are driven (0.16.8; earlier kernels
     drove only the first, so devices on other ports got no power).
+
+## The GPU survey (0.17.0)
+
+At boot the kernel lists every display controller and what it can safely
+read from it. It only reads; the firmware's picture stays on screen. In
+the shell (or TweakDesktop's Terminal), `log gpu` shows the lines:
+
+- one line per GPU: PCI address, vendor and device id, power state, and
+  its memory BARs;
+- **AMD** (for example a Radeon 780M): VRAM size, whether the PSP security
+  processor has finished starting, and the IP discovery table. That is one
+  line per hardware block with its version (`GC 11.0.1` graphics, `PSP
+  13.0.4`, `SMU`, `SDMA0`, `DCN` display, `VCN` video, ...). A driver picks
+  its code paths and firmware files by these versions;
+- **NVIDIA** (for example an RTX 5050): the chip id and family
+  (`Blackwell`), or `powered down` when the firmware has switched it off.
+  Its registers are not touched then;
+- which GPU the screen is on (the firmware's framebuffer is in its memory
+  BAR). On a laptop with both GPUs this says whether the panel is driven by
+  the integrated GPU (hybrid mode) or by the NVIDIA one (a "discrete only"
+  or MUX setting in the firmware setup).
+
+A photo of `log gpu` is what the GPU driver work starts from.
 
 ## Limits of the stick
 

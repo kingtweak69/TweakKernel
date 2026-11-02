@@ -822,3 +822,19 @@ In index mode the cookie field is 0 on TweakFS. On FAT, which is
 read-only here, the cookie is the index plus one. An older kernel rejects
 an index above 32 bits with `INVAL`, so a caller can fall back to
 indexes.
+
+## 0.17.0: the kernel log (still ABI 2)
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 99 | `KLOG_READ` | buffer, capacity (≥ 1) | bytes copied |
+
+The kernel keeps the last 64 KiB of what it writes to the console in a
+ring. That includes its own lines and the programs' `DEBUG` output, with
+carriage returns left out. `KLOG_READ` copies the newest `min(capacity,
+64 KiB)` bytes into the buffer, oldest first. When the ring has wrapped,
+the copy can start in the middle of a line. A capacity of 0 is `INVAL`; an
+unwritable buffer is `FAULT`. An older kernel answers `NOSYS`.
+
+This is how the shell's `log` command shows the boot messages on a
+machine with no serial port, for example the GPU survey (`log gpu`).

@@ -479,6 +479,16 @@ nested). Boot 6 throttles the stick to 4
 operations a second (`throttling.iops-total=4`), so every wait is long and the
 typing overlaps it; 0.16.8 fails that boot, 0.16.9 passes.
 
+**0.17.0: GPU survey and kernel log.** Boot 1 checks the survey's lines for
+QEMU's standard VGA (`gpu: 0:1.0 QEMU 1234:1111 class 0300`) and that the
+firmware's framebuffer is found in its BAR 0. Its shell script runs
+`log gpu`, which reads the same lines back through `KLOG_READ`. QEMU has
+no AMD or NVIDIA GPU, so the AMD discovery parser (`kernel/core/amdip.c`)
+is tested on the host (`make test-gpu`, also under ASan/UBSan): tables
+laid out like a Radeon 780M's in binary header versions 1 and 2, discovery
+tables v1, v3 and v4 (with 64-bit bases), one to three dies, corrupt
+signatures, checksums and sizes, and 20,000 mutated tables.
+
 The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
 with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
 malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),

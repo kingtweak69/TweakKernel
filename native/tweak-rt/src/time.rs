@@ -49,3 +49,11 @@ pub fn utc(secs: u64) -> (u64, u32, u32, u32, u32, u32) {
         (rem % 60) as u32,
     )
 }
+
+/// The newest bytes of the kernel log (`KLOG_READ`, TweakKernel 0.17.0):
+/// boot messages and programs' log lines, oldest first. `None` on an older
+/// kernel.
+pub fn kernel_log(buf: &mut [u8]) -> Option<usize> {
+    let r = unsafe { sys::call(sys::KLOG_READ, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    if r >= 0 { Some(r as usize) } else { None }
+}
