@@ -796,3 +796,29 @@ PIE built with C++ contains:
   slot, such as `__tls_get_addr` in the compiler's prebuilt C++ runtime.
   `DT_PLTREL` must be `DT_RELA`. A PLT entry of any other type still fails
   with "dynamic linking", because it needs a dynamic linker.
+
+## 0.16.7: directory cookies (still ABI 2)
+
+`FS_READDIR` can resume by cookie instead of by index. With
+`TWEAK_READDIR_COOKIE` (bit 32) set in the index argument, the low 32 bits
+are a cookie, 0 for the start, and the call returns the first entry after
+the one that cookie came from.
+
+`TweakDirEntry` grows to version 2, 280 bytes, adding `u64 cookie`. A
+caller whose buffer is at least 280 bytes gets version 2 (`size` = 280);
+a 272-byte buffer still gets version 1, and nothing past it is written.
+
+An index counts the live entries, so removing an entry shifts every later
+one down and an index-based listing then skips an entry. A TweakFS cookie
+is a slot position, and slots never move: removing an entry leaves its
+slot empty, and adding one fills an empty slot, splits a live entry's
+spare space or appends a block. So a listing that resumes by cookie
+returns every entry that stays in the directory exactly once, while
+entries are removed as it goes. That is what POSIX requires of `readdir`,
+and what `rm -r` and C++'s `std::filesystem::remove_all` rely on. Entries
+added during a listing may or may not be returned, as POSIX allows.
+
+In index mode the cookie field is 0 on TweakFS. On FAT, which is
+read-only here, the cookie is the index plus one. An older kernel rejects
+an index above 32 bits with `INVAL`, so a caller can fall back to
+indexes.

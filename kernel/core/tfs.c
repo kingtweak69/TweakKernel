@@ -973,6 +973,51 @@ int tfs_readdir(TfsVol *v, u32 dir_ino, u32 index, TfsStat *out, char *name, u32
     return tfs_stat(v, t.ino, out) == 0 ? 1 : TFS_E_CORRUPT;
 }
 
+typedef struct {
+    u64 from; /* first slot position to consider */
+    u32 ino;
+    u64 pos;
+    char *name;
+    u32 cap;
+} CookieCtx;
+
+static int cookie_fn(void *ctx, u64 bi, u32 off, const DirEnt *e, const u8 *name) {
+    CookieCtx *t = ctx;
+    u64 pos = bi * BLK + off;
+    if (!e->ino || pos < t->from) {
+        return 0;
+    }
+    t->ino = e->ino;
+    t->pos = pos;
+    if (t->name && t->cap) {
+        u32 n = e->name_len < t->cap - 1 ? e->name_len : t->cap - 1;
+        tweak_memcpy(t->name, name, n);
+        t->name[n] = 0;
+    }
+    return 1;
+}
+
+int tfs_readdir_cookie(TfsVol *v, u32 dir_ino, u32 cookie, TfsStat *out, char *name, u32 cap, u32 *next) {
+    TfsInode dir;
+    int rc = inode_get(v, dir_ino, &dir);
+    if (rc) {
+        return rc;
+    }
+    if (dir.type != TFS_DIR) {
+        return TFS_E_NOTDIR;
+    }
+    CookieCtx t = {cookie, 0, 0, name, cap};
+    rc = dir_walk(v, &dir, cookie_fn, &t);
+    if (rc <= 0) {
+        return rc;
+    }
+    if (t.pos + 1 > 0xFFFFFFFFull) {
+        return TFS_E_CORRUPT; /* a directory beyond 4 GiB: not made by this driver */
+    }
+    *next = (u32)(t.pos + 1);
+    return tfs_stat(v, t.ino, out) == 0 ? 1 : TFS_E_CORRUPT;
+}
+
 /* ------------------------------------------------------- transactions */
 
 static void cache_forget(TfsVol *v, u64 blk) {
