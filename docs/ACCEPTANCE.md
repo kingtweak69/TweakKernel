@@ -465,6 +465,15 @@ now put the keyboard and a mouse on a second controller (`qemu-xhci`
 `usb: devices=3 keyboards=1 mice=1 hubs=0`, and the whole session is typed
 through the keyboard on the second controller.
 
+**0.16.9: no lost keys during disk I/O.** A USB disk operation waits with
+interrupts off and used to drain only its own controller's events, so a
+keyboard on another controller went unread for the whole wait: its queue
+(16 events) overflowed and keys were lost ("echo written to the stick" arrived
+as "echo writtent"; CI's slower runners hit it in boot 6). Synchronous waits
+now also drain the other controllers. Boot 6 throttles the stick to 4
+operations a second (`throttling.iops-total=4`), so every wait is long and the
+typing overlaps it; 0.16.8 fails that boot, 0.16.9 passes.
+
 The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
 with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
 malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),

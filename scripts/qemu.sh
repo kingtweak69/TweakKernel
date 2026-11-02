@@ -86,7 +86,7 @@ boot() {
         -drive if=pflash,format=raw,readonly=on,file="$CODE" \
         -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
         -device qemu-xhci,id=xhci \
-        -drive id=disk,if=none,format=raw,file="$IMG" \
+        -drive id=disk,if=none,format=raw,file="$IMG"${DISK_OPTS:-} \
         -device usb-storage,drive=disk,bootindex=0 \
         $USB_INPUT \
         -drive id=data,if=none,format=raw,file="$RUNDATA" \
@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.16.8-m16" \
+    "TweakKernel 0.16.9-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -438,7 +438,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.16.8-m16" \
+    "TweakKernel 0.16.9-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -568,7 +568,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.16.8-m16 is running on this machine." \
+    "TweakKernel 0.16.9-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
@@ -611,7 +611,13 @@ RUNDATA="$FOREIGN"
 # 0.16.8: the keyboard and a mouse are on a second xHCI controller, as on
 # laptops whose ports are spread over several; the session is typed there.
 USB_INPUT="-device qemu-xhci,id=xhci2 -device usb-kbd,bus=xhci2.0,port=1 -device usb-mouse,bus=xhci2.0,port=2"
+# 0.16.9: the stick is throttled to 4 operations a second in the first of
+# the two boots, so every disk wait is long and typing on the other
+# controller's keyboard overlaps it. Before 0.16.9 those keys overflowed
+# the keyboard's queue and were lost ("echo writtent").
+DISK_OPTS=",throttling.iops-total=4"
 boot "$LOG6" usbroot
+DISK_OPTS=""
 RC6="$DRIVE_RC"
 boot "$LOG7" usbroot2
 RC7="$DRIVE_RC"
