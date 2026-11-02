@@ -470,7 +470,12 @@ interrupts off and used to drain only its own controller's events, so a
 keyboard on another controller went unread for the whole wait: its queue
 (16 events) overflowed and keys were lost ("echo written to the stick" arrived
 as "echo writtent"; CI's slower runners hit it in boot 6). Synchronous waits
-now also drain the other controllers. Boot 6 throttles the stick to 4
+now also drain the other controllers, and poll the PS/2 keyboard. The same
+starvation hit NVMe: a file-system write is one syscall, which runs with
+interrupts off, so the tick could not poll while it waited on the drive (CI's
+boot 1 once got "cat /Users/testxt"). NVMe completion waits now poll the
+keyboards and mice too (`input_poll_in_wait`, the tick's own poll, never
+nested). Boot 6 throttles the stick to 4
 operations a second (`throttling.iops-total=4`), so every wait is long and the
 typing overlaps it; 0.16.8 fails that boot, 0.16.9 passes.
 

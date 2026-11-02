@@ -1,6 +1,7 @@
 #include "kernel/drivers/xhci.h"
 
 #include "kernel/platform/pc/pci.h"
+#include "kernel/platform/pc/ps2.h"
 #include "tweak/arch.h"
 #include "tweak/blk.h"
 #include "tweak/console.h"
@@ -724,6 +725,9 @@ static int wait_flag(volatile int *flag) {
         drain_events();
         if (g_nctl > 1 && (i & 255) == 0) {
             drain_others();
+        }
+        if ((i & 4095) == 0) {
+            ps2_poll(); /* the PS/2 keyboard too (interrupts are off) */
         }
         if (*flag) {
             return 0;

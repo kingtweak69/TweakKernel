@@ -54,12 +54,29 @@ void input_driver_counters(void *info) {
     }
 }
 
-/* Every timer tick: USB (polled driver) and the PS/2 keyboard port. */
+/* Every timer tick: USB (polled driver) and the PS/2 keyboard port. Also
+ * called from long device waits (input_poll_in_wait): syscalls run with
+ * interrupts off, so the tick cannot poll while a file-system write waits
+ * on its disk, and keyboards would overflow and lose keys. A poll never
+ * nests in another (a tick landing during one called from a wait). */
+static int g_input_ready;
 static void input_tick(void) {
+    static volatile int busy;
+    if (busy) {
+        return;
+    }
+    busy = 1;
     if (g_have_xhci) {
         xhci_poll();
     }
     ps2_poll();
+    busy = 0;
+}
+
+void input_poll_in_wait(void) {
+    if (g_input_ready) {
+        input_tick();
+    }
 }
 
 static void m0_worker(void) {
@@ -204,6 +221,7 @@ void kmain(TweakHandoff *handoff) {
     /* M12: USB keyboards and mice, polled from the timer tick. */
     u32 usb_disks = 0;
     timer_set_hook(input_tick);
+    g_input_ready = 1;
     if (xhci_init()) {
         g_have_xhci = 1;
         xhci_settle(500);
