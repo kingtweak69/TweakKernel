@@ -239,14 +239,31 @@ static void test_basic(void) {
         CHECK(put(v, path, "n", 1) == 0);
     }
     CHECK(fsck_ok(v, "big directory"));
-    for (u32 i = 0;; i++) {
-        if (tfs_readdir(v, ms.ino, 0, &st, name, sizeof(name)) != 1) break;
+    /* Cookies (0.16.7): the same entries as by index, in the same order... */
+    u32 cookie = 0, next = 0, idx = 0, all_same = 1;
+    char name2[256];
+    while (tfs_readdir_cookie(v, ms.ino, cookie, &st, name, sizeof(name), &next) == 1) {
+        if (tfs_readdir(v, ms.ino, idx, &st, name2, sizeof(name2)) != 1 || strcmp(name, name2)) all_same = 0;
+        CHECK(next > cookie);
+        cookie = next;
+        idx++;
+    }
+    CHECK(all_same && idx == 300);
+    /* ...and removing each entry as it is listed still visits every entry
+     * exactly once (an index would skip one after each removal). */
+    u32 removed = 0;
+    cookie = 0;
+    while (tfs_readdir_cookie(v, ms.ino, cookie, &st, name, sizeof(name), &next) == 1) {
         snprintf(path, sizeof(path), "many/%s", name);
         if (tfs_remove(v, path, (u64)slen(path), 0, 0) != 0) {
             CHECK(0);
             break;
         }
+        removed++;
+        cookie = next;
     }
+    CHECK(removed == 300);
+    CHECK(tfs_readdir(v, ms.ino, 0, &st, name, sizeof(name)) == 0);
     CHECK(tfs_remove(v, "many", 4, 0, 0) == 0);
     CHECK(fsck_ok(v, "emptied directory"));
     free(buf);

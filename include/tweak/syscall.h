@@ -392,13 +392,22 @@ _Static_assert(sizeof(TweakVolumeInfo) == 64, "TweakVolumeInfo v1 is 64 bytes");
 #define TWEAK_FATTR_SYSTEM 0x04u
 #define TWEAK_FATTR_DIRECTORY 0x10u
 #define TWEAK_FATTR_ARCHIVE 0x20u
-typedef struct {            /* FS_READDIR entry, 272 bytes, version 1 */
-    u32 size;
+typedef struct {            /* FS_READDIR entry: 272 bytes (v1), 280 (v2, 0.16.7) */
+    u32 size;               /* the bytes written: 272 or 280 */
     u32 attr;               /* TWEAK_FATTR_* (the FAT attribute byte) */
     u64 file_size;
     char name[256];         /* UTF-8, NUL-terminated */
+    u64 cookie;             /* v2: pass back with TWEAK_READDIR_COOKIE to resume after this
+                             * entry (0 from a TweakFS listing by index) */
 } TweakDirEntry;
-_Static_assert(sizeof(TweakDirEntry) == 272, "TweakDirEntry v1 is 272 bytes");
+_Static_assert(sizeof(TweakDirEntry) == 280, "TweakDirEntry v2 is 280 bytes");
+#define TWEAK_DIRENT_V1_SIZE 272u
+/* FS_READDIR's index with this bit set is a cookie (its low 32 bits; 0 =
+ * the start): the call returns the first entry after the one that cookie
+ * came from. Unlike an index, a cookie is not shifted when entries are
+ * removed, so a listing that removes as it goes sees every remaining
+ * entry exactly once (0.16.7). */
+#define TWEAK_READDIR_COOKIE (1ull << 32)
 
 /* IMAGE_QUERY, 64 bytes, version 1. */
 #define TWEAK_IMAGE_VERSION 1u

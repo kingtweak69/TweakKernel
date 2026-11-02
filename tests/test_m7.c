@@ -745,8 +745,25 @@ static void test_sys_storage(void) {
     }
     CHECK(n == 6); /* . .. Hello World.exe imports.exe tkldr.dll Data */
     CHECK(sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, 0, (u64)(uptr)out, 100) == -TWEAK_ERR_INVAL);
-    CHECK(sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, 1ULL << 32, (u64)(uptr)out, sizeof(de)) ==
+    CHECK(sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, 1ULL << 33, (u64)(uptr)out, sizeof(de)) ==
           -TWEAK_ERR_INVAL);
+    /* 0.16.7: by cookie, the same six entries; each cookie resumes after its
+     * entry. A v1-sized buffer (272) still works and gets 272 bytes. */
+    u64 cookie = 0, m = 0;
+    while (sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, TWEAK_READDIR_COOKIE | cookie, (u64)(uptr)out,
+                sizeof(de)) == 1) {
+        uget(p, out, &de, sizeof(de));
+        if (m == 2) CHECK(strcmp(de.name, "Hello World.exe") == 0);
+        CHECK(de.size == sizeof(de) && de.cookie == cookie + 1);
+        cookie = de.cookie;
+        m++;
+    }
+    CHECK(m == 6);
+    memset(&de, 0xAB, sizeof(de));
+    uput(p, out, &de, sizeof(de));
+    CHECK(sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, 0, (u64)(uptr)out, TWEAK_DIRENT_V1_SIZE) == 1);
+    uget(p, out, &de, sizeof(de));
+    CHECK(de.size == TWEAK_DIRENT_V1_SIZE && de.cookie == 0xABABABABABABABABull); /* nothing past 272 */
     CHECK(sys6(TWEAK_SYS_FS_READDIR, 5, (u64)(uptr)ub, 16, 0, (u64)(uptr)out, sizeof(de)) == -TWEAK_ERR_NOENT);
     CHECK(sys6(TWEAK_SYS_FS_READDIR, 0, (u64)(uptr)ub, 16, 0, TWEAK_KERNEL_VMA, sizeof(de)) == -TWEAK_ERR_FAULT);
     reset_world("sys-storage");

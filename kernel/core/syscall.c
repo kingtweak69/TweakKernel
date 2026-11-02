@@ -1309,9 +1309,12 @@ static i64 sys_fs_open(Process *p, u64 volume, u64 ptr, u64 len, u64 flags) {
 
 static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u64 buf, u64 size) {
     char path[TWEAK_FS_PATH_MAX + 1];
-    if (size < sizeof(TweakDirEntry) || index > 0xFFFFFFFFull) {
+    int by_cookie = (index & TWEAK_READDIR_COOKIE) != 0;
+    index &= ~TWEAK_READDIR_COOKIE;
+    if (size < TWEAK_DIRENT_V1_SIZE || index > 0xFFFFFFFFull) {
         return -TWEAK_ERR_INVAL;
     }
+    u64 out_size = size >= sizeof(TweakDirEntry) ? sizeof(TweakDirEntry) : TWEAK_DIRENT_V1_SIZE;
     Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
     if (!v) {
         return -TWEAK_ERR_NOENT;
@@ -1328,8 +1331,10 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
         if (rc == 0 && dst.type != TFS_DIR) {
             rc = TFS_E_NOTDIR;
         }
+        u32 next = 0; /* index mode: no cookie */
         if (rc == 0) {
-            rc = tfs_readdir(v->tfs, dst.ino, (u32)index, &st, ent.name, sizeof(ent.name));
+            rc = by_cookie ? tfs_readdir_cookie(v->tfs, dst.ino, (u32)index, &st, ent.name, sizeof(ent.name), &next)
+                           : tfs_readdir(v->tfs, dst.ino, (u32)index, &st, ent.name, sizeof(ent.name));
         }
         if (rc < 0) {
             return volume_tfs_errno(rc);
@@ -1337,10 +1342,11 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
         if (rc == 0) {
             return 0;
         }
-        ent.size = sizeof(ent);
+        ent.size = (u32)out_size;
         ent.attr = st.type == TFS_DIR ? TWEAK_FATTR_DIRECTORY : TWEAK_FATTR_ARCHIVE;
         ent.file_size = st.size;
-        return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+        ent.cookie = next;
+        return copy_to_user(p->cr3, buf, &ent, out_size) ? -TWEAK_ERR_FAULT : 1;
     }
     FatNode dir;
     rc = fat_lookup(&v->fat, path, len, &dir);
@@ -1358,10 +1364,12 @@ static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u
     if (rc == 0) {
         return 0;
     }
-    ent.size = sizeof(ent);
+    /* FAT volumes are read-only here, so nothing moves: a cookie is an index + 1. */
+    ent.size = (u32)out_size;
     ent.attr = node.attr;
     ent.file_size = node.size;
-    return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+    ent.cookie = index + 1;
+    return copy_to_user(p->cr3, buf, &ent, out_size) ? -TWEAK_ERR_FAULT : 1;
 }
 
 /* ------------------------------------------------- M9: TweakFS writes */

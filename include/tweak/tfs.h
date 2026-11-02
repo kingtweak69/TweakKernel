@@ -202,6 +202,12 @@ int tfs_stat(TfsVol *v, u32 ino, TfsStat *out);
 i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len);
 /* Entry `index` of a directory: 1 and *out/name filled, 0 past the end. */
 int tfs_readdir(TfsVol *v, u32 dir, u32 index, TfsStat *out, char *name, u32 cap);
+/* The first live entry at or after position `cookie` (0 = the start) in
+ * slot order: 1 with *next set to the cookie that resumes after it, 0 at
+ * the end. Slot positions never move (removing an entry leaves a hole),
+ * so a listing that resumes by cookie returns every entry that stays in
+ * the directory exactly once, whatever is removed meanwhile (0.16.7). */
+int tfs_readdir_cookie(TfsVol *v, u32 dir, u32 cookie, TfsStat *out, char *name, u32 cap, u32 *next);
 
 /* Each of these is one atomic transaction. */
 int tfs_create(TfsVol *v, const char *path, u64 len, u32 type, int exclusive, TfsStat *out);
