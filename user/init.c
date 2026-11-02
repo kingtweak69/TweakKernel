@@ -22,7 +22,8 @@ void main(void) {
     }
     *(volatile unsigned long *)addr = 0x545745414BULL;
     write_str("init: mapped\n");
-    if (tweak_handle(0) >= 0 || tweak_call(99) >= 0) {
+    /* 0x7FFF: a call number that will never be assigned (new calls take 99, 100, ...). */
+    if (tweak_handle(0) >= 0 || tweak_call(0x7FFF) >= 0) {
         write_str("init: invalid accepted\n");
         tweak_exit(1);
     }
