@@ -396,6 +396,9 @@ struct Shell {
     stdin: i64,
     /// Input read while a program ran, not yet consumed.
     pending: Vec<u8>,
+    /// Key events read but not yet consumed: typed ahead of the current
+    /// line's Enter, or while a program ran. They start the next line.
+    pending_keys: Vec<KeyEvent>,
     /// A key has arrived; until then a status line shows what the input
     /// drivers see (real machines whose keyboard does nothing).
     seen_key: bool,
@@ -438,10 +441,21 @@ impl Shell {
         }
         let Some(k) = &self.kbd else { return false };
         let mut ev = [KeyEvent::default(); 16];
-        let n = k.poll(&mut ev).unwrap_or(0);
-        ev[..n]
-            .iter()
-            .any(|e| translate(e) == Some(Key::Char('\u{3}')))
+        let mut hit = false;
+        loop {
+            let n = k.poll(&mut ev).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            for e in &ev[..n] {
+                if translate(e) == Some(Key::Char('\u{3}')) {
+                    hit = true;
+                } else {
+                    self.pending_keys.push(*e); /* typed ahead: the next line gets it */
+                }
+            }
+        }
+        hit
     }
 
     /// Status and errors go to the screen even while output is redirected.
@@ -634,6 +648,8 @@ impl Shell {
             .line("  snap trial <n> [boots] | trial off | confirm   boot trial with fallback <n>");
         self.con
             .line("  mouse           show mouse motion and clicks until a key is pressed");
+        self.con
+            .line("  sleep <s>       wait up to 60 seconds (keys typed meanwhile are kept)");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -929,6 +945,10 @@ impl Shell {
             },
             "snap" | "snapshot" => self.snap(rest),
             "mouse" => self.mouse(),
+            "sleep" => match rest.first().and_then(|a| a.parse::<u64>().ok()) {
+                Some(secs) if secs <= 60 => tweak_rt::time::sleep_ticks(secs * tweak_rt::time::HZ),
+                _ => self.con.line("usage: sleep <seconds, 0-60>"),
+            },
             "uptime" => {
                 let t = tweak_rt::time::ticks();
                 out!(
@@ -1034,6 +1054,13 @@ impl Shell {
         self.con.cursor(true);
         loop {
             let n = match &self.kbd {
+                /* keys typed ahead come first, in order */
+                Some(_) if !self.pending_keys.is_empty() => {
+                    let n = self.pending_keys.len().min(ev.len());
+                    ev[..n].copy_from_slice(&self.pending_keys[..n]);
+                    self.pending_keys.drain(..n);
+                    n
+                }
                 Some(k) => loop {
                     match k.poll(&mut ev) {
                         Ok(0) => {}
@@ -1053,17 +1080,23 @@ impl Shell {
                 self.seen_key = true;
                 self.con.clear_status();
             }
-            for e in &ev[..n] {
+            for (i, e) in ev[..n].iter().enumerate() {
                 let Some(key) = translate(e) else { continue };
                 self.con.cursor(false);
                 match key {
                     Key::Enter => {
                         self.con.put('\n');
+                        /* Keys after the Enter in this batch were typed ahead
+                         * for the next line (the shell was busy and they
+                         * piled up): keep them, ahead of any older leftovers. */
+                        let rest = &ev[i + 1..n];
+                        self.pending_keys.splice(0..0, rest.iter().copied());
                         return Some(line);
                     }
                     Key::Backspace if line.pop().is_some() => self.con.backspace(),
                     Key::Char('\u{3}') => {
                         self.con.line("^C");
+                        self.pending_keys.splice(0..0, ev[i + 1..n].iter().copied());
                         return Some(String::new());
                     }
                     Key::Char(c) if (' '..='~').contains(&c) => {
@@ -1113,6 +1146,7 @@ fn main() -> i32 {
         cwd: alloc::format!("{}:/", fs::root_volume()),
         stdin,
         pending: Vec::new(),
+        pending_keys: Vec::new(),
         seen_key: false,
     };
     if let Some(fb) = &sh.con.fb {

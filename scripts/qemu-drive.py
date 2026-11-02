@@ -46,6 +46,12 @@ SCRIPT = [
     ("run imports.exe", "tsh| [exit 120]"),
     ("cd 2:/", None),
     ("nosuchprogram", "tsh| 2:/TweakOS/System/nosuchprogram: not found"),
+    # Typing ahead: two commands typed while `sleep` runs pile up in the
+    # input queue, so one read returns the end of the first line, its Enter
+    # and the start of the second. None of it may be lost.
+    ("sleep 3", None),
+    ("echo ahead one", None),
+    ("echo ahead two", ["tsh| ahead one", "tsh| ahead two"]),
     # TweakFS, the writable native root.
     ("mkdir /Users/test", None),
     ("ls /Users", "tsh| test/"),
