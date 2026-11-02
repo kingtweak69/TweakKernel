@@ -51,7 +51,7 @@ printed before any user process starts. The frozen M0 tag remains `v0.1.0-m0`.
 
 `fault: leaked`, `ud: leaked`, `init: invalid accepted`, and `reap: leak` must
 not appear. `M1_OK` must come after `vec=6`, `init: mapped`, `id=4 -> -5`,
-`id=99 -> -1`, both clean exits, and the page fault. M1 does not halt. The
+`id=32767 -> -1` (an unassigned call; 99 until 0.17.0), both clean exits, and the page fault. M1 does not halt. The
 frozen M1 tag remains `v0.2.0-m1`. Later processes may still be running.
 
 Host tests cover non-canonical spans, W^X, the SYSRET resume predicate,

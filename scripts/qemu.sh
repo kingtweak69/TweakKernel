@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.16.9-m16" \
+    "TweakKernel 0.17.0-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -276,7 +276,7 @@ if [ -n "$ok_line" ]; then
         "vec=6" \
         "init: mapped" \
         "id=4 -> -5" \
-        "id=99 -> -1" \
+        "id=32767 -> -1" \
         "proc: exit pid=1" \
         "proc: exit pid=2" \
         "proc: fault pid=3"
@@ -441,7 +441,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.16.9-m16" \
+    "TweakKernel 0.17.0-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -571,7 +571,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.16.9-m16 is running on this machine." \
+    "TweakKernel 0.17.0-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
