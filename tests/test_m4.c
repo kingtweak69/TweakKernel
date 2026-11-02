@@ -36,8 +36,6 @@ static int passed, failed;
 #define RW (TWEAK_PROT_READ | TWEAK_PROT_WRITE)
 #define RX (TWEAK_PROT_READ | TWEAK_PROT_EXEC)
 #define ENTRY 0x400000ULL
-/* user/m4lib.h mirrors the legacy window base for the in-guest M4 test. */
-_Static_assert(TWEAK_USER_MAP_BASE == 0x0E000000ULL, "update LEGACY_MAP_BASE in user/m4lib.h");
 #define STACK 0x7FF000ULL
 #define INF TWEAK_WAIT_INFINITE
 
@@ -630,7 +628,7 @@ static void test_vm(void) {
     frames = sim_live;
     CHECK(SYS1(TWEAK_SYS_VM_RELEASE, (u64)huge) == 0 && sim_live == frames - 1);
     CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, F, 0) == -TWEAK_ERR_INVAL && SYS2(TWEAK_SYS_VM_DECOMMIT, F + 1, 4096) == -TWEAK_ERR_INVAL);
-    CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, TWEAK_USER_MAP_BASE, 4096) == -TWEAK_ERR_INVAL); /* legacy fixed window */
+    CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, 0xA00000, 4096) == -TWEAK_ERR_INVAL); /* legacy fixed window */
     CHECK(SYS3(TWEAK_SYS_VM_COMMIT, 0x400000, 4096, RW) == -TWEAK_ERR_INVAL);   /* image window */
     CHECK(SYS3(TWEAK_SYS_VM_COMMIT, 0x5000000000ULL, 4096, RW) == -TWEAK_ERR_FAULT); /* not reserved */
     CHECK(SYS1(TWEAK_SYS_VM_RELEASE, F + 4096) == -TWEAK_ERR_FAULT && SYS1(TWEAK_SYS_VM_RELEASE, 0x400000) == -TWEAK_ERR_INVAL);
@@ -1030,12 +1028,8 @@ static void test_review_vm(void) {
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B + 16 * 4096, 4096, RW) == (i64)(B + 16 * 4096));
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B - 4096, 4096, RW) == (i64)(B - 4096));
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B - 4096, 8192, RW) == -TWEAK_ERR_STATE);
-    /* M6 layout: the legacy window sits right above the image+stack window,
-     * so free space starts at its end. Abutting it works; straddling into a
-     * fixed window does not. */
-    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, TWEAK_USER_MAP_LIMIT, 0x200000, RW) == (i64)TWEAK_USER_MAP_LIMIT);
-    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, TWEAK_USER_MAP_LIMIT - 0x1000, 0x2000, RW) == -TWEAK_ERR_STATE);
-    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, TWEAK_USER_STACK_TOP - 0x1000, 0x2000, RW) == -TWEAK_ERR_STATE);
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x800000, 0x200000, RW) == 0x800000); /* gap between fixed windows */
+    CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x7FF000, 0x2000, RW) == -TWEAK_ERR_STATE);
     /* Release of the mixed region frees exactly its committed frames. */
     long before = sim_live;
     CHECK(SYS1(TWEAK_SYS_VM_RELEASE, B) == 0 && sim_live == before - 7);

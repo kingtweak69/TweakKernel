@@ -3,6 +3,8 @@
 #include "tweak/accept.h"
 #include "tweak/arch.h"
 #include "tweak/console.h"
+#include "tweak/display.h"
+#include "tweak/elfexe.h"
 #include "tweak/heap.h"
 #include "tweak/io.h"
 #include "tweak/kproc.h"
@@ -500,11 +502,6 @@ int proc_handle_close(Process *p, i64 id) {
     if (p->inherit_id == id) {
         p->inherit_id = 0;
     }
-    for (u32 i = 0; i < p->inherit_count; i++) {
-        if (p->inherit_ex[i] == id) {
-            p->inherit_ex[i] = 0;
-        }
-    }
     handle_release(p, &ent);
     return 0;
 }
@@ -524,9 +521,6 @@ static void close_all_handles(Process *p) {
         handle_release(p, &ent);
     }
     p->inherit_id = 0;
-    for (u32 i = 0; i < p->inherit_count; i++) {
-        p->inherit_ex[i] = 0;
-    }
     handle_table_free(&p->handles);
 }
 
@@ -620,6 +614,7 @@ void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
     if (p->nthreads != 0) {
         panic("process teardown left a live thread");
     }
+    display_release(p);
     vm_teardown(&p->vm);
     u32 freed = 0;
     if (p->cr3) {
@@ -738,7 +733,7 @@ void proc_unmap_pages(Process *p, u64 base, u32 pages) {
     }
 }
 
-static int load_image(Process *p, const void *image, u64 size, u32 *stack_pages) {
+static int load_image(Process *p, const void *image, u64 size) {
     UserElf elf;
     if (userelf_validate(image, size, &elf) != 0) {
         klog("userelf: %s\n", elf.error ? elf.error : "invalid");
@@ -767,11 +762,12 @@ static int load_image(Process *p, const void *image, u64 size, u32 *stack_pages)
         }
     }
     p->entry = elf.entry;
-    *stack_pages = elf.stack_pages;
     return 0;
 }
 
-Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want) {
+/* Claims a slot and builds an empty address space: identity, handles, CR3
+ * and the region table, no image and no thread. */
+static Process *proc_alloc(const char *name, int spawned, int want) {
     int slot = want;
     if (want < 0) {
         for (int i = 0; i < PROC_CAP && slot < 0; i++) {
@@ -782,7 +778,7 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     } else if (want >= PROC_CAP || g_proc[want].state != PSTATE_FREE || g_proc[want].obj.refs != 0) {
         return 0;
     }
-    if (slot < 0 || image == 0 || g_next_pid == 0 || g_next_pid > TWEAK_PID_MAX) {
+    if (slot < 0 || g_next_pid == 0 || g_next_pid > TWEAK_PID_MAX) {
         return 0;
     }
     Process *p = &g_proc[slot];
@@ -798,11 +794,44 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
     arch_user_charge(&p->pages);
     p->cr3 = arch_user_pml4_new();
     arch_user_charge(0);
+    if (!p->cr3 || vm_init(&p->vm, p->cr3, &p->pages) != 0) {
+        if (p->cr3) {
+            arch_user_as_destroy(p->cr3);
+        }
+        tweak_memset(p, 0, sizeof(*p));
+        return 0;
+    }
+    return p;
+}
+
+/* Undoes a creation that never ran: no thread survives, nothing is counted. */
+static void proc_abandon(Process *p) {
+    for (int i = 0; i < THREAD_CAP; i++) {
+        Thread *t = &g_thread[i];
+        if (t->proc == p && t->state != PROC_UNUSED) {
+            kfree(t->kstack);
+            tweak_memset(t, 0, sizeof(*t));
+        }
+    }
+    vm_teardown(&p->vm);
+    if (p->cr3) {
+        arch_user_charge(0);
+        arch_user_as_destroy(p->cr3);
+    }
+    tweak_memset(p, 0, sizeof(*p));
+}
+
+Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want) {
+    if (image == 0) {
+        return 0;
+    }
+    Process *p = proc_alloc(name, spawned, want);
+    if (!p) {
+        return 0;
+    }
     Thread *t = 0;
-    u32 stack_pages = TWEAK_USER_STACK_PAGES;
-    int ok = p->cr3 && vm_init(&p->vm, p->cr3, &p->pages) == 0 &&
-             load_image(p, image, size, &stack_pages) == 0;
-    u64 stack_lo = TWEAK_USER_STACK_TOP - ((u64)stack_pages * TWEAK_PAGE_SIZE);
+    int ok = load_image(p, image, size) == 0;
+    u64 stack_lo = TWEAK_USER_STACK_TOP - ((u64)TWEAK_USER_STACK_PAGES * TWEAK_PAGE_SIZE);
     for (u64 va = stack_lo; ok && va < TWEAK_USER_STACK_TOP; va += TWEAK_PAGE_SIZE) {
         ok = proc_map_page(p, va, TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX) != 0;
     }
@@ -810,16 +839,296 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
         ok = thread_spawn(p, p->entry, TWEAK_USER_STACK_TOP, 0, 0, 0, &t) == 0;
     }
     if (!ok) {
-        if (p->cr3) {
-            arch_user_charge(0);
-            arch_user_as_destroy(p->cr3);
-        }
-        tweak_memset(p, 0, sizeof(*p));
+        proc_abandon(p);
         return 0;
     }
     klog("proc: create pid=%u name=%s cr3=%p entry=%p\n", (unsigned)p->pid, p->name, (void *)p->cr3,
          (void *)p->entry);
     return p;
+}
+
+/* M7: a process whose first thread starts in a PE image. Windows x64 entry
+ * conventions: RSP is 8 mod 16 (as if just called) with 32 bytes of home
+ * space above the null return address. Without a loader the thread starts
+ * at the executable's entry point; with one it starts at the loader's entry
+ * with the executable's base in rcx and the loader's base in rdx (also in
+ * rdi/rsi for System V code), and the loader resolves imports and TLS. */
+Process *proc_create_image(const char *name, Section *exe, Section *ldr, int *err) {
+    *err = -TWEAK_ERR_NOMEM;
+    if (thread_records_live() >= THREAD_CAP) {
+        return 0;
+    }
+    Process *p = proc_alloc(name, 1, -1);
+    if (!p) {
+        return 0;
+    }
+    u64 exe_base = 0;
+    u64 ldr_base = 0;
+    int rc = vm_map_image(&p->vm, exe, 0, &exe_base);
+    if (rc == 0 && ldr) {
+        rc = vm_map_image(&p->vm, ldr, 0, &ldr_base);
+    }
+    u64 reserve = (exe->pe->stack_reserve + 0xFFFFULL) & ~0xFFFFULL;
+    if (reserve < PROC_IMAGE_STACK_MIN) {
+        reserve = PROC_IMAGE_STACK_MIN;
+    }
+    if (reserve > PROC_IMAGE_STACK_MAX) {
+        reserve = PROC_IMAGE_STACK_MAX;
+    }
+    u64 stack = 0;
+    if (rc == 0) {
+        rc = vm_reserve(&p->vm, 0, reserve, TWEAK_PROT_READ | TWEAK_PROT_WRITE, TWEAK_VM_COMMIT, &stack);
+    }
+    Thread *t = 0;
+    if (rc == 0) {
+        p->entry = ldr ? ldr_base + ldr->pe->entry_rva : exe_base + exe->pe->entry_rva;
+        rc = thread_spawn(p, p->entry, stack + reserve - 0x28, exe_base, 0, 0, &t);
+    }
+    if (rc) {
+        proc_abandon(p);
+        *err = rc;
+        return 0;
+    }
+    t->frame->rcx = exe_base;
+    t->frame->rdx = ldr_base;
+    t->frame->rsi = ldr_base;
+    p->image_base = exe_base;
+    *err = 0;
+    klog("proc: create pid=%u name=%s image=%p entry=%p%s\n", (unsigned)p->pid, p->name, (void *)exe_base,
+         (void *)p->entry, ldr ? " via loader" : "");
+    return p;
+}
+
+/* M8: native executables. */
+
+typedef struct {
+    KFile *file;
+    int err;
+} ElfFileCtx;
+
+static int elf_read_file(void *ctx, u64 off, void *dst, u64 len) {
+    ElfFileCtx *c = ctx;
+    i64 got = file_read_kernel(c->file, off, dst, len);
+    if (got < 0 || (u64)got != len) {
+        c->err = got < 0 ? (int)got : -TWEAK_ERR_INVAL;
+        return -1;
+    }
+    return 0;
+}
+
+static int elfexe_errno(int rc) {
+    return rc == ELFEXE_E_MACHINE || rc == ELFEXE_E_DYNAMIC ? -TWEAK_ERR_NOTSUP
+           : rc == ELFEXE_E_IO                               ? -TWEAK_ERR_IO
+                                                             : -TWEAK_ERR_INVAL;
+}
+
+/* Maps an ELF executable from f into p. Returns the load base and the
+ * entry address. */
+static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *size_out) {
+    u64 hlen = f->size < (64ULL << 10) ? f->size : (64ULL << 10);
+    u8 *hdr = kmalloc(hlen ? hlen : 1);
+    ElfExe *e = kmalloc(sizeof(ElfExe));
+    if (!hdr || !e) {
+        kfree(hdr);
+        kfree(e);
+        return -TWEAK_ERR_NOMEM;
+    }
+    ElfFileCtx fc = {f, 0};
+    int rc = hlen < 64 ? -TWEAK_ERR_INVAL : 0;
+    if (rc == 0 && elf_read_file(&fc, 0, hdr, hlen) != 0) {
+        rc = fc.err;
+    }
+    if (rc == 0) {
+        int prc = elfexe_parse(hdr, hlen, f->size, e);
+        if (prc != ELFEXE_OK) {
+            klog("spawn: rejected (%s: %s)\n", elfexe_strerror(prc), e->error ? e->error : "?");
+            rc = elfexe_errno(prc);
+        }
+    }
+    kfree(hdr);
+    u64 size = rc == 0 ? e->hi - e->lo : 0;
+    u64 n = size / TWEAK_PAGE_SIZE;
+    u64 at = 0;
+    if (rc == 0) {
+        rc = vm_place_image(&p->vm, e->pie ? 0 : e->lo, size, e->pie, 0, &at);
+    }
+    VmFrames fs = {0, n};
+    u32 *prot = 0;
+    if (rc == 0) {
+        fs.frames = kmalloc(n * sizeof(u64));
+        prot = kmalloc(n * sizeof(u32));
+        rc = fs.frames && prot ? 0 : -TWEAK_ERR_NOMEM;
+    }
+    if (rc == 0) {
+        tweak_memset(fs.frames, 0, n * sizeof(u64));
+        for (u64 i = 0; i < n && rc == 0; i++) {
+            prot[i] = elfexe_page_prot(e, i);
+            if (prot[i]) {
+                fs.frames[i] = pmm_alloc();
+                if (!fs.frames[i]) {
+                    rc = -TWEAK_ERR_NOMEM;
+                } else {
+                    tweak_memset(arch_page_pointer(fs.frames[i], 1), 0, TWEAK_PAGE_SIZE);
+                }
+            }
+        }
+    }
+    if (rc == 0) {
+        int lrc = elfexe_load(e, elf_read_file, &fc, vm_frame_page, &fs);
+        if (lrc == ELFEXE_OK) {
+            lrc = elfexe_relocate(e, at, vm_frame_page, &fs);
+        }
+        if (lrc != ELFEXE_OK) {
+            klog("spawn: load failed (%s)\n", elfexe_strerror(lrc));
+            rc = fc.err ? fc.err : elfexe_errno(lrc);
+        }
+    }
+    if (rc == 0) {
+        rc = vm_install_image(&p->vm, at, size, fs.frames, prot);
+    }
+    if (fs.frames) {
+        for (u64 i = 0; i < n; i++) {
+            if (fs.frames[i]) {
+                pmm_free(fs.frames[i]);
+            }
+        }
+    }
+    kfree(fs.frames);
+    kfree(prot);
+    if (rc == 0) {
+        *base_out = at;
+        *entry_out = at + (e->entry - e->lo);
+        *size_out = size;
+    }
+    kfree(e);
+    return rc;
+}
+
+Process *proc_create_elf(const char *name, KFile *f, int *err) {
+    *err = -TWEAK_ERR_NOMEM;
+    if (thread_records_live() >= THREAD_CAP) {
+        return 0;
+    }
+    Process *p = proc_alloc(name, 1, -1);
+    if (!p) {
+        return 0;
+    }
+    u64 base = 0, entry = 0, size = 0, stack = 0;
+    int rc = map_elf(p, f, &base, &entry, &size);
+    if (rc == 0) {
+        rc = vm_reserve(&p->vm, 0, TWEAK_NATIVE_STACK, TWEAK_PROT_READ | TWEAK_PROT_WRITE, TWEAK_VM_COMMIT, &stack);
+    }
+    Thread *t = 0;
+    if (rc == 0) {
+        p->entry = entry;
+        /* As if just called: RSP = 8 (mod 16) over a null return address. */
+        rc = thread_spawn(p, entry, stack + TWEAK_NATIVE_STACK - 8, 0, 0, 0, &t);
+    }
+    if (rc) {
+        proc_abandon(p);
+        *err = rc;
+        return 0;
+    }
+    p->image_base = base;
+    p->image_size = size;
+    p->stack_base = stack;
+    *err = 0;
+    klog("proc: create pid=%u name=%s elf=%p entry=%p\n", (unsigned)p->pid, p->name, (void *)base, (void *)entry);
+    return p;
+}
+
+/* Writes bytes into a child's committed pages through the HHDM (the child's
+ * address space need not be current). */
+static int child_write(Process *c, u64 va, const void *src, u64 len) {
+    const u8 *s = src;
+    while (len) {
+        u64 leaf = 0;
+        if (arch_user_probe(c->cr3, va & ~(TWEAK_PAGE_SIZE - 1), &leaf, 0) != 0) {
+            return -1;
+        }
+        u8 *pg = arch_page_pointer(leaf & 0x000FFFFFFFFFF000ULL, 1);
+        u64 in = va & (TWEAK_PAGE_SIZE - 1);
+        u64 n = TWEAK_PAGE_SIZE - in < len ? TWEAK_PAGE_SIZE - in : len;
+        tweak_memcpy(pg + in, s, n);
+        s += n;
+        va += n;
+        len -= n;
+    }
+    return 0;
+}
+
+static u32 count_strings(const u8 *blk, u64 len) {
+    u32 n = 0;
+    for (u64 i = 0; i < len; i++) {
+        n += blk[i] == 0;
+    }
+    return n;
+}
+
+int proc_write_startup(Process *c, const u8 *args, u64 args_len, const u8 *env, u64 env_len, const i64 *handles,
+                       u32 nhandles) {
+    u32 argc = count_strings(args, args_len);
+    u32 envc = count_strings(env, env_len);
+    u64 ptrs = (u64)(argc + envc) * 8;
+    u64 total = sizeof(TweakStartup) + ptrs + args_len + env_len;
+    u64 bytes = (total + TWEAK_PAGE_SIZE - 1) & ~(TWEAK_PAGE_SIZE - 1);
+    u64 at = 0;
+    int rc = vm_reserve(&c->vm, 0, bytes, TWEAK_PROT_READ | TWEAK_PROT_WRITE, TWEAK_VM_COMMIT, &at);
+    if (rc) {
+        return rc;
+    }
+    TweakStartup st;
+    tweak_memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    st.version = TWEAK_STARTUP_VERSION;
+    st.pid = c->pid;
+    st.image_base = c->image_base;
+    st.image_size = c->image_size;
+    st.stack_base = c->stack_base;
+    st.stack_size = TWEAK_NATIVE_STACK;
+    st.argc = argc;
+    st.envc = envc;
+    u64 argv = at + sizeof(st);
+    u64 envp = argv + (u64)argc * 8;
+    u64 strs = envp + (u64)envc * 8;
+    st.argv = argv;
+    st.envp = envp;
+    st.nhandles = nhandles;
+    for (u32 i = 0; i < nhandles && i < TWEAK_SPAWN_HANDLES; i++) {
+        st.handles[i] = handles[i];
+    }
+    int bad = child_write(c, at, &st, sizeof(st));
+    /* Pointer tables, then the strings themselves. */
+    u64 sp = strs;
+    const u8 *blk[2] = {args, env};
+    u64 blen[2] = {args_len, env_len};
+    u64 tab[2] = {argv, envp};
+    for (int b = 0; b < 2 && !bad; b++) {
+        u64 k = 0;
+        u64 start = 0;
+        for (u64 i = 0; i < blen[b] && !bad; i++) {
+            if (blk[b][i] == 0) {
+                u64 ptr = sp + start;
+                bad = child_write(c, tab[b] + k * 8, &ptr, 8);
+                k++;
+                start = i + 1;
+            }
+        }
+        if (!bad && blen[b]) {
+            bad = child_write(c, sp, blk[b], blen[b]);
+        }
+        sp += blen[b];
+    }
+    if (bad || vm_protect(&c->vm, at, bytes, TWEAK_PROT_READ, 0) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    for (int i = 0; i < THREAD_CAP; i++) {
+        if (g_thread[i].proc == c && g_thread[i].state != PROC_UNUSED) {
+            g_thread[i].frame->rdi = at;
+            break;
+        }
+    }
+    return 0;
 }
 
 /* --------------------------------------------------------- thread control */

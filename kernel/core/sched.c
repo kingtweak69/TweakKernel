@@ -1,7 +1,7 @@
 #include "tweak/sched.h"
 
 int sched_check(const u8 *state, int count) {
-    if (state == 0 || count < 0 || count > 64) {
+    if (state == 0 || count < 0 || count > SCHED_SLOTS_MAX) {
         return -1;
     }
     int running = 0;

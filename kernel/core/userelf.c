@@ -100,22 +100,6 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
         return -1;
     }
     const u8 *base = image;
-    /* The stack size decides where the image window ends, so read it first. */
-    out->stack_pages = TWEAK_USER_STACK_PAGES;
-    for (u16 i = 0; i < eh.phnum; i++) {
-        UserPhdr ph;
-        tweak_memcpy(&ph, base + eh.phoff + (u64)i * eh.phentsize, sizeof(ph));
-        if (ph.type != TWEAK_PT_GNU_STACK || ph.memsz == 0) {
-            continue;
-        }
-        if (ph.memsz > (u64)TWEAK_USER_STACK_MAX_PAGES * TWEAK_PAGE_SIZE) {
-            out->error = "stack size is too large";
-            return -1;
-        }
-        u32 pages = (u32)((ph.memsz + TWEAK_PAGE_SIZE - 1) / TWEAK_PAGE_SIZE);
-        out->stack_pages = pages < TWEAK_USER_STACK_PAGES ? TWEAK_USER_STACK_PAGES : pages;
-    }
-    u64 stack_floor = TWEAK_USER_STACK_TOP - ((u64)out->stack_pages * TWEAK_PAGE_SIZE);
     for (u16 i = 0; i < eh.phnum; i++) {
         UserPhdr ph;
         tweak_memcpy(&ph, base + eh.phoff + (u64)i * eh.phentsize, sizeof(ph));
@@ -142,15 +126,13 @@ int userelf_validate(const void *image, u64 size, UserElf *out) {
             out->error = "segment has no access";
             return -1;
         }
-        if (ph.memsz > stack_floor - TWEAK_USER_IMAGE || ph.vaddr + ph.memsz < ph.vaddr) {
+        if (ph.memsz > (16ULL << 20) || ph.vaddr + ph.memsz < ph.vaddr) {
             out->error = "segment size is invalid";
             return -1;
         }
-        /* The size check above rules out wrapping, and [IMAGE, floor) is
-         * canonical user space, so these bounds make the span valid. (Not
-         * user_span_ok: its 16 MiB limit is for syscall copies, and a
-         * segment may fill the whole M6 window.) */
-        if (ph.vaddr < TWEAK_USER_IMAGE || ph.vaddr + ph.memsz > stack_floor) {
+        u64 stack_floor = TWEAK_USER_STACK_TOP - ((u64)TWEAK_USER_STACK_PAGES * TWEAK_PAGE_SIZE);
+        if (user_span_ok(ph.vaddr, ph.memsz) != 0 || ph.vaddr < TWEAK_USER_IMAGE ||
+            ph.vaddr + ph.memsz > stack_floor) {
             out->error = "segment is outside the user image window";
             return -1;
         }

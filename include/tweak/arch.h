@@ -19,21 +19,17 @@ u64 arch_read_cr4(void);
 u8 arch_inb(u16 port);
 void arch_outb(u16 port, u8 value);
 void arch_outl(u16 port, u32 value);
+u32 arch_inl(u16 port);
 
 void arch_cpu_describe(char vendor[13], u32 *family, u32 *model);
 
 void arch_paging_init(u64 pml4_phys);
-/* M7: 1 << MAXPHYADDR (set from CPUID by arch_pat_init; 2^52 before). User
- * leaves above it are refused. */
-void arch_paging_set_phys_limit(u64 limit);
-u64 arch_phys_limit(void);
-/* M7: program IA32_PAT (WB, WT, UC-, UC, WC, WT, UC-, UC) and read
- * MAXPHYADDR. Returns 0, or -1 when the CPU has no PAT (WC then degrades to
- * the MTRR default). */
-int arch_pat_init(void);
 int arch_map4k(u64 virt, u64 phys, u64 flags);
+int arch_user_map_device4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags);
 int arch_map2m(u64 virt, u64 phys, u64 flags);
 int arch_unmap4k(u64 virt);
+/* Uncached (PCD|PWT), writable, NX kernel mapping for device registers. */
+int arch_map_mmio(u64 virt, u64 phys);
 /* Returns 0 on success and writes the physical address. flags_out may be 0. */
 int arch_translate(u64 virt, u64 *phys_out, u64 *flags_out);
 
@@ -48,8 +44,6 @@ u64 arch_forge_stack(u64 stack_top, u64 entry);
 void arch_switch(u64 *old_rsp, u64 *new_rsp);
 
 void arch_paging_use_hhdm(void);
-/* Ensures the kernel PML4 entry covering virt exists (M7: MMIO slot). */
-int arch_kernel_slot(u64 virt);
 /* EFER.NXE is already set. NX writable kernel-half leaves, then new writable maps. */
 void arch_paging_apply_nx(void);
 u64 arch_user_pml4_new(void);
@@ -82,6 +76,9 @@ void arch_enter_user(struct InterruptFrame *frame) TWEAK_NORETURN;
  * XSAVE. FXSAVE uses only the first 512 bytes. */
 #define ARCH_FPU_BYTES 1024u
 int arch_fpu_init(void);
+/* The CPU's brand string (CPUID 0x80000002-4), NUL-terminated, at most 48
+ * characters; "unknown CPU" when the CPU has none. */
+void arch_cpu_brand(char out[49]);
 void arch_fpu_save(void *area);
 void arch_fpu_restore(const void *area);
 /* XCR0 components enabled for user state (TWEAK_XSTATE_*): x87|SSE always,

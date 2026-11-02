@@ -197,33 +197,268 @@ M5_OK appears after about 15–22 s under TCG.
 
 ## M7 acceptance
 
-`make qemu` boots q35 with 6 GiB of RAM (`QEMU_MEM`), an AMD IOMMU
-(`QEMU_IOMMU`) and an NVMe disk whose first sectors `scripts/qemu.sh` writes
-with known signatures. Every M0–M6 marker is still required, then these, and
-no `m7: FAIL`, `acceptance: incomplete` or `PANIC:`. The banner is
-`TweakKernel 0.8.0-m7`.
+Run `make test`, `make test-sanitize`, and `make qemu`. QEMU now also attaches
+`build/data.img` as a read-only NVMe namespace (`-device nvme`). The data disk
+is built by `scripts/mkdata.py`: a GPT disk with a FAT32 volume (512-byte
+clusters, long names, a deleted entry, a cluster-fragmented file, a UTF-8
+name) and a FAT16 volume, holding four Windows images built by clang
+(`x86_64-pc-windows-msvc`, `i686-pc-windows-msvc`) and lld-link from
+`user/pe/`. The runner requires every M0–M5 marker unchanged, then the
+markers below in this order, exactly one `M7_OK`, and no `m7: FAIL`,
+`acceptance: incomplete`, `PANIC:` or page leak. The banner is now
+`TweakKernel 0.7.0-m7`.
+
+| Marker | Evidence (ring 3 unless stated) |
+|---|---|
+| `nvme: nvme0 ...` | Kernel: PCI probe found the controller, admin and I/O queues created, namespace 1 identified (512-byte LBAs) |
+| `vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES` / `vol: 1 ... fat16 label=TWEAKDATA2` | Kernel: GPT read (both CRCs checked), both FAT volumes mounted |
+| `storage: nvme=1 disks=1 volumes=2` | Kernel, before the first user address space exists |
+| `m7: volumes` | ABI count 79 and the M7 feature bits; VOLUME_INFO for both volumes, NOENT past the end, size and pointer checks |
+| `m7: files` | A file read back byte for byte; `\` vs `/`, case-insensitive names, an 8.3 alias, a UTF-8 long name; NOENT, a directory or a file-as-directory INVAL, bad flags/volume/pointer; write refused with PERM; a FAT16 file |
+| `m7: fragmented read` | A 300 KiB file whose clusters are interleaved with another file is read in 64 KiB and odd-sized chunks, forwards and backwards, and matches its generator |
+| `m7: directories` | FS_READDIR lists `.`, `..` and four files in order with sizes and attributes, skips a deleted entry and the volume label |
+| `image: rejected (32-bit PE ...` / `m7: image rejected` | The i386 `old32.exe` is NOTSUP and a text file INVAL; a plain section is not an image |
+| `m7: image map and relocate` | `Hello World.exe` maps at its preferred base 0x140000000, a second copy at another 64 KiB-aligned base; an exported self-pointer equals its own address in both (DIR64 applied); headers R, .text RX; RX→RW→RX allowed, W+X refused; VM_RELEASE refused; IMAGE_UNMAP frees the range |
+| `pe: hello from a windows exe` | Printed by `Hello World.exe` itself after checking its DOS header via `__ImageBase`, a relocated pointer, zeroed .bss, writable .data and RSP ≡ 8 (mod 16) at entry |
+| `status=119 name=Hello World.ex` / `m7: windows exe ran` | The PE process exits 0x77 through EXIT_INFO; the image object is reused for a second process; argument checks |
+| `ldr: imports bound` / `pe: imports resolved by the loader` | `imports.exe` (KERNEL32 imports) is refused without a loader (STATE), then started through `tkldr.dll`, which binds the IAT under VM_PROTECT and calls the entry point |
+| `status=120 name=imports.exe` / `m7: imports via loader` | The imported `ExitProcess` exits 0x78 |
+| `m7: accounting procs=0 threads=0 objects=0 section-pages=0` | Kernel: no process, thread, file, section or other object remains; every reap balanced; free + heap pages equal their pre-M7 value |
+| `M7_OK TweakKernel 0.7.0-m7` | Kernel, after `m7-main` exited 0 and the accounting above |
+
+Without a data volume the kernel logs `m7: skipped, no data volume` after
+`M5_OK` and halts; `make qemu` always attaches one.
+
+Host evidence: `tests/test_m7.c` (407 checks) runs the PE, partition and FAT
+code on the same artefacts the QEMU run uses and on corrupted copies of them:
+25 malformed-header cases, relocation failures, 20 000 random PE header
+mutants, broken GPT CRCs, MBR and superfloppy layouts, FAT chain damage,
+out-of-volume directory entries, injected device errors and 400 random FAT
+metadata mutants. It then drives the production syscall layer with the disk
+as a RAM block device, including allocation failure at every step of
+IMAGE_CREATE, IMAGE_MAP and PROCESS_CREATE_IMAGE with exact frame
+accounting. The NVMe driver itself is exercised only under QEMU.
+
+## M8 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. After `M7_OK` the
+kernel starts `TweakOS/System/init` from the data volume. `scripts/qemu.sh`
+now runs QEMU with a monitor socket, and `scripts/qemu-drive.py` types into
+the session through QEMU's PS/2 keyboard (`sendkey`), waits for each
+command's output on the serial mirror, takes a screenshot
+(`build/screen.png`), checks that it shows console text, and quits. The
+runner requires every M0–M7 marker unchanged, then the markers below, and no
+`panic:`, `init: self-test FAILED` or failed drive step. The banner is now
+`TweakKernel 0.8.0-m8`. The default QEMU timeout is now 120 s.
 
 | Marker | Evidence |
 |---|---|
-| `pat: wb wt uc- uc wc wt uc- uc` | Kernel: PAT programmed and read back |
-| `pmm: above-4g` | Kernel: high RAM bitmap built and self-tested (or reported absent) |
-| `acpi: rev=` | Kernel: RSDP and XSDT/RSDT checksums valid, tables listed |
-| `apic: lapic id=`, `ioapic: id=` | Kernel: LAPIC enabled, IOAPICs mapped from the MADT |
-| `timer: source=lapic` | Kernel: the calibrated LAPIC timer ticks after the PIT is masked |
-| `via=ioapic` | Kernel: the keyboard IRQ is routed through the IOAPIC (the M6 keyboard test then passes on it) |
-| `pci: ecam seg=0`, `nvme class=1.8.2 pcie msix`, `functions via ecam` | Kernel: ECAM mapped, the NVMe controller found with MSI-X |
-| `iommu: amd-vi`, `iommu: self-test ok` | Kernel: IOMMU enabled with every function blocked; domain map/lookup/unmap and invalidation round-trip through the command buffer |
-| `m7: claimed the nvme controller` | Ring 3: listing, refusals (bridge, absent function, second claim), claim |
-| `m7: config space filtered` | Ring 3: config reads; BAR/interrupt-line writes refused; reserved command bits dropped |
-| `m7: msi-x vectors bound to events` | Ring 3: two MSI-X entries bound to events; bad index and non-event handle refused |
-| `m7: controller enabled, admin queues in DMA memory` | Ring 3: controller reset and enabled with queues in IOMMU-mapped memory |
-| `m7: nvme read through iommu ok` | Ring 3: Identify (serial `tweak0001`), namespace size, I/O queue pair, LBA 0 and LBA 800 read and checked |
-| `m7: iommu blocked device dma to unmapped, read-only and freed memory` | Ring 3: device writes into a device-read-only buffer, a freed buffer and a never-mapped IOVA leave memory untouched |
-| `m7: released`, `device: released ` | Ring 3 then kernel: FLR, unbind, unmap, close; the function is unclaimed and blocked again |
-| `m7: accounting procs=0 threads=0 objects=0 devices=0` | Kernel: no process, object, claimed device, vector or DMA buffer remains; pages balanced (a few page-table pages allowed for first-time register windows) |
-| `M7_OK TweakKernel 0.8.0-m7` | Kernel, after `m7-main` exited 0 and the accounting above |
+| `ps2: keyboard on irq1` | Kernel: i8042 configured (set 1 translation, IRQ1 unmasked) |
+| `native: starting init` | Kernel: init loaded as a static PIE from the FAT32 volume |
+| `init: TweakOS Native ...` | init (Rust, `tweak-rt`) read its arguments and environment from the startup block and listed the volumes |
+| `init: hello| ...argv[1] = world` / `init: pipe ok` | init spawned `hello` with arguments, environment and a pipe as stdout, read its output to EOF and its exit code (2) |
+| `init: session started` / `tsh: display ...` / `tsh: ready` | The session shell mapped the framebuffer and opened the keyboard |
+| `tsh| ...` lines driven by keystrokes | `vols`; `ls` and `cat` on a quoted path with spaces; `hello one two` (native program, output through a pipe, `[exit 3]`); `cd`/`pwd` with an 8.3 alias; `run "Hello World.exe"` (`[exit 119]`) and `run imports.exe` through `tkldr.dll` (`[exit 120]`); an unknown program reported as not found; `echo` |
+| screenshot | At least 2000 pixels in the console text colour and more than half the screen in its background colour |
 
-The same run must pass with `TWEAK_FIRMWARE=bios` (SeaBIOS) and with
-`QEMU_MEM=512M` (no RAM above 4 GiB). QEMU 8.2 limits are listed in
-`M7-REPORT.md`: no x2APIC under TCG, and no AMD-Vi fault events.
+Host evidence: `tests/test_m8.c` (412 checks, also under the sanitizers)
+runs the ELF loader on the three native binaries and the embedded ELF
+programs (relocated at two bases: every changed word differs by exactly the
+base delta), 15 malformed-header cases, dynamic-section and relocation
+damage, and 20 000 random mutants; the PS/2 decoder; and, through the
+production syscall layer, spawn (startup block contents, read-only mapping,
+handle inheritance with narrowed rights, empty slots, every validation
+error, ELF from a RAM file, a 32-bit ELF as NOTSUP, allocation failure at
+every step with exact frame accounting), pipes (wrap-around, partial writes,
+EOF, broken pipe, rights, pool exhaustion, a blocked reader woken by another
+process), keyboard events and modifiers, and display ownership and release.
+
+## M9 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. The data disk gains a
+third GPT partition (TweakFS type `54574B46-5331-4F53-8000-54574B4F5331`)
+built by `scripts/tweakfs.py`. It holds `TweakOS/System` (init, tsh, hello,
+tkldr.dll, version.txt), `TweakOS/Config` and `Users`, and the kernel now
+starts init from it. QEMU boots a writable copy of the disk
+(`build/run-data.img`). The runner requires every M0–M8 marker, the banner
+`TweakKernel 0.9.0-m9`, and the markers below.
+
+| Evidence | What it shows |
+|---|---|
+| `rtc: epoch=...` | Kernel: the CMOS clock was read |
+| `nvme: ... read-write` / `vol: 2 nvme0 part 3 tweakfs label=TWEAKOS ... rw` | The TweakFS root is mounted writable |
+| `native: starting init ... from volume 2 (tweakfs)` | TweakOS Native boots from TweakFS |
+| typed session | `vols` shows the root as `tweakfs ... rw (root)`; `mkdir`; `echo > file` and `echo >> file`; `cat` shows both lines; `cp` of a 300 KiB FAT file onto TweakFS (`copied 307323 bytes`) and `sum` of both gives the same CRC; `mv`, `rm`; `ls` and `stat` (26 bytes, a real mtime); removing a non-empty directory is refused; a program's output redirected into a file |
+| after QEMU exits | `tweakfs.py check` passes on the partition the kernel wrote (independent implementation); `Users/test/notes.txt` holds exactly the two lines; the copied file is gone; the redirected file holds the program's output and no shell status line |
+
+Host evidence: `tests/test_tfs.c` (424 checks, also under sanitizers) runs
+TweakFS against a model with fsck after every operation: indirect and
+double-indirect files, holes, truncate and regrow, every error, every
+rename form, the busy guard, a 300-entry directory, filling the volume, and
+read-only, damaged-superblock, fsck-detection and I/O-error cases. The crash
+test cuts the power after each of the 33–153 sector writes of six operation
+types; every cut remounts consistent and equal to the before or after
+state. Its result image is then checked and read by `tweakfs.py`.
+`tests/test_m9.c` (69 checks) drives the syscalls (flag rules, rights,
+cross-handle sizes, stat, busy guard, NOSPC, device failure going
+read-only) and the RTC date arithmetic.
+
+## M10 acceptance
+
+Run `make test`, `make test-sanitize`, and `make qemu`. QEMU now boots the
+data disk twice. The first boot requires every earlier marker with the
+banner `TweakKernel 0.10.0-m10`; the second boot reuses the disk the first
+one wrote.
+
+| Evidence | What it shows |
+|---|---|
+| first session: `snap`, `snap create base`, `echo changed > notes.txt`, `mkdir scratch`, `snap list`, `snap rollback base`, `cat notes.txt` | A snapshot is taken, the volume changes, and an immediate rollback restores the original contents (`tfs: volume 2 rolled back to snapshot 1`) |
+| `snap create Base` | Names are unique ignoring case (`already exists`) |
+| `snap create extra`, `snap delete extra` | Snapshots can be deleted |
+| `snap rollback base --boot`, then a new `temp.txt` | A rollback is scheduled; `snap` shows `(rollback at next boot)` |
+| after the first boot | `tweakfs.py check` passes on a v2 volume with one snapshot; `scratch` is gone; `snaps` shows `base` scheduled; `temp.txt` exists live but not in `--snap base` |
+| second boot: `vol: 2 ... rw snapshots=1`, `vol: 2 scheduled rollback to snapshot 1: done` | The kernel rolled back while mounting, before init |
+| second session: `cat temp.txt` (not found), `cat notes.txt`, `snap delete base`, `snap` (`no snapshots`) | The rollback happened; the snapshot can then be removed |
+| after the second boot | `tweakfs.py check` passes; no snapshots and no `temp.txt`; `notes.txt` unchanged |
+
+Host evidence: `tests/test_tfs.c` (516 checks, also under sanitizers) adds
+snapshots: taking one costs no blocks; changes, renames and removals over
+it; rollback reproduces a model of the snapshot exactly, repeatedly, and
+the snapshot survives changes made after a rollback; deleting returns the
+space once nothing references it; the scheduled rollback happens once, at
+a writable mount only; 64-snapshot limit and slot reuse; a 400-step random
+run of file operations, snapshots, rollbacks and deletes with fsck after
+each step. The power-cut test now runs with a snapshot present and covers
+snapshot create, delete, rollback and schedule (ten operation types, every
+cut point before or after). Corrupted held maps and snapshot trees are
+detected, and `tweakfs.py` checks and lists the C-written v2 image and
+reads from its snapshot. `tests/test_m9.c` (102 checks) covers the M10
+calls: errors, the record, the open-file guard, scheduling, and deletes.
+
+## M11 acceptance
+
+`make qemu` now boots the data disk four times (banner `TweakKernel
+0.11.0-m11`). The first two boots are the M10 runs. At the end of the
+second, the session takes snapshot `good`, starts a one-boot trial with
+it, and then breaks the system the way a bad update would, by overwriting
+the session shell with a text file.
+
+| Boot | Evidence | What it shows |
+|---|---|---|
+| 2 | `snap trial good` → `trial armed`, `snap` shows `trial fallback: 1 more unconfirmed boot allowed`; afterwards `tweakfs.py snaps` shows `(trial fallback, 1 boots left)` | A trial is recorded on disk |
+| 3 | `vol: 2 trial boot, fallback snapshot 3, 0 more boots before it falls back`, `init: spawn tsh --stdio failed`, `init: self-test FAILED` (since M14 init's self-test starts the session shell), and no `boot confirmed` | The broken boot is counted and never confirmed |
+| 4 | `vol: 2 unconfirmed trial, rollback to snapshot 3: done`, then `init: session started`, `tsh: ready` | The kernel fell back while mounting and the system works again |
+| 4 | `snap trial good 2`, `snap confirm` (`tfs: volume 2 boot confirmed, trial ended`), `snap confirm` again (`no trial to confirm`) | Confirming ends a trial |
+| after | `tweakfs.py check` passes; `TweakOS/System/tsh` is an ELF file again; no trial or rollback pending | |
+
+Host evidence: `tests/test_tfs.c` (551 checks) covers trials: argument
+errors, read-only mounts not counting, unconfirmed boots falling back on
+the right mount and only once, a confirmed trial keeping the changes, any
+rollback ending a trial, a scheduled rollback winning over a trial, and the
+fallback guarded against deletion. The power-cut test adds arming a trial
+(eleven operation types). `tests/test_m9.c` (118 checks) covers the flag
+rules, the list flags and `FS_BOOT_CONFIRM`.
+
+## M12 acceptance
+
+The first QEMU boot (banner `TweakKernel 0.12.0-m12`) adds a USB keyboard
+and a USB mouse (`usb-kbd`, `usb-mouse`) to the xHCI controller the
+firmware boots from. Every command of that session is typed through the
+USB keyboard; later boots have no USB input devices and type through PS/2.
+
+| Evidence | What it shows |
+|---|---|
+| `xhci: 0:2.0 ports=8 slots=16 ...` | The controller was taken from the firmware, reset and started |
+| `usb: port 1 super-speed 46f4:0001, not a boot keyboard or mouse` | The boot USB stick is enumerated and left alone |
+| `usb: port N ... keyboard ep 81 ...`, `usb: port N ... mouse ep 81 ...`, `usb: devices=3 keyboards=1 mice=1` | Both HID devices were addressed, configured in boot protocol and opened |
+| `usb: port N first keyboard report`, and no `ps2: first key` in that boot | The session's keys came over USB |
+| `mouse` in tsh, then monitor `mouse_move 30 -12`, left click, `mouse_move 5 5`, right click, then a key: `mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0` | Mouse motion and buttons reach a program exactly |
+| second boot: `usb: devices=1 keyboards=0 mice=0`, `ps2: first key` | Without USB input, PS/2 still works |
+
+Host evidence: `tests/test_m8.c` (441 checks, also under sanitizers) adds
+the pointer queue through the syscalls (merging, saturation, overflow,
+faults) and the HID layer: QEMU's keyboard descriptor and a keyboard and
+mouse combo with a non-HID interface, an OUT endpoint and an alternate
+setting; malformed descriptors (wrong type, zero length, overrun, short
+interface, truncated); 20,000 mutated descriptors; interval conversion; and
+keyboard and mouse reports, including rollover and short reports, read back
+as events.
+
+## M13 acceptance
+
+In the first QEMU boot (banner `TweakKernel 0.13.0-m13`) the USB keyboard
+sits behind a USB hub (`usb-hub` on root port 2, `usb-kbd` on hub port 1)
+and the mouse is on root port 3. During the session the monitor plugs and
+unplugs devices.
+
+| Evidence | What it shows |
+|---|---|
+| `usb: port 6 full-speed 0409:55aa hub with 8 ports`, `usb: port 6.1 full-speed 0627:0001 keyboard ...`, `usb: devices=4 keyboards=1 mice=1 hubs=1` | The hub is set up and the keyboard behind it is found at boot |
+| `usb: port 6.1 first keyboard report`, and no `ps2: first key` | The session is typed through the hub |
+| `device_add usb-mouse,...,port=2.2` + `device_del mouse0` → `usb: port 6.2 ... mouse`, `usb: port 7 disconnected`, and `mouse` reports exactly `moved -7,+9 ... middle 1` | Hot-plug behind a hub and unplug on a root port; the new mouse works |
+| `device_add usb-kbd,...,port=4` → `usb: port 8 ... keyboard`; `device_del kbd0` → `usb: port 6.1 disconnected`; typing continues and `usb: port 8 first keyboard report` | Hot-plug on a root port; the keyboard behind the hub goes away cleanly |
+| `device_del hub` → `usb: port 6.2 disconnected`, then `usb: port 6 disconnected` | Unplugging a hub tears down what hangs off it, leaves first |
+
+Host evidence: `tests/test_m8.c` (455 checks, also under sanitizers) adds
+QEMU's hub configuration descriptor, hub descriptors (valid, USB 3 type,
+0 and 16 ports, short), port speeds from `wPortStatus`, route strings at
+every tier including too deep and bad port numbers, and the release of
+held keys when a keyboard disappears.
+
+## M14 acceptance
+
+Banner `TweakKernel 0.14.0-m14`. Every boot's init self-test now also runs
+the session shell the way a terminal (TweakShell) hosts it.
+
+| Evidence | What it shows |
+|---|---|
+| `tsh-stdio: ready`, `tsh-stdio\| 2:/> echo terminal mode works`, `tsh-stdio\| terminal mode works`, `init: tsh --stdio ok` | `tsh --stdio` read a scripted stdin pipe, echoed and ran the command, wrote its output with ANSI color sequences to the stdout pipe, and exited 0 on `exit` |
+| `init: session program 2:/TweakOS/System/tsh []` | init read its session setting (none on this disk, so `tsh`) |
+
+TweakShell's own run on TweakKernel (its `targets/tweakkernel`) sets
+`TweakOS/Config/session` to start TweakShell, which starts `tsh --stdio`.
+
+
+## M15 acceptance
+
+Banner `TweakKernel 0.15.0-m15`.
+
+| Evidence | What it shows |
+|---|---|
+| `init: wall clock 20YY-MM-DD HH:MM:SS UTC` on every boot | `CLOCK_WALL` (97) returns the RTC time from boot plus elapsed ticks, and tweak-rt turns it into a UTC date |
+| M9 host tests: `CLOCK_WALL` is STATE before a clock is set, the exact boot time after it, plus 2.5 s after 250 ticks; `ABI_INFO` reports 98 calls and `WALL_CLOCK` | the call and its feature bit |
+| `m4: process exit` (in-kernel M4 suite) | a process can create 63 threads beside its first one (64 in all), and the 64th extra thread is refused with NOMEM |
+| M3 host tests: `sched takes a full-size table`, `sched rejects an oversized table` | the scheduler accepts the larger thread table |
+
+## Real hardware: the laptop boot
+
+A fifth QEMU boot stands in for a PC that is not set up for TweakOS. Its
+NVMe drive is a copy of the boot disk (GPT, EFI partition) followed by 64
+MiB of random data, and it holds no TweakOS. The boot must:
+
+- skip the M7 suite (`m7: skipped, no test data disk`), because that suite
+  needs QEMU's test disk;
+- find no init (`native: no TweakOS/System/init on any volume`);
+- print the hardware summary (`cpu`, `memory`, `display`, `disk`, `volume`,
+  `usb`), and the screenshot must show it on the kernel console;
+- leave the drive's SHA-256 unchanged.
+
+See `docs/REAL-HARDWARE.md` for writing the stick and booting it.
+
+## M16 acceptance
+
+Banner `TweakKernel 0.16.0-m16`. `make qemu` boots seven times.
+
+| Boot | Evidence | What it shows |
+|---|---|---|
+| 1–4 | `usb: port 1 super-speed 46f4:0001 storage, bulk in 81 out 2`, `usb: usb0 QEMU QEMU HARDDISK, 33 MiB`, `vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL`, `storage: nvme=1 usb=1 disks=2 volumes=4`; M7 checks volume 3 | The boot stick is read as a disk through USB mass storage; the NVMe volumes keep numbers 0–2 |
+| 5 | as before (laptop boot) | unchanged |
+| 6 | stick = `tweakos-usb.img` only, plus the laptop's foreign NVMe drive: `vol: 2 usb0 part 2 tweakfs label=TWEAKOS`, `native: starting init`, `init: tsh --stdio ok`; typed: `vols`, `mkdir`, `echo >`, `cp`, `sum`, `run "/Games/Hello World.exe"` (exit 119), `snap create stick`, `cat` | TweakOS Native runs entirely from the stick, reading and writing it over USB |
+| 7 | the same stick again: `cat /Users/me/note.txt` → `written to the stick`, `snap` lists `stick` | Writes persist on the stick |
+| after | `tweakfs.py check` of the stick passes; the stick holds `Users/me/note.txt`; the foreign drive's SHA-256 is unchanged | TweakFS stays consistent over USB, and the PC's drive is never written |
+
+The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
+with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
+malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),
+READ CAPACITY(10/16) and sense keys.
 

@@ -44,25 +44,35 @@ KERNEL_SRCS := \
 	kernel/core/kobject.c \
 	kernel/core/namespace.c \
 	kernel/core/io.c \
-	kernel/core/dev.c \
 	kernel/core/vm.c \
 	kernel/core/syscall.c \
 	kernel/core/accept.c \
+	kernel/core/pe.c \
+	kernel/core/fat.c \
+	kernel/core/part.c \
+	kernel/core/volume.c \
+	kernel/core/image.c \
+	kernel/core/elfexe.c \
+	kernel/core/pipe.c \
+	kernel/core/input.c \
+	kernel/core/hid.c \
+	kernel/core/usbstor.c \
+	kernel/core/ventoy.c \
+	kernel/core/vtoydev.c \
+	kernel/core/display.c \
+	kernel/core/native.c \
+	kernel/core/tfs.c \
+	kernel/core/clock.c \
 	kernel/platform/uefi/memmap.c \
 	kernel/platform/pc/uart.c \
-	kernel/core/earlymark.c \
 	kernel/platform/pc/pic.c \
-	kernel/platform/pc/apic.c \
-	kernel/platform/pc/acpi.c \
-	kernel/platform/pc/pci.c \
-	kernel/platform/pc/pcidecode.c \
-	kernel/platform/pc/acpicheck.c \
-	kernel/platform/pc/iommu_pt.c \
-	kernel/platform/pc/iommu.c \
-	kernel/platform/pc/delay.c \
-	kernel/core/device.c \
 	kernel/platform/pc/pit.c \
+	kernel/platform/pc/pci.c \
 	kernel/platform/pc/ps2.c \
+	kernel/platform/pc/ps2_set1.c \
+	kernel/platform/pc/rtc.c \
+	kernel/drivers/nvme.c \
+	kernel/drivers/xhci.c \
 	kernel/arch/x86_64/cpu.c \
 	kernel/arch/x86_64/va.c \
 	kernel/arch/x86_64/paging.c \
@@ -73,7 +83,7 @@ KERNEL_SRCS := \
 	kernel/arch/x86_64/fpustate.c
 
 KERNEL_ASM := kernel/arch/x86_64/boot.S kernel/arch/x86_64/context.S kernel/arch/x86_64/syscall.S
-BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c \
+BOOT_SRCS := boot/uefi/boot.c boot/uefi/reloc.c boot/uefi/elf.c kernel/core/ventoy.c \
 	kernel/core/string.c kernel/core/compiler_rt.c kernel/platform/uefi/memmap.c
 
 KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
@@ -82,18 +92,9 @@ KERNEL_OBJS := $(patsubst %.c,$(BUILD)/kernel/%.o,$(KERNEL_SRCS)) \
 	$(BUILD)/kernel/user_blobs.o
 BOOT_OBJS := $(patsubst %.c,$(BUILD)/boot/%.o,$(BOOT_SRCS))
 
-# make shell (see the end of this file).
-ifeq ($(SHELL_MODE),1)
-KERNEL_CFLAGS += -DTWEAK_BOOT_SHELL
-KERNEL_OBJS += $(BUILD)/kernel/shell_image.o
-$(BUILD)/kernel/shell_image.o: kernel/core/shell_image.S $(TWEAKSHELL_ELF)
-	@mkdir -p $(dir $@)
-	$(CC) $(KERNEL_CFLAGS) '-DTWEAKSHELL_ELF="$(TWEAKSHELL_ELF)"' -c $< -o $@
-endif
-
 .PHONY: all test qemu check clean
 
-all: $(BUILD)/disk.img
+all: $(BUILD)/disk.img $(BUILD)/data.img $(BUILD)/tweakos-usb.img
 
 $(BUILD)/tweak_build.h: | $(BUILD)
 	@id=$$(git -C $(ROOT) rev-parse --short HEAD 2>/dev/null || echo nogit); \
@@ -101,12 +102,13 @@ $(BUILD)/tweak_build.h: | $(BUILD)
 	printf '#define TWEAK_BUILD_ID "%s"\n#define TWEAK_BUILD_DATE "%s"\n' "$$id" "$$date" > $@
 
 $(BUILD)/isr.S $(BUILD)/isr_table.h: scripts/gen_isr.py | $(BUILD)
-	$(PYTHON) $(ROOT)/scripts/gen_isr.py $(BUILD)
+	$(PYTHON) $(ROOT)/scripts/gen_isr.py
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h $(wildcard $(ROOT)/include/tweak/*.h)
+$(BUILD)/kernel/%.o: %.c $(BUILD)/tweak_build.h $(BUILD)/isr_table.h $(wildcard $(ROOT)/include/tweak/*.h) \
+		$(wildcard $(ROOT)/kernel/drivers/*.h) $(wildcard $(ROOT)/kernel/platform/pc/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -123,22 +125,22 @@ USER_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -mno-red-zone \
 USER_LDFLAGS := -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,--build-id=none \
 	-T $(ROOT)/user/user.ld
 
-$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h user/m6lib.h user/m7lib.h | $(BUILD)
+$(BUILD)/user/%.elf: user/%.c user/start.S user/sys.S user/user.ld user/tweak.h user/m4lib.h user/m5lib.h \
+		user/m7lib.h | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) $(USER_LDFLAGS) -o $@ $(ROOT)/user/start.S $(ROOT)/user/sys.S $<
 
 M3_IMAGES := $(addprefix $(BUILD)/user/,m3parent.elf m3sender.elf m3hold.elf m3ro.elf m3nx.elf m3div.elf m3fp.elf)
 M4_IMAGES := $(addprefix $(BUILD)/user/,m4parent.elf m4child.elf m4mt.elf m4exc.elf m4compat.elf)
 M5_IMAGES := $(addprefix $(BUILD)/user/,m5main.elf)
-M6_IMAGES := $(addprefix $(BUILD)/user/,m6main.elf tsh.elf)
 M7_IMAGES := $(addprefix $(BUILD)/user/,m7main.elf)
 
 $(BUILD)/user_blobs.c: $(BUILD)/user/init.elf $(BUILD)/user/worker.elf $(BUILD)/user/fault.elf \
 		$(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf $(BUILD)/user/m2child.elf \
-		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES) $(M7_IMAGES) scripts/embed_user.py
+		$(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M7_IMAGES) scripts/embed_user.py
 	$(PYTHON) $(ROOT)/scripts/embed_user.py $@ $(BUILD)/user/init.elf $(BUILD)/user/worker.elf \
 		$(BUILD)/user/fault.elf $(BUILD)/user/ud.elf $(BUILD)/user/m2parent.elf \
-		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M6_IMAGES) $(M7_IMAGES)
+		$(BUILD)/user/m2child.elf $(BUILD)/user/m2hold.elf $(M3_IMAGES) $(M4_IMAGES) $(M5_IMAGES) $(M7_IMAGES)
 
 $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 	@mkdir -p $(dir $@)
@@ -147,7 +149,7 @@ $(BUILD)/kernel/user_blobs.o: $(BUILD)/user_blobs.c $(BUILD)/tweak_build.h
 $(BUILD)/kernel.elf: $(KERNEL_OBJS) linker/kernel.ld
 	$(LD) -nostdlib -static -z max-page-size=0x1000 -T $(ROOT)/linker/kernel.ld -o $@ $(KERNEL_OBJS)
 
-$(BUILD)/boot/%.o: %.c $(BUILD)/tweak_build.h $(wildcard $(ROOT)/include/tweak/*.h) $(wildcard $(ROOT)/boot/uefi/*.h)
+$(BUILD)/boot/%.o: %.c $(wildcard $(ROOT)/include/tweak/*.h) $(wildcard $(ROOT)/boot/uefi/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(BOOT_CFLAGS) -c $< -o $@
 
@@ -157,48 +159,91 @@ $(BUILD)/boot.so: $(BOOT_OBJS) linker/elf_x86_64_efi.lds
 $(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
 	sh $(ROOT)/scripts/elf2efi.sh $(OBJCOPY) $< $@
 
-# Legacy BIOS boot (boot/bios): stage 1 in the protective MBR, stage 2 in a
-# BIOS boot partition. 32-bit code; flat binaries.
-BIOS_CFLAGS := -m32 -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
-	-mgeneral-regs-only -fno-builtin -fno-asynchronous-unwind-tables -Os \
-	-Wall -Wextra -Werror -I$(ROOT)/include -I$(BUILD) -I$(ROOT)
-BIOS_LDFLAGS := -m elf_i386 -z noexecstack --no-warn-rwx-segments
+$(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
+	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
 
-$(BUILD)/bios/%.o: boot/bios/%.S
-	@mkdir -p $(dir $@)
-	$(CC) -m32 -c $< -o $@
+# M7: Windows test images, built by a real Windows toolchain (clang for
+# x86_64-pc-windows-msvc, lld-link, llvm-dlltool), and the NVMe data disk.
+PE_CC := clang
+PE_LINK := lld-link
+PE_DLLTOOL := llvm-dlltool
+PE_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector -O2 -Wall -Wextra -Werror
+PE_LDFLAGS := /nologo /nodefaultlib /dynamicbase
+PE_DIR := $(BUILD)/pe
+PE_DEPS := user/pe/tkpe.h | $(BUILD)
 
-$(BUILD)/bios/stage2.o: boot/bios/stage2.c $(wildcard include/tweak/*.h) $(BUILD)/tweak_build.h
-	@mkdir -p $(dir $@)
-	$(CC) $(BIOS_CFLAGS) -c $< -o $@
+$(PE_DIR)/%.obj: user/pe/%.c $(PE_DEPS)
+	@mkdir -p $(PE_DIR)
+	$(PE_CC) --target=x86_64-pc-windows-msvc $(PE_CFLAGS) -c $< -o $@
+$(PE_DIR)/old32.obj: user/pe/old32.c $(PE_DEPS)
+	@mkdir -p $(PE_DIR)
+	$(PE_CC) --target=i686-pc-windows-msvc $(PE_CFLAGS) -c $< -o $@
+$(PE_DIR)/hello.exe: $(PE_DIR)/hello.obj
+	$(PE_LINK) $(PE_LDFLAGS) /entry:mainCRTStartup /subsystem:console /out:$@ $<
+$(PE_DIR)/kernel32.lib: user/pe/kernel32.def | $(BUILD)
+	@mkdir -p $(PE_DIR)
+	$(PE_DLLTOOL) -m i386:x86-64 -d $< -l $@
+$(PE_DIR)/imports.exe: $(PE_DIR)/imports.obj $(PE_DIR)/kernel32.lib
+	$(PE_LINK) $(PE_LDFLAGS) /entry:mainCRTStartup /subsystem:console /out:$@ $^
+$(PE_DIR)/tkldr.dll: $(PE_DIR)/tkldr.obj
+	$(PE_LINK) $(PE_LDFLAGS) /dll /entry:LdrEntry /out:$@ $<
+$(PE_DIR)/old32.exe: $(PE_DIR)/old32.obj
+	$(PE_LINK) /nologo /nodefaultlib /machine:x86 /entry:mainCRTStartup /subsystem:console /out:$@ $<
 
-$(BUILD)/bios/mbr.bin: $(BUILD)/bios/mbr.o
-	$(LD) $(BIOS_LDFLAGS) -Ttext=0x7C00 -e _start -o $(BUILD)/bios/mbr.elf $<
-	$(OBJCOPY) -O binary -j .text $(BUILD)/bios/mbr.elf $@
+PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
 
-$(BUILD)/bios/stage2.bin: $(BUILD)/bios/entry.o $(BUILD)/bios/stage2.o boot/bios/bios.ld
-	$(LD) $(BIOS_LDFLAGS) --defsym=ORIGIN_ADDR=0x8000 -T $(ROOT)/boot/bios/bios.ld \
-		-o $(BUILD)/bios/stage2.elf $(BUILD)/bios/entry.o $(BUILD)/bios/stage2.o
-	$(OBJCOPY) -O binary $(BUILD)/bios/stage2.elf $@
+# M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
+# cargo picks the pinned toolchain from native/rust-toolchain.toml.
+CARGO := cargo
+NATIVE_BINS := init tsh hello
+NATIVE_OUT := $(BUILD)/native
+NATIVE_SRCS := $(ROOT)/native/VERSION $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
+	kernel/font/font8x8_basic.h
+$(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
+	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target
+	@mkdir -p $(NATIVE_OUT)
+	for b in $(NATIVE_BINS); do cp $(BUILD)/native-target/x86_64-unknown-none/release/$$b $(NATIVE_OUT)/$$b; done
+	touch $@
+.PHONY: native
+native: $(NATIVE_OUT)/.built
 
-$(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/bios/mbr.bin $(BUILD)/bios/stage2.bin scripts/mkimage.py
-	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
-		$(BUILD)/bios/mbr.bin $(BUILD)/bios/stage2.bin
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
+	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
+		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
+		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
+		"1:/Games/Tweak Test/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"1:/Games/Legacy/old32.exe=$(PE_DIR)/old32.exe" \
+		"3:/TweakOS/System/init=$(NATIVE_OUT)/init" \
+		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
+		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
+
+# M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
+$(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(NATIVE_OUT)/.built $(PE_IMAGES) \
+		scripts/mkusb.py scripts/mkimage.py scripts/mkdata.py scripts/tweakfs.py
+	$(PYTHON) $(ROOT)/scripts/mkusb.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
+		"TweakOS/System/init=$(NATIVE_OUT)/init" \
+		"TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
+		"TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
+		"Games/Hello World.exe=$(PE_DIR)/hello.exe"
+.PHONY: usb
+usb: $(BUILD)/tweakos-usb.img
 
 $(BUILD)/host-tests: tests/test_main.c tests/stubs.c $(wildcard include/tweak/*.h) kernel/core/string.c kernel/core/pmm.c \
 		kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c \
-		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c \
-		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c
+		kernel/core/handle.c kernel/core/port.c kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
 	$(CC) $(HOST_CFLAGS) -o $@ tests/test_main.c tests/stubs.c kernel/core/string.c \
 		kernel/core/pmm.c kernel/core/heap.c kernel/platform/uefi/memmap.c boot/uefi/elf.c \
-		kernel/platform/pc/pcidecode.c kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c \
 		kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c kernel/core/sched.c \
 		kernel/core/userva.c kernel/core/userelf.c
 
 test: $(BUILD)/kernel.elf $(BUILD)/host-tests
 	$(BUILD)/host-tests $(BUILD)/kernel.elf
 
-qemu: $(BUILD)/disk.img
+qemu: $(BUILD)/disk.img $(BUILD)/data.img $(BUILD)/tweakos-usb.img
 	sh $(ROOT)/scripts/qemu.sh
 
 check: test qemu
@@ -221,7 +266,10 @@ test-m3: $(BUILD)/m3-core-tests $(BUILD)/m3-paging-tests
 test: test-m3
 
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/dev.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -236,8 +284,7 @@ test: test-m4
 SAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 HOST_MAIN_SRCS := tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c kernel/core/heap.c \
 	kernel/platform/uefi/memmap.c boot/uefi/elf.c kernel/arch/x86_64/va.c kernel/core/handle.c kernel/core/port.c \
-	kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c kernel/platform/pc/pcidecode.c \
-	kernel/platform/pc/acpicheck.c kernel/platform/pc/iommu_pt.c
+	kernel/core/sched.c kernel/core/userva.c kernel/core/userelf.c
 .PHONY: test-sanitize
 test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-host-tests $(HOST_MAIN_SRCS)
@@ -250,7 +297,10 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 	$(BUILD)/san-m4-host
 
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
-	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/dev.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
 	$(BUILD)/user_blobs.c
@@ -266,55 +316,69 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m5-host $(M5_HOST_SRCS)
 	$(BUILD)/san-m5-host
 
-M6_HOST_SRCS := $(subst tests/test_m5.c,tests/test_m6.c,$(M5_HOST_SRCS))
-$(BUILD)/m6-host-tests: $(M6_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
-	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M6_HOST_SRCS)
-.PHONY: test-m6
-test-m6: $(BUILD)/m6-host-tests
-	$(BUILD)/m6-host-tests
-test: test-m6
-test-sanitize: test-sanitize-m6
-.PHONY: test-sanitize-m6
-test-sanitize-m6: $(BUILD)/user_blobs.c
-	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m6-host $(M6_HOST_SRCS)
-	$(BUILD)/san-m6-host
+M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
+	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
+	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/tfs.c kernel/core/clock.c \
+	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
+	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
+	$(BUILD)/user_blobs.c
+M7_TEST_ARGS := $(BUILD)/data.img $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
+$(BUILD)/m7-host-tests: $(M7_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M7_HOST_SRCS)
+.PHONY: test-m7
+test-m7: $(BUILD)/m7-host-tests $(BUILD)/data.img
+	$(BUILD)/m7-host-tests $(M7_TEST_ARGS)
+test: test-m7
+test-sanitize: test-sanitize-m7
+.PHONY: test-sanitize-m7
+test-sanitize-m7: $(BUILD)/user_blobs.c $(BUILD)/data.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m7-host $(M7_HOST_SRCS)
+	$(BUILD)/san-m7-host $(M7_TEST_ARGS)
 
-# ---- TweakShell boot image ---------------------------------------------------
-#   make shell TWEAKSHELL_ELF=/path/to/tweakshell   (the tweakshell-tweakkernel
-#   release binary) builds build/shell/disk.img: the same kernel with no
-#   acceptance chain, booting straight into TweakShell on the framebuffer.
-#   make shell-qemu boots it, types a few commands and saves a screenshot.
+M8_HOST_SRCS := $(subst tests/test_m7.c,tests/test_m8.c,$(M7_HOST_SRCS)) kernel/platform/pc/ps2_set1.c
+M8_TEST_ARGS := $(BUILD)/data.img $(NATIVE_OUT)/hello $(NATIVE_OUT)/init $(NATIVE_OUT)/tsh $(BUILD)/user/m4child.elf
+$(BUILD)/m8-host-tests: $(M8_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M8_HOST_SRCS)
+.PHONY: test-m8
+test-m8: $(BUILD)/m8-host-tests $(BUILD)/data.img
+	$(BUILD)/m8-host-tests $(M8_TEST_ARGS)
+test: test-m8
+test-sanitize: test-sanitize-m8
+.PHONY: test-sanitize-m8
+test-sanitize-m8: $(BUILD)/user_blobs.c $(BUILD)/data.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m8-host $(M8_HOST_SRCS)
+	$(BUILD)/san-m8-host $(M8_TEST_ARGS)
 
-.PHONY: shell shell-qemu
-shell:
-	@if [ -z "$(TWEAKSHELL_ELF)" ] || [ ! -f "$(TWEAKSHELL_ELF)" ]; then \
-		echo "set TWEAKSHELL_ELF to the tweakshell-tweakkernel binary" >&2; exit 1; fi
-	$(MAKE) BUILD=$(ROOT)/build/shell SHELL_MODE=1 TWEAKSHELL_ELF=$(abspath $(TWEAKSHELL_ELF)) $(ROOT)/build/shell/disk.img
-
-shell-qemu: shell
-	sh $(ROOT)/scripts/qemu-shell.sh
-
-# ---- Real-hardware acceptance image ------------------------------------------
-#   sudo scripts/nvme-scratch.sh /mnt/unreal   writes hw-nvme.conf
-#   make hw                                     builds build/hw/disk.img
-#   The full acceptance chain, except that M7's NVMe test is pinned to the
-#   drive with NVME_SERIAL and reads/writes only blocks NVME_BASE ..
-#   NVME_BASE+2047: the scratch file nvme-scratch.sh made and verified.
-
-.PHONY: hw
-hw:
-	@if [ ! -f $(ROOT)/hw-nvme.conf ]; then \
-		echo "run: sudo scripts/nvme-scratch.sh /mnt/unreal  (writes hw-nvme.conf)" >&2; exit 1; fi
-	$(MAKE) BUILD=$(ROOT)/build/hw HW_MODE=1 $(ROOT)/build/hw/disk.img
-
-ifeq ($(HW_MODE),1)
-include $(ROOT)/hw-nvme.conf
-ifeq ($(strip $(NVME_SERIAL)),)
-$(error hw-nvme.conf has no NVME_SERIAL)
-endif
-ifeq ($(strip $(NVME_BASE)),)
-$(error hw-nvme.conf has no NVME_BASE)
-endif
-USER_CFLAGS += '-DTWEAK_NVME_SERIAL="$(NVME_SERIAL)"' -DTWEAK_NVME_BASE=$(NVME_BASE)UL
-$(BUILD)/user/m7main.elf: $(ROOT)/hw-nvme.conf
-endif
+# M9: TweakFS. test_tfs runs the filesystem alone (with crash injection) on an
+# image built by scripts/tweakfs.py and writes its result back for the same
+# tool to check; test_m9 drives the TweakFS syscalls.
+TFS_TEST_SRCS := tests/test_tfs.c tests/stubs.c kernel/core/tfs.c kernel/core/heap.c kernel/core/string.c
+$(BUILD)/tfs-test.img: scripts/tweakfs.py | $(BUILD)
+	printf 'hello\n' > $(BUILD)/tfs-hello.txt
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py mkfs $@ 8192 TESTROOT "TweakOS/System/hello.txt=$(BUILD)/tfs-hello.txt" "Users/"
+$(BUILD)/tfs-host-tests: $(TFS_TEST_SRCS) $(wildcard include/tweak/*.h) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ $(TFS_TEST_SRCS)
+M9_HOST_SRCS := $(subst tests/test_m8.c,tests/test_m9.c,$(M8_HOST_SRCS)) kernel/platform/pc/rtc.c
+$(BUILD)/m9-host-tests: $(M9_HOST_SRCS) $(wildcard include/tweak/*.h) tests/kstubs.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -I$(ROOT)/tests -o $@ $(M9_HOST_SRCS)
+.PHONY: test-tfs test-m9
+test-tfs: $(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img
+	$(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img $(BUILD)/tfs-test-out.img
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py check $(BUILD)/tfs-test-out.img
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py cat $(BUILD)/tfs-test-out.img Users/written-by-c.txt)" = "written by the C implementation"
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py snaps $(BUILD)/tfs-test-out.img | cut -d' ' -f2)" = "crashbase"
+	test "$$($(PYTHON) $(ROOT)/scripts/tweakfs.py cat $(BUILD)/tfs-test-out.img crash/after.txt)" = "after the snapshot"
+	! $(PYTHON) $(ROOT)/scripts/tweakfs.py ls $(BUILD)/tfs-test-out.img --snap crashbase crash | grep -q after.txt
+	$(PYTHON) $(ROOT)/scripts/tweakfs.py ls $(BUILD)/tfs-test-out.img --snap crashbase crash | grep -q existing.bin
+test-m9: $(BUILD)/m9-host-tests $(BUILD)/data.img
+	$(BUILD)/m9-host-tests $(BUILD)/data.img
+test: test-tfs test-m9
+test-sanitize: test-sanitize-m9
+.PHONY: test-sanitize-m9
+test-sanitize-m9: $(BUILD)/user_blobs.c $(BUILD)/data.img $(BUILD)/tfs-test.img
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-tfs-host $(TFS_TEST_SRCS)
+	$(BUILD)/san-tfs-host $(BUILD)/tfs-test.img $(BUILD)/san-tfs-test-out.img | tail -1
+	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -I$(ROOT)/tests -o $(BUILD)/san-m9-host $(M9_HOST_SRCS)
+	$(BUILD)/san-m9-host $(BUILD)/data.img

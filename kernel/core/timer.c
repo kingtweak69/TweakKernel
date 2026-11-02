@@ -2,9 +2,18 @@
 #include "tweak/arch.h"
 
 static volatile u64 g_ticks;
+static void (*volatile g_hook)(void);
 
 void timer_on_tick(void) {
     g_ticks++;
+    void (*fn)(void) = g_hook;
+    if (fn) {
+        fn();
+    }
+}
+
+void timer_set_hook(void (*fn)(void)) {
+    g_hook = fn;
 }
 
 u64 timer_ticks(void) {

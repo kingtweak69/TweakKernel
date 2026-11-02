@@ -1,7 +1,7 @@
 #pragma once
 
 #define TWEAK_KERNEL_NAME "TweakKernel"
-#define TWEAK_KERNEL_VERSION "0.8.0-m7"
+#define TWEAK_KERNEL_VERSION "0.16.6-m16"
 #define TWEAK_KERNEL_ARCH "x86_64"
 #define TWEAK_BOOT_PROTOCOL "TweakHandoff"
-#define TWEAK_BOOT_PROTOCOL_VERSION 1u
+#define TWEAK_BOOT_PROTOCOL_VERSION 2u

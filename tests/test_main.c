@@ -1,7 +1,3 @@
-#include "tweak/pci.h"
-#include "tweak/iommu.h"
-#include "tweak/vmm.h"
-#include "tweak/acpi.h"
 #include "tweak/bootinfo.h"
 #include "tweak/elf.h"
 #include "tweak/heap.h"
@@ -87,124 +83,6 @@ static void test_pmm(void) {
     if (a) {
         pmm_free(a);
     }
-}
-
-static void test_pmm_high(void) {
-    /* Low: 4 MiB at 2 MiB. High: 2 MiB at 4 GiB (the stub's buffer) with a
-     * 1 MiB hole in the middle reserved by the memory map. */
-    PhysRegion regs[3];
-    regs[0] = (PhysRegion){0x200000, 0x400000, TWEAK_MEM_USABLE, 7};
-    regs[1] = (PhysRegion){4ULL << 30, 0x80000, TWEAK_MEM_USABLE, 7};
-    regs[2] = (PhysRegion){(4ULL << 30) + 0x100000, 0x100000, TWEAK_MEM_USABLE, 7};
-    pmm_init(regs, 3);
-    u64 low_free = pmm_free_pages();
-    expect(pmm_init_high(regs, 3, 8ULL << 30) == 0, "pmm high init");
-    /* 512 KiB + 1 MiB usable, minus one page for the bitmap. */
-    expect(pmm_high_usable_pages() == 128 + 256, "pmm high usable");
-    expect(pmm_high_free_pages() == 128 + 256 - 1, "pmm high bitmap page reserved");
-    expect(pmm_free_pages() == low_free + 383, "pmm free counts both");
-    expect(pmm_high_self_test() == 0, "pmm high self-test");
-    u64 a = pmm_alloc();
-    expect(a >= (4ULL << 30), "pmm prefers high pages");
-    expect(a != (4ULL << 30), "pmm never hands out the bitmap page");
-    u64 l = pmm_alloc_low();
-    expect(l && l < (4ULL << 30), "pmm_alloc_low stays low");
-    pmm_free(l);
-    pmm_reserve((4ULL << 30) + 0x100000, 0x1000);
-    u64 n = 0;
-    u64 seen_hole = 0;
-    u64 got[400];
-    for (;;) {
-        u64 p = pmm_alloc();
-        if (p < (4ULL << 30)) {
-            if (p) {
-                pmm_free(p);
-            }
-            break;
-        }
-        if (p >= (4ULL << 30) + 0x80000 && p < (4ULL << 30) + 0x100000) {
-            seen_hole = 1;
-        }
-        if (p == (4ULL << 30) + 0x100000) {
-            seen_hole = 1;
-        }
-        got[n++] = p;
-    }
-    expect(n == 383 - 1 - 1, "pmm high exhausts after every free page (minus a and the reserve)");
-    expect(!seen_hole, "pmm high skips the hole and the reserved page");
-    expect(pmm_high_free_pages() == 0, "pmm high empty");
-    u64 fallback = pmm_alloc();
-    expect(fallback && fallback < (4ULL << 30), "pmm falls back to low when high is empty");
-    pmm_free(fallback);
-    for (u64 i = 0; i < n; i++) {
-        pmm_free(got[i]);
-    }
-    pmm_free(a);
-    expect(pmm_high_free_pages() == 383 - 1, "pmm high balanced after frees");
-    /* Contiguous: the first 64-aligned free run is 4 GiB + 256 KiB (page 0
-     * holds the bitmap, so the run at 4 GiB is broken). */
-    u64 c = pmm_alloc_contig(64, 64);
-    expect(c == (4ULL << 30) + 0x40000, "pmm contig aligned run in high RAM");
-    u64 c2 = pmm_alloc_contig(64, 64);
-    expect(c2 && c2 != c && (c2 & (64 * 4096 - 1)) == 0, "pmm contig second run");
-    expect(pmm_alloc_contig(300, 1) < (4ULL << 30), "pmm contig too big for high falls back low");
-    for (u64 i = 0; i < 64; i++) {
-        pmm_free(c + i * 4096);
-        pmm_free(c2 + i * 4096);
-    }
-    expect(pmm_high_free_pages() == 383 - 1, "pmm contig balanced");
-
-    /* M7c: AMD-Vi page tables, built in the simulated high RAM. */
-    IoPt pt;
-    u64 free0 = pmm_free_pages();
-    expect(iopt_init(&pt) == 0 && pt.pages == 1, "iopt init");
-    expect(iopt_map(&pt, 0x10000, 0x123000, 1) == 0, "iopt map rw");
-    expect(iopt_map(&pt, 0x11000, 0x456000, 0) == 0, "iopt map ro");
-    expect(iopt_map(&pt, 0x10000, 0x789000, 1) == -1, "iopt no double map");
-    expect(iopt_map(&pt, 0x10001, 0x789000, 1) == -1, "iopt alignment");
-    expect(iopt_map(&pt, 1ULL << 48, 0x789000, 1) == -1, "iopt iova limit");
-    expect(iopt_map(&pt, 0x7FFFFFFFF000ULL, 0xABC000, 1) == 0, "iopt top of the 48-bit space");
-    expect(pt.pages == 1 + 3 + 3, "iopt shares the low walk, builds a second for the top");
-    u64 ph = 0;
-    int w = 0;
-    expect(iopt_lookup(&pt, 0x10010, &ph, &w) == 0 && ph == 0x123010 && w == 1, "iopt lookup rw + offset");
-    expect(iopt_lookup(&pt, 0x11000, &ph, &w) == 0 && ph == 0x456000 && w == 0, "iopt lookup ro");
-    expect(iopt_lookup(&pt, 0x12000, &ph, &w) != 0, "iopt lookup hole");
-    /* Entry encoding: leaf PR|FC|IR|IW, directory NextLevel = child level. */
-    u64 *root = (u64 *)(uptr)vmm_hhdm(pt.root);
-    expect(((root[0] >> 9) & 7) == 3 && (root[0] & 1) && (root[0] >> 61 & 3) == 3, "iopt pde next level 3, rw");
-    expect(iopt_unmap(&pt, 0x10000, &ph) == 0 && ph == 0x123000, "iopt unmap returns phys");
-    expect(iopt_unmap(&pt, 0x10000, &ph) != 0, "iopt unmap twice");
-    expect(iopt_lookup(&pt, 0x10000, &ph, &w) != 0, "iopt unmapped gone");
-    expect(iopt_destroy(&pt) == 7 && pmm_free_pages() == free0, "iopt destroy frees every table");
-}
-
-static void test_pci_acpi(void) {
-    PciBar b;
-    /* 32-bit memory BAR, 16 MiB, prefetchable. */
-    expect(pci_bar_decode(0x80000008u, 0, 0xFF000008u, 0, &b) == 1 && b.kind == PCI_BAR_MEM32 &&
-               b.base == 0x80000000u && b.size == (16u << 20) && b.prefetch,
-           "pci bar mem32 pref");
-    /* 64-bit BAR above 4 GiB, 16 KiB. */
-    expect(pci_bar_decode(0x00000004u, 0xC0u, 0xFFFFC004u, 0xFFFFFFFFu, &b) == 2 && b.kind == PCI_BAR_MEM64 &&
-               b.base == 0xC000000000ULL && b.size == 0x4000 && !b.prefetch,
-           "pci bar mem64 high");
-    /* 64-bit BAR of 8 GiB (size bits reach the upper half). */
-    expect(pci_bar_decode(0x0000000Cu, 0x4u, 0x0000000Cu, 0xFFFFFFFEu, &b) == 2 && b.size == (8ULL << 30),
-           "pci bar mem64 8GiB");
-    /* I/O BARs, with and without the upper 16 bits reading back. */
-    expect(pci_bar_decode(0x6041u, 0, 0xFFFFFFE1u, 0, &b) == 1 && b.kind == PCI_BAR_IO && b.base == 0x6040 &&
-               b.size == 0x20,
-           "pci bar io");
-    expect(pci_bar_decode(0x6001u, 0, 0x0000FFC1u, 0, &b) == 1 && b.size == 0x40, "pci bar io 16-bit readback");
-    expect(pci_bar_decode(0, 0, 0, 0, &b) == 0, "pci bar unimplemented");
-    u8 t[36] = {'A', 'P', 'I', 'C', 36};
-    u8 sum = 0;
-    for (int i = 0; i < 35; i++) sum = (u8)(sum + t[i]);
-    t[35] = (u8)(0x100 - sum);
-    expect(acpi_checksum_ok(t, 36), "acpi checksum ok");
-    t[10] ^= 1;
-    expect(!acpi_checksum_ok(t, 36), "acpi checksum bad");
 }
 
 static void test_heap(void) {
@@ -334,7 +212,6 @@ static void test_m1(const char *kernel_elf) {
     expect(user_pte_chain_ok(parent, parent, parent, code, 1) != 0, "user chain write code");
     expect(user_pte_chain_ok(parent & ~TWEAK_VMM_USER, parent, parent, data, 0) != 0, "user chain parent kernel");
     expect(user_pte_chain_ok(parent, parent, parent | TWEAK_VMM_PS, data, 0) != 0, "user chain huge page");
-    expect(user_pte_chain_ok(parent, parent, parent, data | (1ULL << 7), 1) == 0, "user chain PAT leaf (WC)");
     expect(user_pte_chain_ok(parent, parent, parent & ~TWEAK_VMM_WRITE, data, 1) != 0, "user chain parent not writable");
 
     expect(user_resume_sysret_ok(0x400000, 0x202, TWEAK_USER_CS) == 1, "sysret canonical");
@@ -412,6 +289,10 @@ static void test_m1(const char *kernel_elf) {
     expect(sched_check(blocked, 3) == 0 && sched_pick(blocked, 3, 0) == 2, "sched skips blocked");
     u8 zombie[2] = {PROC_ZOMBIE, PROC_BLOCKED};
     expect(sched_check(zombie, 2) == 0 && sched_pick(zombie, 2, 0) < 0, "sched skips zombie");
+    static u8 wide[SCHED_SLOTS_MAX + 1];
+    wide[SCHED_SLOTS_MAX - 1] = PROC_READY;
+    expect(sched_pick(wide, SCHED_SLOTS_MAX, 0) == SCHED_SLOTS_MAX - 1, "sched takes a full-size table");
+    expect(sched_check(wide, SCHED_SLOTS_MAX + 1) != 0, "sched rejects an oversized table");
 
     int port = port_create();
     expect(port >= 0, "port create");
@@ -479,38 +360,6 @@ static void test_m1(const char *kernel_elf) {
     elf_hdr(good, TWEAK_ET_EXEC, 0x401000, 1);
     elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects entry outside");
-    /* M6: PT_GNU_STACK sizes the stack and moves the image window's floor. */
-    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 1);
-    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
-    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == TWEAK_USER_STACK_PAGES,
-           "user elf default stack");
-    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
-    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
-    elf_phdr(good, 1, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, (1ULL << 20) + 1);
-    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == 257, "user elf stack rounds up");
-    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
-    elf_phdr(good, 0, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, 4096);
-    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
-    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == TWEAK_USER_STACK_PAGES,
-           "user elf stack has a floor");
-    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 2);
-    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
-    elf_phdr(good, 1, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0,
-             (u64)TWEAK_USER_STACK_MAX_PAGES * 4096 + 4096);
-    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects huge stack");
-    /* A large image that ends right at its stack's floor fits; one page more
-     * collides with the stack. */
-    u64 floor8 = TWEAK_USER_STACK_TOP - (8ULL << 20);
-    elf_hdr(good, TWEAK_ET_EXEC, 0x400000, 3);
-    elf_phdr(good, 0, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_X, 0x400000, 0x1000);
-    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W, 0x401000, floor8 - 0x401000);
-    elf_phdr(good, 2, TWEAK_PT_GNU_STACK, TWEAK_PF_R | TWEAK_PF_W, 0, 8ULL << 20);
-    expect(userelf_validate(good, sizeof(good), &info) == 0 && info.stack_pages == 2048,
-           "user elf fills the window to its stack");
-    elf_phdr(good, 1, TWEAK_PT_LOAD, TWEAK_PF_R | TWEAK_PF_W, 0x401000, floor8 - 0x401000 + 0x1000);
-    expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects segment over its stack");
-    expect(TWEAK_USER_STACK_TOP <= TWEAK_USER_MAP_BASE && TWEAK_USER_MAP_LIMIT <= 0x10000000ULL,
-           "layout: stack, legacy window, then VM territory");
     good[0] = 0;
     expect(userelf_validate(good, sizeof(good), &info) != 0, "user elf rejects bad magic");
 
@@ -572,8 +421,6 @@ int main(int argc, char **argv) {
     test_va();
     test_memmap();
     test_pmm();
-    test_pmm_high();
-    test_pci_acpi();
     test_heap();
     test_elf(elf);
     test_m1(elf);

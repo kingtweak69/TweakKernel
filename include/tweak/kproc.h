@@ -24,8 +24,9 @@
  */
 
 #define PROC_CAP 8
-#define THREAD_CAP 32
-#define PROC_THREAD_MAX 16
+#define THREAD_CAP 128
+#define PROC_THREAD_MAX 64
+_Static_assert(THREAD_CAP <= SCHED_SLOTS_MAX, "the scheduler takes the whole thread table");
 #define KSTACK_BYTES 16384u
 #define THREAD_APC_MAX 32u
 
@@ -69,13 +70,14 @@ typedef struct Process {
     char name[16];
     u64 cr3;
     u64 entry;
+    u64 image_base; /* M7: base of the main PE image; M8: of a native ELF */
+    u64 image_size; /* M8 */
+    u64 stack_base; /* M8: native stack reservation */
     u32 pages; /* leaf + table pages charged to this address space */
     u32 nthreads; /* non-terminated threads */
     int parent_slot;
     u64 parent_pid;
     i64 inherit_id;
-    i64 inherit_ex[4]; /* M6: handles passed by SPAWN_EX, 0 once closed */
-    u32 inherit_count;
     i64 exit_status;
     u32 exit_reason;
     u64 exit_detail;
@@ -127,6 +129,18 @@ u32 thread_records_live(void);
 
 /* Creation. 0 or -TWEAK_ERR_*. Complete unwind on failure. */
 Process *proc_create(const char *name, const void *image, u64 size, int spawned, int want_slot);
+/* M7: stack bounds for PE processes (the exe's SizeOfStackReserve, clamped;
+ * committed up front because there is no guard-page growth yet). */
+#define PROC_IMAGE_STACK_MIN (64ULL << 10)
+#define PROC_IMAGE_STACK_MAX (8ULL << 20)
+struct Section;
+Process *proc_create_image(const char *name, struct Section *exe, struct Section *ldr, int *err);
+/* M8: a native process from a static ELF64 file (any file backend). */
+Process *proc_create_elf(const char *name, KFile *f, int *err);
+/* M8: builds the read-only TweakStartup block in c and points its first
+ * thread's rdi at it. args/env are NUL-terminated string blocks. */
+int proc_write_startup(Process *c, const u8 *args, u64 args_len, const u8 *env, u64 env_len, const i64 *handles,
+                       u32 nhandles);
 int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread **out);
 
 /* Termination. process_kill stops every thread of p, tears down VM, the

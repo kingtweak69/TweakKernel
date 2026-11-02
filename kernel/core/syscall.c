@@ -1,15 +1,20 @@
 #include "tweak/accept.h"
 #include "tweak/arch.h"
+#include "tweak/clock.h"
 #include "tweak/console.h"
-#include "tweak/dev.h"
-#include "tweak/device.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/display.h"
+#include "tweak/heap.h"
+#include "tweak/image.h"
+#include "tweak/input.h"
+#include "tweak/pipe.h"
 #include "tweak/io.h"
 #include "tweak/kobject.h"
+#include "tweak/volume.h"
 #include "tweak/usercopy.h"
 #include "tweak/userva.h"
 
@@ -139,11 +144,11 @@ static i64 sys_unmap(Process *p, i64 id) {
     return 0;
 }
 
-/* Copies and resolves an image name for SPAWN / SPAWN_EX. */
-static i64 spawn_image(Process *parent, u64 ptr, u64 len, char *name, const u8 **elf, u32 *elf_len) {
+static i64 sys_spawn(Process *parent, u64 ptr, u64 len, u64 grant) {
     if (len == 0 || len >= 16) {
         return -TWEAK_ERR_INVAL;
     }
+    char name[16];
     if (copy_from_user(parent->cr3, name, ptr, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
@@ -153,20 +158,11 @@ static i64 spawn_image(Process *parent, u64 ptr, u64 len, char *name, const u8 *
         }
     }
     name[len] = 0;
-    if (accept_image(name, elf, elf_len) != 0) {
-        accept_spawn_rejected();
-        return -TWEAK_ERR_INVAL;
-    }
-    return 0;
-}
-
-static i64 sys_spawn(Process *parent, u64 ptr, u64 len, u64 grant) {
-    char name[16];
     const u8 *elf = 0;
     u32 elf_len = 0;
-    i64 bad = spawn_image(parent, ptr, len, name, &elf, &elf_len);
-    if (bad) {
-        return bad;
+    if (accept_image(name, &elf, &elf_len) != 0) {
+        accept_spawn_rejected();
+        return -TWEAK_ERR_INVAL;
     }
     HandleEnt port_ent;
     if (grant != 0) {
@@ -518,8 +514,8 @@ static int waitable(Process *p, i64 id, KObject **out) {
     case HANDLE_SEMAPHORE:
     case HANDLE_MUTEX:
     case HANDLE_COMPLETION:
+    case HANDLE_PIPE:
     case HANDLE_INPUT:
-    case HANDLE_TERM:
         break;
     case HANDLE_PORT:
         need = HANDLE_RIGHT_RECV;
@@ -918,8 +914,10 @@ static i64 sys_abi_info(u64 which) {
                TWEAK_FEATURE_SECTION | TWEAK_FEATURE_EXCEPTION | TWEAK_FEATURE_HANDLE_GROWTH |
                TWEAK_FEATURE_WAIT_ALL | TWEAK_FEATURE_MUTEX | TWEAK_FEATURE_SUSPEND | TWEAK_FEATURE_CONTEXT |
                TWEAK_FEATURE_APC | TWEAK_FEATURE_NAMESPACE | TWEAK_FEATURE_IMAGE_SECTION | TWEAK_FEATURE_FILE |
-               TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_FB | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_TERM |
-               TWEAK_FEATURE_SPAWN_EX;
+               TWEAK_FEATURE_COMPLETION | TWEAK_FEATURE_STORAGE | TWEAK_FEATURE_PE_IMAGE | TWEAK_FEATURE_SPAWN |
+               TWEAK_FEATURE_PIPE | TWEAK_FEATURE_INPUT | TWEAK_FEATURE_DISPLAY | TWEAK_FEATURE_FS_WRITE |
+               TWEAK_FEATURE_FS_SNAPSHOT | TWEAK_FEATURE_BOOT_TRIAL |
+               TWEAK_FEATURE_POINTER | TWEAK_FEATURE_WALL_CLOCK | TWEAK_FEATURE_INPUT_INFO;
     }
     return -TWEAK_ERR_INVAL;
 }
@@ -1239,245 +1237,707 @@ static i64 sys_io_cancel(Process *p, i64 id, u64 request_id) {
 
 /* -------------------------------------------------------------- dispatch */
 
-/* ------------------------------------------------------------------ M6 */
+/* ------------------------------------------------------- M7: storage */
 
-/* Staging for TERM/INPUT transfers. UP and non-preemptible, so one buffer. */
-static u8 g_xfer[TERM_IN_BYTES];
-
-static i64 sys_fb_acquire(Process *p, u64 infop) {
-    if (handle_reserve(&p->handles, 1) != 0) {
-        return -TWEAK_ERR_NOMEM;
+static i64 sys_volume_info(Process *p, u64 index, u64 ptr, u64 size) {
+    if (size < sizeof(TweakVolumeInfo)) {
+        return -TWEAK_ERR_INVAL;
     }
-    int err = 0;
-    KFbDev *fb = fbdev_acquire(&err);
-    if (!fb) {
-        return err;
+    Volume *v = index <= 0xFFFFFFFFull ? volume_get((u32)index) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
     }
-    u64 off = fb->info.base & (TWEAK_PAGE_SIZE - 1);
-    u64 va = 0;
-    int rc = vm_map_device(&p->vm, &fb->obj, fb->info.base - off, off + fb->info.size, TWEAK_VMM_WC, &va);
-    if (rc) {
-        kobj_unref(&fb->obj);
-        return rc;
-    }
-    fb->mapped = 1;
-    TweakFbInfo info;
+    TweakVolumeInfo info;
     tweak_memset(&info, 0, sizeof(info));
-    info.va = va + off;
-    info.size = fb->info.size;
-    info.width = fb->info.width;
-    info.height = fb->info.height;
-    info.stride = fb->info.pixels_per_scanline;
-    info.format = fb->info.format;
-    if (copy_to_user(p->cr3, infop, &info, sizeof(info)) != 0) {
-        vm_unmap_section(&p->vm, va);
-        kobj_unref(&fb->obj);
+    info.size = sizeof(info);
+    info.version = TWEAK_VOLUME_VERSION;
+    if (v->kind == VOL_TFS) {
+        info.fs_type = TWEAK_FS_TWEAKFS;
+        info.flags = volume_writable(v) ? 0 : TWEAK_VOLUME_READONLY;
+        info.sectors = v->tfs->blocks * TFS_SECTORS_PER_BLOCK;
+        info.cluster_bytes = TFS_BLOCK;
+        tweak_strcpy(info.label, v->tfs->sb.label, sizeof(info.label));
+    } else {
+        info.fs_type = v->fat.type;
+        info.flags = TWEAK_VOLUME_READONLY;
+        info.sectors = v->fat.sectors;
+        info.cluster_bytes = (u64)v->fat.spc * FAT_SECTOR;
+        tweak_strcpy(info.label, v->fat.label, sizeof(info.label));
+    }
+    info.device = v->dev_index;
+    info.partition = v->part.index;
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* Copies a path (0..TWEAK_FS_PATH_MAX bytes, no NUL) into buf. */
+static int fs_copy_path(Process *p, u64 ptr, u64 len, char *buf, int allow_empty) {
+    if ((len == 0 && !allow_empty) || len > TWEAK_FS_PATH_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (len && copy_from_user(p->cr3, buf, ptr, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    i64 id = publish(p, HANDLE_FB, &fb->obj, va, HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
-    if (id < 0) {
-        vm_unmap_section(&p->vm, va);
+    for (u64 i = 0; i < len; i++) {
+        if (buf[i] == 0) {
+            return -TWEAK_ERR_INVAL;
+        }
     }
-    return id;
+    buf[len] = 0;
+    return 0;
 }
 
-static i64 sys_input_open(Process *p) {
+static i64 sys_fs_open(Process *p, u64 volume, u64 ptr, u64 len, u64 flags) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (flags > 0xF || volume > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 0);
+    if (rc) {
+        return rc;
+    }
     if (handle_reserve(&p->handles, 1) != 0) {
         return -TWEAK_ERR_NOMEM;
     }
     int err = 0;
-    KInput *in = input_open(&err);
-    if (!in) {
+    KFile *f = file_open_volume((u32)volume, path, len, (u32)flags, &err);
+    if (!f) {
         return err;
     }
-    return publish(p, HANDLE_INPUT, &in->obj, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+    return publish(p, HANDLE_FILE, &f->obj, 0,
+                   HANDLE_RIGHT_READ | HANDLE_RIGHT_QUERY | ((flags & TWEAK_OPEN_WRITE) ? HANDLE_RIGHT_WRITE : 0));
 }
 
-static i64 sys_input_read(Process *p, i64 id, u64 user, u64 len) {
-    HandleEnt e;
-    int rc = lookup(p, id, HANDLE_INPUT, HANDLE_RIGHT_READ, &e);
+static i64 sys_fs_readdir(Process *p, u64 volume, u64 ptr, u64 len, u64 index, u64 buf, u64 size) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (size < sizeof(TweakDirEntry) || index > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 1);
     if (rc) {
         return rc;
     }
-    if (len == 0) {
+    TweakDirEntry ent;
+    tweak_memset(&ent, 0, sizeof(ent));
+    if (v->kind == VOL_TFS) {
+        TfsStat dst, st;
+        rc = tfs_lookup(v->tfs, path, len, &dst);
+        if (rc == 0 && dst.type != TFS_DIR) {
+            rc = TFS_E_NOTDIR;
+        }
+        if (rc == 0) {
+            rc = tfs_readdir(v->tfs, dst.ino, (u32)index, &st, ent.name, sizeof(ent.name));
+        }
+        if (rc < 0) {
+            return volume_tfs_errno(rc);
+        }
+        if (rc == 0) {
+            return 0;
+        }
+        ent.size = sizeof(ent);
+        ent.attr = st.type == TFS_DIR ? TWEAK_FATTR_DIRECTORY : TWEAK_FATTR_ARCHIVE;
+        ent.file_size = st.size;
+        return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+    }
+    FatNode dir;
+    rc = fat_lookup(&v->fat, path, len, &dir);
+    if (rc != FAT_OK) {
+        return volume_errno(rc);
+    }
+    if (!dir.is_dir) {
+        return -TWEAK_ERR_INVAL;
+    }
+    FatNode node;
+    rc = fat_readdir(&v->fat, &dir, (u32)index, &node, ent.name, sizeof(ent.name));
+    if (rc < 0) {
+        return volume_errno(rc);
+    }
+    if (rc == 0) {
         return 0;
     }
-    if (len > INPUT_RING) {
-        len = INPUT_RING;
+    ent.size = sizeof(ent);
+    ent.attr = node.attr;
+    ent.file_size = node.size;
+    return copy_to_user(p->cr3, buf, &ent, sizeof(ent)) ? -TWEAK_ERR_FAULT : 1;
+}
+
+/* ------------------------------------------------- M9: TweakFS writes */
+
+static int tfs_busy(void *ctx, u32 ino) {
+    return file_tfs_open((u32)(uptr)ctx, ino);
+}
+
+/* The writable TweakFS volume named by `volume`, or an error. */
+static int tfs_volume(u64 volume, Volume **out) {
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
     }
-    u32 n = input_peek(g_xfer, (u32)len);
-    if (n == 0) {
-        return -TWEAK_ERR_AGAIN;
+    if (!volume_writable(v)) {
+        return -TWEAK_ERR_PERM;
     }
-    if (copy_to_user(p->cr3, user, g_xfer, n) != 0) {
+    *out = v;
+    return 0;
+}
+
+static i64 sys_fs_mkdir(Process *p, u64 volume, u64 ptr, u64 len) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, path, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    TfsStat st;
+    rc = tfs_create(v->tfs, path, len, TFS_DIR, 1, &st);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_remove(Process *p, u64 volume, u64 ptr, u64 len) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, path, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    rc = tfs_remove(v->tfs, path, len, tfs_busy, (void *)(uptr)volume);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_rename(Process *p, u64 volume, u64 from, u64 flen, u64 to, u64 tlen) {
+    char a[TWEAK_FS_PATH_MAX + 1];
+    char b[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, from, flen, a, 0);
+    }
+    if (rc == 0) {
+        rc = fs_copy_path(p, to, tlen, b, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    rc = tfs_rename(v->tfs, a, flen, b, tlen, tfs_busy, (void *)(uptr)volume);
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_file_set_size(Process *p, i64 id, u64 size) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, HANDLE_RIGHT_WRITE, &e);
+    if (rc) {
+        return rc;
+    }
+    if (size > (1ULL << 40)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    return file_set_size(file_of(&e), size);
+}
+
+static i64 sys_fs_stat(Process *p, u64 volume, u64 ptr, u64 len, u64 buf, u64 size) {
+    char path[TWEAK_FS_PATH_MAX + 1];
+    if (size < sizeof(TweakStat)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    int rc = fs_copy_path(p, ptr, len, path, 1);
+    if (rc) {
+        return rc;
+    }
+    TweakStat st;
+    tweak_memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    if (v->kind == VOL_TFS) {
+        TfsStat ts;
+        rc = tfs_lookup(v->tfs, path, len, &ts);
+        if (rc) {
+            return volume_tfs_errno(rc);
+        }
+        st.type = ts.type;
+        st.bytes = ts.size;
+        st.mtime = ts.mtime;
+        st.id = ts.ino;
+    } else {
+        FatNode n;
+        rc = fat_lookup(&v->fat, path, len, &n);
+        if (rc) {
+            return volume_errno(rc);
+        }
+        st.type = n.is_dir ? 2 : 1;
+        st.bytes = n.size;
+        st.id = n.first_cluster;
+    }
+    return copy_to_user(p->cr3, buf, &st, sizeof(st)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+/* ---------------------------------------------- M10: TweakFS snapshots */
+
+/* M11: the running boot is good; ends a trial. 1 if one ran, else 0. */
+static i64 sys_fs_boot_confirm(u64 volume) {
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (v->kind != VOL_TFS || !v->tfs->sb.trial_snap) {
+        return 0;
+    }
+    if (!volume_writable(v)) {
+        return -TWEAK_ERR_PERM;
+    }
+    int rc = tfs_boot_confirm(v->tfs);
+    if (rc < 0) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u boot confirmed, trial ended\n", (unsigned)volume);
+    return 1;
+}
+
+static i64 sys_fs_snapshot_create(Process *p, u64 volume, u64 ptr, u64 len) {
+    char name[TWEAK_FS_PATH_MAX + 1];
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc == 0) {
+        rc = fs_copy_path(p, ptr, len, name, 0);
+    }
+    if (rc) {
+        return rc;
+    }
+    u64 id = 0;
+    rc = tfs_snap_create(v->tfs, name, len, &id);
+    if (rc) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u snapshot %u \"%s\"\n", (unsigned)volume, (unsigned)id, name);
+    return (i64)id;
+}
+
+static i64 sys_fs_snapshot_list(Process *p, u64 volume, u64 index, u64 buf, u64 size) {
+    if (size < sizeof(TweakSnapshot) || index > 0xFFFFFFFFull) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v = volume <= 0xFFFFFFFFull ? volume_get((u32)volume) : 0;
+    if (!v) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (v->kind != VOL_TFS) {
+        return 0; /* FAT has none */
+    }
+    TfsSnapInfo si;
+    int rc = tfs_snap_list(v->tfs, (u32)index, &si);
+    if (rc <= 0) {
+        return rc ? volume_tfs_errno(rc) : 0;
+    }
+    TweakSnapshot out;
+    tweak_memset(&out, 0, sizeof(out));
+    out.size = sizeof(out);
+    out.flags = (si.scheduled ? TWEAK_SNAPSHOT_SCHEDULED : 0) |
+                (si.trial ? TWEAK_SNAPSHOT_TRIAL | (si.trial_left << 8) : 0);
+    out.id = si.id;
+    out.generation = si.generation;
+    out.time = si.time;
+    out.blocks = si.blocks;
+    tweak_memcpy(out.name, si.name, sizeof(out.name));
+    out.name[sizeof(out.name) - 1] = 0;
+    return copy_to_user(p->cr3, buf, &out, sizeof(out)) ? -TWEAK_ERR_FAULT : 1;
+}
+
+static i64 sys_fs_snapshot_delete(u64 volume, u64 id) {
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc) {
+        return rc;
+    }
+    rc = id ? tfs_snap_delete(v->tfs, id) : TFS_E_NOENT;
+    return rc ? volume_tfs_errno(rc) : 0;
+}
+
+static i64 sys_fs_snapshot_rollback(u64 volume, u64 id, u64 flags, u64 boots) {
+    if ((flags & ~(u64)(TWEAK_ROLLBACK_AT_BOOT | TWEAK_ROLLBACK_TRIAL)) ||
+        flags == (TWEAK_ROLLBACK_AT_BOOT | TWEAK_ROLLBACK_TRIAL) ||
+        ((flags & TWEAK_ROLLBACK_TRIAL) && id && (boots == 0 || boots > TWEAK_TRIAL_MAX))) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Volume *v;
+    int rc = tfs_volume(volume, &v);
+    if (rc) {
+        return rc;
+    }
+    if (flags & TWEAK_ROLLBACK_TRIAL) {
+        rc = tfs_snap_trial(v->tfs, id, (u32)boots);
+        if (rc == 0 && id) {
+            klog("tfs: volume %u trial armed, fallback snapshot %u within %u boots\n", (unsigned)volume, (unsigned)id,
+                 (unsigned)boots);
+        }
+        return rc ? volume_tfs_errno(rc) : 0;
+    }
+    if (flags & TWEAK_ROLLBACK_AT_BOOT) {
+        rc = tfs_snap_schedule(v->tfs, id);
+        return rc ? volume_tfs_errno(rc) : 0;
+    }
+    /* Open files name inodes of the tree being replaced. */
+    if (!id) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (file_tfs_open((u32)volume, 0)) {
+        return -TWEAK_ERR_STATE;
+    }
+    rc = tfs_snap_rollback(v->tfs, id);
+    if (rc) {
+        return volume_tfs_errno(rc);
+    }
+    klog("tfs: volume %u rolled back to snapshot %u\n", (unsigned)volume, (unsigned)id);
+    return 0;
+}
+
+/* ------------------------------------------------------- M7: PE images */
+
+static int image_lookup(Process *p, i64 id, u32 rights, Section **out) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_SECTION, rights, &e);
+    if (rc) {
+        return rc;
+    }
+    Section *s = e.obj;
+    if (!s->pe) {
+        return -TWEAK_ERR_INVAL; /* an ordinary section, not a PE image */
+    }
+    *out = s;
+    return 0;
+}
+
+static i64 sys_image_create(Process *p, i64 id) {
+    HandleEnt e;
+    int rc = lookup(p, id, HANDLE_FILE, HANDLE_RIGHT_READ, &e);
+    if (rc) {
+        return rc;
+    }
+    if (handle_reserve(&p->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Section *s = image_create(file_of(&e), &err);
+    if (!s) {
+        return err;
+    }
+    return publish(p, HANDLE_SECTION, &s->obj, s->pe->size_of_image,
+                   HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC | HANDLE_RIGHT_QUERY);
+}
+
+static i64 sys_image_query(Process *p, i64 id, u64 ptr, u64 size) {
+    if (size < sizeof(TweakImageInfo)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Section *s = 0;
+    int rc = image_lookup(p, id, HANDLE_RIGHT_QUERY, &s);
+    if (rc) {
+        return rc;
+    }
+    TweakImageInfo info;
+    image_info(s, &info);
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_image_map(Process *p, i64 id, u64 base, u64 flags) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    Section *s = 0;
+    int rc = image_lookup(p, id, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &s);
+    if (rc) {
+        return rc;
+    }
+    u64 at = 0;
+    rc = vm_map_image(&p->vm, s, base, &at);
+    return rc ? rc : (i64)at;
+}
+
+/* Links a new child to its creator and returns the creator's process handle
+ * (WAIT, QUERY, MANAGE). A child that cannot get a handle is torn down
+ * without running. handle_reserve(parent, 1) must already have succeeded. */
+static i64 adopt_child(Process *parent, Process *child) {
+    child->parent_slot = proc_index(parent);
+    child->parent_pid = parent->pid;
+    i64 hid = -1;
+    if (kobj_ref(&child->obj) == 0) {
+        hid = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
+                             HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
+        if (hid < 0) {
+            kobj_unref(&child->obj);
+        }
+    }
+    if (hid < 0) {
+        child->spawned = 0;
+        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return hid;
+}
+
+static i64 sys_process_create_image(Process *parent, i64 id, u64 ptr, u64 len, i64 loader, u64 flags) {
+    if (flags != 0 || len == 0 || len >= 16) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[16];
+    if (copy_from_user(parent->cr3, name, ptr, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    input_drop(n);
+    for (u64 i = 0; i < len; i++) {
+        if (!name[i]) {
+            return -TWEAK_ERR_INVAL;
+        }
+    }
+    name[len] = 0;
+    Section *exe = 0;
+    Section *ldr = 0;
+    int rc = image_lookup(parent, id, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &exe);
+    if (rc == 0 && loader) {
+        rc = image_lookup(parent, loader, HANDLE_RIGHT_READ | HANDLE_RIGHT_EXEC, &ldr);
+    }
+    if (rc) {
+        return rc;
+    }
+    if ((exe->pe->characteristics & PE_FILE_DLL) || exe->pe->entry_rva == 0 || (ldr && ldr->pe->entry_rva == 0)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    /* Imports and TLS need a user-mode loader; the kernel resolves neither. */
+    if (!ldr && (exe->pe->dir[PE_DIR_IMPORT].size || exe->pe->dir[PE_DIR_TLS].size)) {
+        return -TWEAK_ERR_STATE;
+    }
+    if (handle_reserve(&parent->handles, 1) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    int err = 0;
+    Process *child = proc_create_image(name, exe, ldr, &err);
+    if (!child) {
+        return err;
+    }
+    return adopt_child(parent, child);
+}
+
+/* --------------------------------------------- M8: native processes */
+
+static u32 count_nuls(const u8 *b, u64 len) {
+    u32 n = 0;
+    for (u64 i = 0; i < len; i++) {
+        n += b[i] == 0;
+    }
     return n;
 }
 
-static KTermEnd *term_of(const HandleEnt *e) {
-    return term_end_of((KObject *)e->obj);
+static int string_block_ok(const u8 *b, u64 len) {
+    return len == 0 || (b[len - 1] == 0 && count_nuls(b, len) <= TWEAK_SPAWN_ARGS_MAX);
 }
 
-static i64 sys_term_create(Process *p, u64 outp) {
-    if (handle_reserve(&p->handles, 2) != 0) {
+static i64 sys_process_spawn(Process *parent, i64 file, u64 ptr, u64 size) {
+    TweakSpawn req;
+    if (size < sizeof(req)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    if (copy_from_user(parent->cr3, &req, ptr, sizeof(req)) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (req.size < sizeof(req) || req.version != TWEAK_SPAWN_VERSION || req.flags != 0 ||
+        req.nhandles > TWEAK_SPAWN_HANDLES || req.args_len > TWEAK_SPAWN_STRINGS_MAX ||
+        req.env_len > TWEAK_SPAWN_STRINGS_MAX - req.args_len) {
+        return -TWEAK_ERR_INVAL;
+    }
+    char name[16];
+    u32 nlen = 0;
+    while (nlen < sizeof(req.name) && req.name[nlen]) {
+        if (req.name[nlen] < 0x20 || req.name[nlen] > 0x7E) {
+            return -TWEAK_ERR_INVAL;
+        }
+        name[nlen] = req.name[nlen];
+        nlen++;
+    }
+    if (nlen == 0 || nlen >= sizeof(name)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    name[nlen] = 0;
+    HandleEnt fe;
+    int rc = lookup(parent, file, HANDLE_FILE, HANDLE_RIGHT_READ, &fe);
+    if (rc) {
+        return rc;
+    }
+    /* Validate every inherited handle before creating anything. */
+    HandleEnt hs[TWEAK_SPAWN_HANDLES];
+    for (u32 i = 0; i < req.nhandles; i++) {
+        if (req.handles[i] == 0) {
+            hs[i].type = HANDLE_NONE; /* an empty slot: the child sees id 0 */
+            continue;
+        }
+        if (handle_get(&parent->handles, req.handles[i], &hs[i]) || hs[i].type == HANDLE_MAP) {
+            return -TWEAK_ERR_BADH;
+        }
+        u32 want = req.rights[i] ? req.rights[i] : hs[i].flags;
+        if (want & ~hs[i].flags) {
+            return -TWEAK_ERR_PERM;
+        }
+        hs[i].flags = want;
+    }
+    u64 slen = req.args_len + req.env_len;
+    u8 *strs = kmalloc(slen ? slen : 1);
+    if (!strs) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    if ((req.args_len && copy_from_user(parent->cr3, strs, req.args, req.args_len) != 0) ||
+        (req.env_len && copy_from_user(parent->cr3, strs + req.args_len, req.env, req.env_len) != 0)) {
+        kfree(strs);
+        return -TWEAK_ERR_FAULT;
+    }
+    if (!string_block_ok(strs, req.args_len) || !string_block_ok(strs + req.args_len, req.env_len)) {
+        kfree(strs);
+        return -TWEAK_ERR_INVAL;
+    }
+    if (handle_reserve(&parent->handles, 1) != 0) {
+        kfree(strs);
         return -TWEAK_ERR_NOMEM;
     }
     int err = 0;
-    KTerm *c = term_create(&err);
-    if (!c) {
+    Process *child = proc_create_elf(name, file_of(&fe), &err);
+    if (!child) {
+        kfree(strs);
         return err;
     }
-    const u32 rights = HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_MANAGE |
-                       HANDLE_RIGHT_QUERY;
-    i64 ids[2];
-    ids[0] = publish(p, HANDLE_TERM, &c->end[TERM_HOST].obj, TERM_HOST, rights);
-    if (ids[0] < 0) {
-        kobj_unref(&c->end[TERM_CLIENT].obj);
-        return ids[0];
+    i64 ids[TWEAK_SPAWN_HANDLES];
+    int ok = 1;
+    for (u32 i = 0; i < req.nhandles && ok; i++) {
+        if (hs[i].type == HANDLE_NONE) {
+            ids[i] = 0;
+            continue;
+        }
+        ok = handle_take_ref(&hs[i]) == 0;
+        if (ok) {
+            ids[i] = handle_install(&child->handles, hs[i].type, hs[i].base, hs[i].length, hs[i].obj, hs[i].flags);
+            if (ids[i] < 0) {
+                handle_drop_ref(&hs[i]);
+                ok = 0;
+            }
+        }
     }
-    ids[1] = publish(p, HANDLE_TERM, &c->end[TERM_CLIENT].obj, TERM_CLIENT, rights);
+    if (ok) {
+        ok = proc_write_startup(child, strs, req.args_len, strs + req.args_len, req.env_len, ids, req.nhandles) == 0;
+    }
+    kfree(strs);
+    if (!ok) {
+        child->spawned = 0;
+        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
+        return -TWEAK_ERR_NOMEM;
+    }
+    return adopt_child(parent, child);
+}
+
+/* ------------------------------------- M8: pipes, keyboard, display */
+
+static i64 sys_pipe_create(Process *p, u64 out) {
+    if (user_span_ok(out, 16) != 0 || arch_user_accessible(p->cr3, out, 16, 1) != 0) {
+        return -TWEAK_ERR_FAULT;
+    }
+    if (handle_reserve(&p->handles, 2) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    KPipeEnd *rd = 0;
+    KPipeEnd *wr = 0;
+    int rc = pipe_create(&rd, &wr);
+    if (rc) {
+        return rc;
+    }
+    i64 ids[2];
+    ids[0] = handle_install(&p->handles, HANDLE_PIPE, 0, 0, &rd->obj,
+                            HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
+    if (ids[0] < 0) {
+        kobj_unref(&rd->obj);
+        kobj_unref(&wr->obj);
+        return -TWEAK_ERR_NOMEM;
+    }
+    ids[1] = handle_install(&p->handles, HANDLE_PIPE, 1, 0, &wr->obj,
+                            HANDLE_RIGHT_WRITE | HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY);
     if (ids[1] < 0) {
         proc_handle_close(p, ids[0]);
-        return ids[1];
+        kobj_unref(&wr->obj);
+        return -TWEAK_ERR_NOMEM;
     }
-    if (copy_to_user(p->cr3, outp, ids, sizeof(ids)) != 0) {
-        proc_handle_close(p, ids[1]);
+    if (copy_to_user(p->cr3, out, ids, sizeof(ids)) != 0) {
         proc_handle_close(p, ids[0]);
+        proc_handle_close(p, ids[1]);
         return -TWEAK_ERR_FAULT;
     }
     return 0;
 }
 
-static i64 sys_term_read(Process *p, i64 id, u64 user, u64 len) {
+static i64 sys_pipe_rw(Process *p, i64 id, u64 user, u64 len, int write) {
     HandleEnt e;
-    int rc = lookup(p, id, HANDLE_TERM, HANDLE_RIGHT_READ, &e);
+    int rc = lookup(p, id, HANDLE_PIPE, write ? HANDLE_RIGHT_WRITE : HANDLE_RIGHT_READ, &e);
     if (rc) {
         return rc;
     }
-    if (len > sizeof(g_xfer)) {
-        len = sizeof(g_xfer);
+    if (len > TWEAK_PIPE_BYTES) {
+        len = TWEAK_PIPE_BYTES;
     }
-    KTermEnd *t = term_of(&e);
-    i64 n = term_peek(t, g_xfer, (u32)len);
-    if (n < 0 || len == 0) {
-        return n;
-    }
-    int bad = n > 0 && copy_to_user(p->cr3, user, g_xfer, (u64)n) != 0;
-    tweak_memset(g_xfer, 0, (u64)n); /* may hold hidden input */
-    if (bad) {
+    if (len && user_span_ok(user, len) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    term_consume(t, (u32)n);
-    return n;
+    KPipeEnd *pe = e.obj;
+    return write ? pipe_write(pe, p->cr3, user, len) : pipe_read(pe, p->cr3, user, len);
 }
 
-static i64 sys_term_write(Process *p, i64 id, u64 user, u64 len) {
+static i64 sys_input_open(Process *p, u64 device) {
+    KObject *q = device <= 0xFFFFFFFFull ? input_object((u32)device) : 0;
+    if (!q) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (handle_reserve(&p->handles, 1) != 0 || kobj_ref(q) != 0) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    return publish(p, HANDLE_INPUT, q, 0, HANDLE_RIGHT_READ | HANDLE_RIGHT_WAIT);
+}
+
+static i64 sys_input_read(Process *p, i64 id, u64 user, u64 max) {
     HandleEnt e;
-    int rc = lookup(p, id, HANDLE_TERM, HANDLE_RIGHT_WRITE, &e);
+    int rc = lookup(p, id, HANDLE_INPUT, HANDLE_RIGHT_READ, &e);
     if (rc) {
         return rc;
     }
-    if (len > sizeof(g_xfer)) {
-        len = sizeof(g_xfer); /* a partial write; the caller loops */
-    }
-    if (len && copy_from_user(p->cr3, g_xfer, user, len) != 0) {
-        return -TWEAK_ERR_FAULT;
-    }
-    i64 n = term_write(term_of(&e), g_xfer, (u32)len);
-    tweak_memset(g_xfer, 0, len); /* may hold a secret */
-    return n;
-}
-
-static i64 sys_term_control(Process *p, i64 id, u64 op, u64 arg) {
-    HandleEnt e;
-    int rc = lookup(p, id, HANDLE_TERM, HANDLE_RIGHT_MANAGE, &e);
-    if (rc) {
-        return rc;
-    }
-    return term_control(term_of(&e), op, arg);
-}
-
-static i64 sys_term_query(Process *p, i64 id, u64 infop) {
-    HandleEnt e;
-    int rc = lookup(p, id, HANDLE_TERM, HANDLE_RIGHT_QUERY, &e);
-    if (rc) {
-        return rc;
-    }
-    TweakTermInfo info;
-    term_query(term_of(&e), &info);
-    return copy_to_user(p->cr3, infop, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
-}
-
-/* SPAWN_EX: SPAWN with up to TWEAK_SPAWN_HANDLES handles duplicated into the
- * child with the rights the parent holds. The child finds them with
- * INHERIT_EX(index). Either everything happens or nothing does. */
-static i64 sys_spawn_ex(Process *parent, u64 ptr, u64 len, u64 hptr, u64 count) {
-    if (count > TWEAK_SPAWN_HANDLES) {
+    if (max == 0 || max > INPUT_QUEUE) {
         return -TWEAK_ERR_INVAL;
     }
-    i64 hs[TWEAK_SPAWN_HANDLES];
-    if (count && copy_from_user(parent->cr3, hs, hptr, count * sizeof(i64)) != 0) {
+    u64 size = input_event_size(e.obj);
+    if (user_span_ok(user, max * size) != 0 || arch_user_accessible(p->cr3, user, max * size, 1) != 0) {
         return -TWEAK_ERR_FAULT;
     }
-    HandleEnt ents[TWEAK_SPAWN_HANDLES];
-    for (u64 i = 0; i < count; i++) {
-        if (handle_get(&parent->handles, hs[i], &ents[i]) || ents[i].type == HANDLE_MAP) {
-            return -TWEAK_ERR_BADH;
-        }
-    }
-    char name[16];
-    const u8 *elf = 0;
-    u32 elf_len = 0;
-    i64 bad = spawn_image(parent, ptr, len, name, &elf, &elf_len);
-    if (bad) {
-        return bad;
-    }
-    if (handle_reserve(&parent->handles, 1) != 0) {
-        return -TWEAK_ERR_NOMEM;
-    }
-    Process *child = proc_create(name, elf, elf_len, 1, -1);
-    if (!child) {
-        return -TWEAK_ERR_NOMEM;
-    }
-    child->parent_slot = proc_index(parent);
-    child->parent_pid = parent->pid;
-    int ok = 1;
-    for (u64 i = 0; i < count && ok; i++) {
-        i64 cid = dup_into(parent, hs[i], ents[i].flags, child, 0);
-        if (cid < 0) {
-            ok = 0;
-        } else {
-            child->inherit_ex[i] = cid;
-            child->inherit_count = (u32)i + 1;
-        }
-    }
-    i64 id = -1;
-    if (ok && kobj_ref(&child->obj) == 0) {
-        id = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
-                            HANDLE_RIGHT_WAIT | HANDLE_RIGHT_QUERY | HANDLE_RIGHT_MANAGE);
-        if (id < 0) {
-            kobj_unref(&child->obj);
-        }
-    }
-    if (id < 0) {
-        child->spawned = 0;
-        process_kill(child, -1, TWEAK_EXIT_KILLED, 0);
-        return -TWEAK_ERR_NOMEM;
-    }
-    if (parent->verbose) {
-        klog("proc: spawn_ex pid=%u child=%u handles=%u\n", (unsigned)parent->pid, (unsigned)child->pid,
-             (unsigned)count);
-    }
-    return id;
+    return input_read(e.obj, p->cr3, user, max);
 }
 
-static i64 sys_inherit_ex(Process *p, u64 index) {
-    if (index >= p->inherit_count || p->inherit_ex[index] == 0) {
-        return -TWEAK_ERR_BADH;
+static i64 sys_display_info(Process *p, u64 ptr, u64 size) {
+    if (size < sizeof(TweakDisplayInfo)) {
+        return -TWEAK_ERR_INVAL;
     }
-    return p->inherit_ex[index];
+    TweakDisplayInfo info;
+    int rc = display_info(&info);
+    if (rc) {
+        return rc;
+    }
+    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+}
+
+static i64 sys_display_map(Process *p, u64 flags) {
+    if (flags != 0) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 at = 0;
+    int rc = display_map(p, &at);
+    return rc ? rc : (i64)at;
 }
 
 static InterruptFrame *end_process(Process *p, InterruptFrame *frame, u64 num, i64 status, u32 reason) {
@@ -1841,46 +2301,100 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     case TWEAK_SYS_IO_CANCEL:
         ret = sys_io_cancel(p, (i64)a0, a1);
         break;
-    case TWEAK_SYS_FB_ACQUIRE:
-        ret = sys_fb_acquire(p, a0);
+    case TWEAK_SYS_VOLUME_INFO:
+        ret = sys_volume_info(p, a0, a1, a2);
+        break;
+    case TWEAK_SYS_FS_OPEN:
+        ret = sys_fs_open(p, a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_READDIR:
+        ret = sys_fs_readdir(p, a0, a1, a2, a3, a4, a5);
+        break;
+    case TWEAK_SYS_IMAGE_CREATE:
+        ret = sys_image_create(p, (i64)a0);
+        break;
+    case TWEAK_SYS_IMAGE_QUERY:
+        ret = sys_image_query(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_IMAGE_MAP:
+        ret = sys_image_map(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_IMAGE_UNMAP:
+        ret = vm_unmap_image(&p->vm, a0);
+        break;
+    case TWEAK_SYS_PROCESS_CREATE_IMAGE:
+        ret = sys_process_create_image(p, (i64)a0, a1, a2, (i64)a3, a4);
+        break;
+    case TWEAK_SYS_PROCESS_SPAWN:
+        ret = sys_process_spawn(p, (i64)a0, a1, a2);
+        break;
+    case TWEAK_SYS_PIPE_CREATE:
+        ret = sys_pipe_create(p, a0);
+        break;
+    case TWEAK_SYS_PIPE_READ:
+        ret = sys_pipe_rw(p, (i64)a0, a1, a2, 0);
+        break;
+    case TWEAK_SYS_PIPE_WRITE:
+        ret = sys_pipe_rw(p, (i64)a0, a1, a2, 1);
         break;
     case TWEAK_SYS_INPUT_OPEN:
-        ret = sys_input_open(p);
+        ret = sys_input_open(p, a0);
         break;
     case TWEAK_SYS_INPUT_READ:
         ret = sys_input_read(p, (i64)a0, a1, a2);
         break;
-    case TWEAK_SYS_TERM_CREATE:
-        ret = sys_term_create(p, a0);
+    case TWEAK_SYS_DISPLAY_INFO:
+        ret = sys_display_info(p, a0, a1);
         break;
-    case TWEAK_SYS_TERM_READ:
-        ret = sys_term_read(p, (i64)a0, a1, a2);
+    case TWEAK_SYS_DISPLAY_MAP:
+        ret = sys_display_map(p, a0);
         break;
-    case TWEAK_SYS_TERM_WRITE:
-        ret = sys_term_write(p, (i64)a0, a1, a2);
+    case TWEAK_SYS_FS_MKDIR:
+        ret = sys_fs_mkdir(p, a0, a1, a2);
         break;
-    case TWEAK_SYS_TERM_CONTROL:
-        ret = sys_term_control(p, (i64)a0, a1, a2);
+    case TWEAK_SYS_FS_REMOVE:
+        ret = sys_fs_remove(p, a0, a1, a2);
         break;
-    case TWEAK_SYS_TERM_QUERY:
-        ret = sys_term_query(p, (i64)a0, a1);
+    case TWEAK_SYS_FS_RENAME:
+        ret = sys_fs_rename(p, a0, a1, a2, a3, a4);
         break;
-    case TWEAK_SYS_SPAWN_EX:
-        ret = sys_spawn_ex(p, a0, a1, a2, a3);
+    case TWEAK_SYS_FILE_SET_SIZE:
+        ret = sys_file_set_size(p, (i64)a0, a1);
         break;
-    case TWEAK_SYS_INHERIT_EX:
-        ret = sys_inherit_ex(p, a0);
+    case TWEAK_SYS_FS_STAT:
+        ret = sys_fs_stat(p, a0, a1, a2, a3, a4);
         break;
-    case TWEAK_SYS_DEVICE_LIST:
-    case TWEAK_SYS_DEVICE_CLAIM:
-    case TWEAK_SYS_DEVICE_CONFIG:
-    case TWEAK_SYS_DEVICE_MAP_REGION:
-    case TWEAK_SYS_DEVICE_IRQ:
-    case TWEAK_SYS_DMA_ALLOC:
-    case TWEAK_SYS_DMA_FREE:
-    case TWEAK_SYS_DEVICE_RESET:
-        ret = device_syscall(p, num, a0, a1, a2, a3);
+    case TWEAK_SYS_FS_SNAPSHOT_CREATE:
+        ret = sys_fs_snapshot_create(p, a0, a1, a2);
         break;
+    case TWEAK_SYS_FS_SNAPSHOT_LIST:
+        ret = sys_fs_snapshot_list(p, a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_DELETE:
+        ret = sys_fs_snapshot_delete(a0, a1);
+        break;
+    case TWEAK_SYS_FS_SNAPSHOT_ROLLBACK:
+        ret = sys_fs_snapshot_rollback(a0, a1, a2, a3);
+        break;
+    case TWEAK_SYS_FS_BOOT_CONFIRM:
+        ret = sys_fs_boot_confirm(a0);
+        break;
+    case TWEAK_SYS_INPUT_INFO: {
+        TweakInputInfo ii;
+        tweak_memset(&ii, 0, sizeof(ii));
+        ii.size = sizeof(ii);
+        ii.version = 1;
+        input_driver_counters(&ii);
+        ii.keys = input_key_count();
+        ret = a1 < sizeof(ii) ? -TWEAK_ERR_INVAL
+              : copy_to_user(p->cr3, a0, &ii, sizeof(ii)) ? -TWEAK_ERR_FAULT : 0;
+        break;
+    }
+    case TWEAK_SYS_CLOCK_WALL: {
+        u64 ns = clock_now_ns();
+        ret = ns ? (i64)ns : -TWEAK_ERR_STATE;
+        break;
+    }
     default:
         ret = -TWEAK_ERR_NOSYS;
         break;

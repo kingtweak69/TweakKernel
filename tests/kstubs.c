@@ -62,6 +62,23 @@ u64 pmm_free_pages(void) {
     return (u64)(SIM_PAGES - 1 - sim_live);
 }
 
+u64 pmm_usable_pages(void) {
+    return (u64)(SIM_PAGES - 1);
+}
+
+/* The boot report's hardware facts (no CPU or USB in the simulation). */
+void arch_cpu_brand(char out[49]) {
+    snprintf(out, 49, "host simulation");
+}
+
+void input_driver_counters(void *info) {
+    (void)info; /* no drivers in the simulation */
+}
+
+void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
+    *devices = *keyboards = *mice = *hubs = 0;
+}
+
 void *arch_page_pointer(u64 phys, int hhdm) {
     (void)hhdm;
     if (phys / 4096 >= SIM_PAGES || !g_used[phys / 4096]) {
@@ -138,8 +155,10 @@ u32 tweak_cpu_count(void) { return 1; }
 u64 timer_ticks(void) { return sim_ticks; }
 
 void fbcon_use_hhdm(u64 hhdm) { (void)hhdm; }
-int sim_fbcon_suspended;
-void fbcon_suspend(int on) { sim_fbcon_suspended = on; }
+void fbcon_suspend(int on) {
+    (void)on;
+}
+
 
 void console_write(const char *s, u64 n) {
     if (!sim_quiet) fwrite(s, 1, n, stdout);
@@ -156,12 +175,3 @@ void klog(const char *fmt, ...) {
 int sim_frame_used(u64 phys) {
     return phys / 4096 < SIM_PAGES && g_used[phys / 4096];
 }
-
-/* M7 device handles live in kernel/core/device.c (kernel-only). */
-#include "tweak/device.h"
-#include "tweak/syscall.h"
-i64 device_syscall(struct Process *p, u64 num, u64 a0, u64 a1, u64 a2, u64 a3) {
-    (void)p; (void)num; (void)a0; (void)a1; (void)a2; (void)a3;
-    return -TWEAK_ERR_STATE;
-}
-u32 device_live_count(void) { return 0; }

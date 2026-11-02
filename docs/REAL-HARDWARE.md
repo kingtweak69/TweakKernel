@@ -1,0 +1,121 @@
+# Booting TweakKernel on a real PC
+
+TweakKernel is an x86-64 UEFI kernel. It runs on Intel and AMD PCs and
+laptops that boot UEFI. It does not run on Macs with Apple chips.
+
+## The two images
+
+| Image | Made by | What it boots |
+|---|---|---|
+| `build/tweakos-usb.img` (about 225 MB) | `make usb` | **TweakOS Native from the stick.** The EFI partition (loader and kernel) and a TweakFS root with init, the session shell and a Windows test program. The kernel reads and writes the stick through USB mass storage (M16), starts the shell, and what you save stays on the stick. |
+| `build/disk.img` (about 35 MB) | `make` | **The kernel only.** It boots, runs its self-tests and shows a hardware summary. There is no shell, because there is no TweakOS root. |
+
+On a machine without TweakOS, the kernel-only image ends with:
+
+```text
+TweakKernel 0.16.0-m16 is running on this machine.
+  cpu      <your CPU>
+  memory   <N> MiB usable
+  display  <W>x<H>
+  disk     nvme0, <N> MiB
+  volume   0: fat "<label>" (read-only here)
+  usb      <N> devices: <N> keyboards, <N> mice, <N> hubs
+No TweakOS root was found on these disks, so there is no shell to
+start. Your disks were only read, never written. ...
+```
+
+### Ventoy
+
+Put `tweakos-usb.img` (uncompressed) on the Ventoy stick like any other
+image. TweakKernel 0.16.3 and later find their root inside it:
+
+- **Normal mode** (just press Enter). Ventoy leaves a note for the booted
+  system: which disk the image is on, and where each run of the image's
+  sectors lies on that disk. That note is the UEFI variable
+  `VentoyOsParam`, the same one Linux ISOs use. The loader passes it on,
+  and the kernel finds the Ventoy stick (Ventoy's disk GUID at offset 0x180
+  of its first sector). It then serves the image as a disk of its own,
+  `vtoy0`. Reads and writes go to the image file in place, so what you save
+  stays on the stick. The file never changes size or position, so Ventoy's
+  own partition is not disturbed.
+- **Memdisk mode** (`Ctrl+D` in Ventoy's menu, or `F1` on some versions).
+  Ventoy copies the whole image into memory (variable `VentoyRamDisk`), and
+  the kernel runs from that copy (`vtoyram`). This works when normal mode
+  doesn't, but **changes are lost at power-off**, and the screen says so.
+
+The loader prints which it found: `tweakboot: Ventoy image …` or
+`tweakboot: booted by Ventoy in memdisk mode`.
+
+If Ventoy's normal mode says "No bootfile found for UEFI", use memdisk mode
+for now. That message comes from Ventoy, before TweakKernel runs.
+
+In QEMU, `make qemu` simulates both modes (`scripts/mkventoy.py`). It
+splits the image into three out-of-order fragments on a pretend Ventoy
+stick, and hands the loader the same parameter block through a test file.
+Ventoy itself does not run there.
+
+**Your drives are not written.** The kernel writes only to TweakFS
+volumes, which on a PC means the stick's own root. FAT, NTFS and every other partition are opened read-only or not
+at all. This is tested: the fifth boot of `make qemu` is a machine whose
+NVMe drive has an EFI partition and other data. It boots the stick, and the
+drive's SHA-256 is checked to be the same afterwards. The screenshot of the
+final report is `build/laptop.png`. Still, this is the first time it meets your hardware,
+so have backups, as you would for any experimental OS.
+
+## Writing the stick
+
+**The stick is erased.** Use one with nothing you need (256 MB is enough).
+
+- **Windows:** [Rufus](https://rufus.ie). Choose the stick and the image,
+  and answer "DD image" if Rufus asks. balenaEtcher works too.
+- **Linux:** `sudo dd if=disk.img of=/dev/sdX bs=4M conv=fsync status=progress`,
+  where `/dev/sdX` is the stick, not a partition. Check with `lsblk` first:
+  the wrong device destroys that disk.
+- **macOS (Intel):** balenaEtcher.
+
+## Booting it
+
+1. **Turn off Secure Boot.** It's in the firmware setup (usually F2, Del or
+   F10 at power-on), under Security or Boot. TweakKernel's loader is not
+   signed. You can turn it back on afterwards.
+2. **Pick the stick in the one-time boot menu.** It is often F12 (Dell,
+   Lenovo, Acer), F9 (HP) or Esc/F8 (ASUS). It may be listed as "UEFI: <stick
+   name>".
+3. **Watch the log.** With `tweakos-usb.img` it ends in the TweakOS
+   session: type `help`. `vols` lists the volumes (the stick's root is
+   marked `(root)`), and files you create under `/Users` stay on the stick.
+   To turn the machine off, hold the power button. The root is consistent
+   after every command (TweakFS commits each change), so nothing needs
+   shutting down.
+
+## What to report
+
+A photo of the final screen is the most useful thing; it summarises the
+hardware. Also useful:
+
+- **The lines to look for:**
+  - `fb:` (display),
+  - `hw: cpu …, memory … MiB`,
+  - `storage:` and `vol:` (drives and volumes),
+  - `usb:` (USB devices),
+  - `ps2:` (PS/2 controller),
+  - any `PANIC` or `FAIL`.
+- **If the screen stays black or the machine resets,** note how far the log
+  got.
+- **Known gaps on real hardware:**
+  - only NVMe drives are read (no SATA/AHCI yet);
+  - one CPU core is used;
+  - the timer and interrupts use the legacy PIT and 8259 PIC, which nearly
+    every PC still provides;
+  - touchpads that aren't USB or PS/2 mice (I2C-HID) are not supported.
+
+## Limits of the stick
+
+- **Root size.** It is 192 MiB, whatever the stick's size.
+- **USB enclosures.** Sticks that only speak USB Attached SCSI (UAS),
+  rather than Bulk-Only, are not used. Most sticks speak Bulk-Only; some
+  fast USB-3 SSD enclosures don't.
+- **Sector size.** It must be 512 bytes. Nearly every stick has 512-byte
+  sectors.
+- **Plug in before power-on.** A stick plugged in after boot is
+  recognised but not mounted.

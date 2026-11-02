@@ -353,7 +353,7 @@ static void test_vm(void) {
     CHECK(tweak_vm_reserve(fixed, 4096, RW, 2) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_reserve(0xFFFF800000000000UL, 4096, RW, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_reserve(0x7FFFFFFFF000UL, 8192, RW, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_vm_reserve(LEGACY_MAP_BASE, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* legacy window */
+    CHECK(tweak_vm_reserve(0xA00000, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* legacy window */
     CHECK(tweak_vm_reserve(0x400000, 4096, RW, 0) == -TWEAK_ERR_STATE);  /* image */
     CHECK(tweak_vm_reserve(fixed, 16 * 4096, RW, 0) == (long)fixed);
     CHECK(tweak_vm_reserve(fixed + 4096, 4096, RW, 0) == -TWEAK_ERR_STATE);
@@ -395,7 +395,7 @@ static void test_vm(void) {
     CHECK(tweak_vm_commit(fixed + 4096, 4096, RW) == 0 && p[512] == 0); /* fresh zero page */
     CHECK(tweak_vm_decommit(fixed, 64 * 4096) == -TWEAK_ERR_FAULT);
     CHECK(tweak_vm_release(fixed + 4096) == -TWEAK_ERR_FAULT);
-    CHECK(tweak_vm_release(LEGACY_MAP_BASE) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_vm_release(0xA00000) == -TWEAK_ERR_INVAL);
     CHECK(tweak_vm_release(fixed) == 0 && tweak_vm_release(fixed) == -TWEAK_ERR_FAULT);
     CHECK(tweak_vm_query(fixed, &q, sizeof(q)) == 0 && q.state == TWEAK_VM_STATE_FREE);
     CHECK(tweak_vm_query(0xFFFF800000000000UL, &q, sizeof(q)) == -TWEAK_ERR_INVAL);
@@ -622,9 +622,11 @@ static void test_malformed(void) {
     CHECK(tweak_sem_release(sem, 0) == -TWEAK_ERR_INVAL);
     long w = tweak_handle_dup(sem, TWEAK_RIGHT_WAIT, 0);
     CHECK(tweak_sem_release(w, 1) == -TWEAK_ERR_PERM && tweak_close(w) == 0);
-    /* Thread exhaustion: threads run without handles and are counted out. */
+    /* Thread exhaustion: threads run without handles and are counted out.
+     * PROC_THREAD_MAX in include/tweak/kproc.h (64 since M15). */
+    enum { PROC_THREADS = 64 };
     unsigned long sbase = 0;
-    long res = tweak_vm_reserve(0, 16 * 8192, RW, TWEAK_VM_COMMIT);
+    long res = tweak_vm_reserve(0, PROC_THREADS * 8192, RW, TWEAK_VM_COMMIT);
     CHECK(res > 0);
     sbase = (unsigned long)res;
     int made = 0;
@@ -638,9 +640,9 @@ static void test_malformed(void) {
         }
         CHECK(tweak_close(h) == 0);
         made++;
-        CHECK(made < 16);
+        CHECK(made < PROC_THREADS);
     }
-    CHECK(made == 15); /* 16 threads per process including this one */
+    CHECK(made == PROC_THREADS - 1); /* including this one */
     CHECK(tweak_sem_release(sem, (unsigned long)made) == 0);
     tweak_sleep(3);
     /* All exited: a new thread can be created again. */

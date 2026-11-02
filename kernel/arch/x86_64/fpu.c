@@ -36,6 +36,29 @@ static void cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d) {
     __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));
 }
 
+void arch_cpu_brand(char out[49]) {
+    u32 a, b, c, d;
+    cpuid(0x80000000u, 0, &a, &b, &c, &d);
+    if (a < 0x80000004u) {
+        const char *s = "unknown CPU";
+        int i = 0;
+        for (; s[i]; i++) out[i] = s[i];
+        out[i] = 0;
+        return;
+    }
+    u32 *w = (u32 *)(void *)out;
+    for (u32 leaf = 0; leaf < 3; leaf++) {
+        cpuid(0x80000002u + leaf, 0, &w[leaf * 4], &w[leaf * 4 + 1], &w[leaf * 4 + 2], &w[leaf * 4 + 3]);
+    }
+    out[48] = 0;
+    /* Brand strings are often padded with leading spaces. */
+    int lead = 0;
+    while (out[lead] == ' ') lead++;
+    int i = 0;
+    for (; out[lead + i]; i++) out[i] = out[lead + i];
+    out[i] = 0;
+}
+
 #define MSR_FS_BASE 0xC0000100u
 #define MSR_KERNEL_GS_BASE 0xC0000102u
 

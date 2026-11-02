@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tweak/kobject.h"
+#include "tweak/pe.h"
 
 /* Native virtual-memory regions (M4).
  *
@@ -30,10 +31,14 @@
 #define SECTION_CAP 16
 #define SECTION_MAX_BYTES (4ULL << 20)
 
-/* DEVICE regions (M6) map device memory (the framebuffer). The frames belong
- * to the device, never to the PMM, and the region holds a reference on the
- * device object, dropped when the region is unmapped or the space torn down. */
-enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3, VR_DEVICE = 4 };
+/* VR_IMAGE (M7): a private, per-process copy of a PE image made by
+ * IMAGE_MAP. Its frames belong to the process like VR_PRIVATE frames (freed
+ * by teardown), VM_PROTECT works on it (so a loader can make the IAT
+ * writable and back), and only IMAGE_UNMAP releases it. */
+/* VR_DEVICE (M8): device memory (the framebuffer) mapped RW+NX. Its frames
+ * are never the process's: teardown unmaps them without freeing, and no
+ * VM_* call applies. */
+enum { VR_FREE = 0, VR_FIXED = 1, VR_PRIVATE = 2, VR_VIEW = 3, VR_IMAGE = 4, VR_DEVICE = 5 };
 
 typedef struct Section {
     KObject obj;
@@ -48,6 +53,11 @@ typedef struct Section {
      * while no single page is ever both. NULL for ordinary sections. */
     u32 *wpage;
     u32 *xpage;
+    /* M7: parsed headers of a PE image section (IMAGE_CREATE), else NULL.
+     * The frames hold the image laid out at its preferred base, never
+     * relocated and never mapped writable, so every IMAGE_MAP copies the
+     * same pristine bytes. */
+    PeImage *pe;
 } Section;
 
 typedef struct {
@@ -57,7 +67,6 @@ typedef struct {
     u32 prot; /* VIEW: mapping protection */
     Section *section;
     u64 offset;
-    KObject *dev; /* DEVICE: the owning device object */
 } VmRegion;
 
 typedef struct {
@@ -78,21 +87,33 @@ int vm_release(VmSpace *vm, u64 base);
 int vm_protect(VmSpace *vm, u64 addr, u64 size, u32 prot, u32 *old);
 int vm_query(VmSpace *vm, u64 addr, void *info48);
 int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 size, u64 *out);
-/* Unmaps a section view or a device region starting at base. */
 int vm_unmap_section(VmSpace *vm, u64 base);
-/* Maps [phys, phys+bytes) of device memory read/write, no-exec, at a free
- * address; takes a reference on dev for the region's lifetime. */
-/* cache: 0 (write-back), TWEAK_VMM_WC or TWEAK_VMM_UC. */
-int vm_map_device(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, u64 *out);
-/* M7: the same with holes, nholes (offset, length) pairs relative to phys,
- * rounded out to pages, whose pages are left unmapped (MSI-X tables). */
-int vm_map_device_ex(VmSpace *vm, KObject *dev, u64 phys, u64 bytes, u64 cache, const u64 *holes, u32 nholes,
-                     u64 *out);
 /* Unmaps every section view without freeing section frames and empties the
  * table. Private frames are left to arch_user_as_destroy. */
 void vm_teardown(VmSpace *vm);
 
 /* image != 0 creates an image section (per-page W^X; see above). */
 Section *section_create(u64 size, int image, int *err);
+/* M7: an image section sized for a PE (up to PE_IMAGE_MAX) that takes
+ * ownership of pe (a kmalloc'd PeImage). Frames start zeroed. */
+Section *section_create_pe(PeImage *pe, int *err);
+/* M7: maps a private copy of a PE image section. base 0 means the preferred
+ * base if that range is free, else any 64 KiB-aligned range (relocating). A
+ * nonzero base must be 64 KiB aligned. Pages get their section protection. */
+int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out);
+int vm_unmap_image(VmSpace *vm, u64 base);
+/* M8 building blocks shared by PE images and native ELF executables.
+ * vm_place_image chooses a 64 KiB-aligned base: base if nonzero, else pref
+ * if free, else (when relocatable) the lowest free range. vm_install_image
+ * maps frames[i] (0 = leave unmapped) with prot[i] as one VR_IMAGE region
+ * and takes ownership of every frame, freeing them all on failure. */
+typedef struct {
+    u64 *frames;
+    u64 pages;
+} VmFrames;
+int vm_place_image(VmSpace *vm, u64 pref, u64 size, int relocatable, u64 base, u64 *out);
+int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot);
+u8 *vm_frame_page(void *ctx, u64 index); /* PePageFn over a VmFrames */
+int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out);
 u32 section_live_count(void);
 u64 section_live_pages(void);

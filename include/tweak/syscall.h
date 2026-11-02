@@ -90,29 +90,40 @@
 #define TWEAK_SYS_COMPLETION_GET 68u
 #define TWEAK_SYS_IO_SUBMIT 69u
 #define TWEAK_SYS_IO_CANCEL 70u
-/* M6: devices, terminal channels, spawning with handles. */
-#define TWEAK_SYS_FB_ACQUIRE 71u
-#define TWEAK_SYS_INPUT_OPEN 72u
-#define TWEAK_SYS_INPUT_READ 73u
-#define TWEAK_SYS_TERM_CREATE 74u
-#define TWEAK_SYS_TERM_READ 75u
-#define TWEAK_SYS_TERM_WRITE 76u
-#define TWEAK_SYS_TERM_CONTROL 77u
-#define TWEAK_SYS_TERM_QUERY 78u
-#define TWEAK_SYS_SPAWN_EX 79u
-#define TWEAK_SYS_INHERIT_EX 80u
-/* M7: device handles (docs/DRIVERS.md). A driver claims one PCI function,
- * maps its register windows, binds its MSI/MSI-X vectors to events and
- * allocates DMA memory that only that device can reach (IOMMU). */
-#define TWEAK_SYS_DEVICE_LIST 81u
-#define TWEAK_SYS_DEVICE_CLAIM 82u
-#define TWEAK_SYS_DEVICE_CONFIG 83u
-#define TWEAK_SYS_DEVICE_MAP_REGION 84u
-#define TWEAK_SYS_DEVICE_IRQ 85u
-#define TWEAK_SYS_DMA_ALLOC 86u
-#define TWEAK_SYS_DMA_FREE 87u
-#define TWEAK_SYS_DEVICE_RESET 88u
-#define TWEAK_SYS_COUNT 89u
+/* M7: storage, filesystems and Windows (PE32+) images (still ABI 2). */
+#define TWEAK_SYS_VOLUME_INFO 71u
+#define TWEAK_SYS_FS_OPEN 72u
+#define TWEAK_SYS_FS_READDIR 73u
+#define TWEAK_SYS_IMAGE_CREATE 74u
+#define TWEAK_SYS_IMAGE_QUERY 75u
+#define TWEAK_SYS_IMAGE_MAP 76u
+#define TWEAK_SYS_IMAGE_UNMAP 77u
+#define TWEAK_SYS_PROCESS_CREATE_IMAGE 78u
+/* M8: native TweakOS processes, pipes, keyboard, display (still ABI 2). */
+#define TWEAK_SYS_PROCESS_SPAWN 79u
+#define TWEAK_SYS_PIPE_CREATE 80u
+#define TWEAK_SYS_PIPE_READ 81u
+#define TWEAK_SYS_PIPE_WRITE 82u
+#define TWEAK_SYS_INPUT_OPEN 83u
+#define TWEAK_SYS_INPUT_READ 84u
+#define TWEAK_SYS_DISPLAY_INFO 85u
+#define TWEAK_SYS_DISPLAY_MAP 86u
+/* M9: TweakFS writes (still ABI 2). */
+#define TWEAK_SYS_FS_MKDIR 87u
+#define TWEAK_SYS_FS_REMOVE 88u
+#define TWEAK_SYS_FS_RENAME 89u
+#define TWEAK_SYS_FILE_SET_SIZE 90u
+#define TWEAK_SYS_FS_STAT 91u
+/* M10: TweakFS snapshots (still ABI 2). */
+#define TWEAK_SYS_FS_SNAPSHOT_CREATE 92u
+#define TWEAK_SYS_FS_SNAPSHOT_LIST 93u
+#define TWEAK_SYS_FS_SNAPSHOT_DELETE 94u
+#define TWEAK_SYS_FS_SNAPSHOT_ROLLBACK 95u
+/* M11: boot trials (still ABI 2). */
+#define TWEAK_SYS_FS_BOOT_CONFIRM 96u
+#define TWEAK_SYS_CLOCK_WALL 97u /* M15: wall-clock nanoseconds since the Unix epoch */
+#define TWEAK_SYS_INPUT_INFO 98u /* 0.16.5: what the input drivers have seen (TweakInputInfo) */
+#define TWEAK_SYS_COUNT 99u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -130,6 +141,18 @@
 /* M4: the object or range exists but its state forbids the operation
  * (still running, range in use, W^X alias conflict, not in an exception). */
 #define TWEAK_ERR_STATE 8
+/* M7: the named path, volume or directory entry does not exist. */
+#define TWEAK_ERR_NOENT 9
+/* M7: well-formed input the kernel deliberately does not support
+ * (a 32-bit PE32 image, a PE for another machine). */
+#define TWEAK_ERR_NOTSUP 10
+/* M7: a device read failed, or a volume's metadata contradicts itself. */
+#define TWEAK_ERR_IO 11
+/* M9: the name already exists; the volume is full; a directory to remove
+ * is not empty. */
+#define TWEAK_ERR_EXIST 12
+#define TWEAK_ERR_NOSPC 13
+#define TWEAK_ERR_NOTEMPTY 14
 
 /* ABI_INFO selectors. ABI_INFO(0) equals TWEAK_SYS_ABI, which stays 2. */
 #define TWEAK_ABI_INFO_VERSION 0u
@@ -155,10 +178,18 @@
 #define TWEAK_FEATURE_IMAGE_SECTION (1u << 17)
 #define TWEAK_FEATURE_FILE (1u << 18)
 #define TWEAK_FEATURE_COMPLETION (1u << 19)
-#define TWEAK_FEATURE_FB (1u << 20)
-#define TWEAK_FEATURE_INPUT (1u << 21)
-#define TWEAK_FEATURE_TERM (1u << 22)
-#define TWEAK_FEATURE_SPAWN_EX (1u << 23)
+#define TWEAK_FEATURE_STORAGE (1u << 20)  /* M7: volumes, FS_OPEN, FS_READDIR */
+#define TWEAK_FEATURE_PE_IMAGE (1u << 21) /* M7: IMAGE_*, PROCESS_CREATE_IMAGE */
+#define TWEAK_FEATURE_SPAWN (1u << 22)    /* M8: PROCESS_SPAWN of native ELF files */
+#define TWEAK_FEATURE_PIPE (1u << 23)     /* M8: PIPE_* */
+#define TWEAK_FEATURE_INPUT (1u << 24)    /* M8: INPUT_* (keyboard) */
+#define TWEAK_FEATURE_DISPLAY (1u << 25)  /* M8: DISPLAY_* (framebuffer) */
+#define TWEAK_FEATURE_FS_WRITE (1u << 26) /* M9: writable volumes (TweakFS) */
+#define TWEAK_FEATURE_FS_SNAPSHOT (1u << 27) /* M10: FS_SNAPSHOT_* */
+#define TWEAK_FEATURE_BOOT_TRIAL (1u << 28)  /* M11: ROLLBACK_TRIAL, FS_BOOT_CONFIRM */
+#define TWEAK_FEATURE_POINTER (1u << 29)     /* M12: INPUT_OPEN(TWEAK_INPUT_POINTER) */
+#define TWEAK_FEATURE_WALL_CLOCK (1u << 30)  /* M15: CLOCK_WALL */
+#define TWEAK_FEATURE_INPUT_INFO (1u << 31)  /* INPUT_INFO */
 
 /* Waits. Success is the zero-based index of the satisfying handle. */
 #define TWEAK_WAIT_TIMEOUT 0x102
@@ -204,7 +235,8 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 #define TWEAK_VM_TYPE_FIXED 1u
 #define TWEAK_VM_TYPE_PRIVATE 2u
 #define TWEAK_VM_TYPE_SECTION 3u
-#define TWEAK_VM_TYPE_DEVICE 4u
+#define TWEAK_VM_TYPE_IMAGE 4u /* M7: private copy of a PE image (IMAGE_MAP) */
+#define TWEAK_VM_TYPE_DEVICE 5u /* M8: device memory (DISPLAY_MAP) */
 typedef struct {
     u64 base;
     u64 size;
@@ -332,112 +364,214 @@ typedef struct {            /* IO_SUBMIT request, 64 bytes, version 1 */
 _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_IO_REQUEST_VERSION 1u
 
-/* ---- M6 ---- */
+/* ---- M7 ---- */
 
-/* FB_ACQUIRE result, 32 bytes. format is the UEFI GOP pixel format, 4 bytes
- * per pixel: 0 = bytes R,G,B,x (a u32 pixel is 0x00BBGGRR), 1 = bytes B,G,R,x
- * (a u32 pixel is 0x00RRGGBB). */
+#define TWEAK_FS_FAT12 12u
+#define TWEAK_FS_FAT16 16u
+#define TWEAK_FS_FAT32 32u
+#define TWEAK_FS_TWEAKFS 0x7F5u /* M9 */
+typedef struct {            /* VOLUME_INFO, 64 bytes, version 1 */
+    u32 size;
+    u32 version;
+    u32 fs_type;            /* TWEAK_FS_* */
+    u32 flags;              /* TWEAK_VOLUME_* */
+    u64 sectors;            /* 512-byte sectors in the volume */
+    u64 cluster_bytes;
+    u32 device;             /* block device index */
+    u32 partition;          /* 1-based table index, 0 = whole disk */
+    char label[24];         /* NUL-terminated volume label */
+} TweakVolumeInfo;
+_Static_assert(sizeof(TweakVolumeInfo) == 64, "TweakVolumeInfo v1 is 64 bytes");
+#define TWEAK_VOLUME_VERSION 1u
+#define TWEAK_VOLUME_READONLY 1u
+
+#define TWEAK_FS_PATH_MAX 260u
+#define TWEAK_FS_NAME_MAX 255u
+#define TWEAK_FATTR_READONLY 0x01u
+#define TWEAK_FATTR_HIDDEN 0x02u
+#define TWEAK_FATTR_SYSTEM 0x04u
+#define TWEAK_FATTR_DIRECTORY 0x10u
+#define TWEAK_FATTR_ARCHIVE 0x20u
+typedef struct {            /* FS_READDIR entry, 272 bytes, version 1 */
+    u32 size;
+    u32 attr;               /* TWEAK_FATTR_* (the FAT attribute byte) */
+    u64 file_size;
+    char name[256];         /* UTF-8, NUL-terminated */
+} TweakDirEntry;
+_Static_assert(sizeof(TweakDirEntry) == 272, "TweakDirEntry v1 is 272 bytes");
+
+/* IMAGE_QUERY, 64 bytes, version 1. */
+#define TWEAK_IMAGE_VERSION 1u
+#define TWEAK_IMAGE_DLL 1u          /* IMAGE_FILE_DLL */
+#define TWEAK_IMAGE_RELOCATABLE 2u  /* has base relocations */
+#define TWEAK_IMAGE_IMPORTS 4u      /* has an import directory */
+#define TWEAK_IMAGE_TLS 8u          /* has a TLS directory */
+#define TWEAK_IMAGE_CLR 16u         /* .NET (CLR) metadata present */
+#define TWEAK_IMAGE_DELAY_IMPORTS 32u
 typedef struct {
-    u64 va;     /* first pixel in the caller's address space */
-    u64 size;   /* mapped bytes from va */
+    u32 size;
+    u32 version;
+    u64 image_base;          /* preferred base */
+    u64 image_size;          /* SizeOfImage, page-rounded */
+    u64 stack_reserve;
+    u64 stack_commit;
+    u32 entry_rva;           /* 0 when the image has no entry point */
+    u32 flags;               /* TWEAK_IMAGE_* */
+    u16 subsystem;           /* IMAGE_SUBSYSTEM_* (2 GUI, 3 console) */
+    u16 sections;
+    u16 characteristics;
+    u16 dll_characteristics;
+    u32 reserved;
+} TweakImageInfo;
+_Static_assert(sizeof(TweakImageInfo) == 64, "TweakImageInfo v1 is 64 bytes");
+
+/* ---- M8 ---- */
+
+/* PROCESS_SPAWN request, version 1. args/env are blocks of NUL-terminated
+ * strings back to back. handles[i] is a caller handle duplicated into the
+ * child with rights[i] (0 = the same rights; never wider). */
+#define TWEAK_SPAWN_VERSION 1u
+#define TWEAK_SPAWN_HANDLES 8u
+#define TWEAK_SPAWN_STRINGS_MAX (60u << 10)
+#define TWEAK_SPAWN_ARGS_MAX 256u
+typedef struct {
+    u32 size;
+    u32 version;
+    u32 flags;
+    u32 nhandles;
+    u64 args;
+    u64 args_len;
+    u64 env;
+    u64 env_len;
+    i64 handles[TWEAK_SPAWN_HANDLES];
+    u32 rights[TWEAK_SPAWN_HANDLES];
+    char name[16];
+} TweakSpawn;
+_Static_assert(sizeof(TweakSpawn) == 160, "TweakSpawn v1 is 160 bytes");
+
+/* Startup block, version 1, read-only in the child; its address is in rdi
+ * at the entry point (System V: the first argument). Pointers are child
+ * addresses. handles[i] is the child's id for TweakSpawn.handles[i]. */
+#define TWEAK_STARTUP_VERSION 1u
+typedef struct {
+    u32 size;
+    u32 version;
+    u64 pid;
+    u64 image_base;
+    u64 image_size;
+    u64 stack_base;
+    u64 stack_size;
+    u32 argc;
+    u32 envc;
+    u64 argv;
+    u64 envp;
+    u32 nhandles;
+    u32 flags;
+    i64 handles[TWEAK_SPAWN_HANDLES];
+    u64 reserved[4];
+} TweakStartup;
+_Static_assert(sizeof(TweakStartup) == 176, "TweakStartup v1 is 176 bytes");
+#define TWEAK_NATIVE_STACK (1ULL << 20)
+
+/* Pipes: PIPE_CREATE writes {read end, write end}. */
+#define TWEAK_PIPE_BYTES (16u << 10)
+
+/* Keyboard events (INPUT_READ), 8 bytes. usage is a USB HID keyboard usage
+ * (page 7); mods is the modifier state after this event. */
+#define TWEAK_MOD_SHIFT 1u
+#define TWEAK_MOD_CTRL 2u
+#define TWEAK_MOD_ALT 4u
+#define TWEAK_MOD_GUI 8u
+#define TWEAK_MOD_CAPS 16u
+typedef struct {
+    u16 usage;
+    u8 pressed;
+    u8 mods;
+    u32 time;   /* tick of the event */
+} TweakKeyEvent;
+_Static_assert(sizeof(TweakKeyEvent) == 8, "TweakKeyEvent v1 is 8 bytes");
+
+/* INPUT_INFO: counters of the input drivers, for diagnosing a keyboard
+ * that does nothing on real hardware. 32 bytes, version 1. */
+typedef struct {
+    u32 size, version;
+    u32 ps2_present;   /* an i8042 controller answered */
+    u32 ps2_irqs;      /* keyboard interrupts (IRQ 1) taken */
+    u32 ps2_bytes;     /* bytes read from the keyboard port (interrupt or poll) */
+    u32 usb_keyboards; /* USB boot keyboards in use */
+    u32 usb_mice;
+    u32 keys;          /* key events queued for programs */
+} TweakInputInfo;
+_Static_assert(sizeof(TweakInputInfo) == 32, "TweakInputInfo v1 is 32 bytes");
+
+/* INPUT_OPEN devices. */
+#define TWEAK_INPUT_KEYBOARD 0u
+#define TWEAK_INPUT_POINTER 1u /* M12: mice (USB HID) */
+
+/* Pointer events (INPUT_READ on a pointer handle), 16 bytes: relative
+ * motion in device counts (x right, y down), wheel steps (positive = away
+ * from the user) and the buttons held after this event. */
+#define TWEAK_BUTTON_LEFT 1u
+#define TWEAK_BUTTON_RIGHT 2u
+#define TWEAK_BUTTON_MIDDLE 4u
+typedef struct {
+    i32 dx;
+    i32 dy;
+    i16 wheel;
+    u8 buttons;
+    u8 reserved;
+    u32 time;   /* tick of the newest motion merged into it */
+} TweakPointerEvent;
+_Static_assert(sizeof(TweakPointerEvent) == 16, "TweakPointerEvent v1 is 16 bytes");
+
+/* DISPLAY_INFO, 32 bytes. format: 1 = a u32 pixel is 0x00RRGGBB,
+ * 2 = it is 0x00BBGGRR. */
+#define TWEAK_DISPLAY_VERSION 1u
+typedef struct {
+    u32 size;
+    u32 version;
     u32 width;
     u32 height;
-    u32 stride; /* pixels per scanline */
+    u32 pitch;   /* bytes per scanline */
     u32 format;
-} TweakFbInfo;
-_Static_assert(sizeof(TweakFbInfo) == 32, "TweakFbInfo v1 is 32 bytes");
+    u64 bytes;
+} TweakDisplayInfo;
+_Static_assert(sizeof(TweakDisplayInfo) == 32, "TweakDisplayInfo v1 is 32 bytes");
 
-/* TERM_CREATE writes {host, client}. */
-#define TWEAK_TERM_HOST 0u
-#define TWEAK_TERM_CLIENT 1u
-/* TERM_CONTROL ops. Host end: */
-#define TWEAK_TERM_INTERRUPT 1u /* flushes IN, raises EV_INTERRUPT */
-#define TWEAK_TERM_SUSPEND 2u   /* raises EV_SUSPEND */
-#define TWEAK_TERM_EOF 3u       /* the client's next read of an empty IN returns 0 */
-#define TWEAK_TERM_RESIZE 4u    /* arg = cols | rows << 16; raises EV_RESIZE */
-/* Client end: */
-#define TWEAK_TERM_SET_MODE 16u    /* arg = TWEAK_TERM_MODE_* */
-#define TWEAK_TERM_TAKE_EVENTS 17u /* returns and clears pending events */
-#define TWEAK_TERM_MODE_HIDDEN_INPUT 1u /* input is not echoed (a password prompt) */
-#define TWEAK_TERM_MODE_MASK 1u
-#define TWEAK_TERM_EV_INTERRUPT 1u
-#define TWEAK_TERM_EV_SUSPEND 2u
-#define TWEAK_TERM_EV_RESIZE 4u
+/* ---- M9 ---- */
 
-typedef struct { /* TERM_QUERY, 32 bytes */
-    u16 cols;
-    u16 rows;
-    u32 mode;
-    u32 events;
-    u32 in_used;  /* bytes queued host -> client */
-    u32 out_used; /* bytes queued client -> host */
-    u32 peer_open;
-    u32 side; /* TWEAK_TERM_HOST or TWEAK_TERM_CLIENT */
-    u32 reserved;
-} TweakTermInfo;
-_Static_assert(sizeof(TweakTermInfo) == 32, "TweakTermInfo v1 is 32 bytes");
+/* FS_OPEN flags. Without WRITE a handle gets READ|QUERY (as in M7). */
+#define TWEAK_OPEN_WRITE 1u     /* handle also gets WRITE (writable volume) */
+#define TWEAK_OPEN_CREATE 2u    /* create the file if it is missing */
+#define TWEAK_OPEN_TRUNCATE 4u  /* set the size to 0 */
+#define TWEAK_OPEN_EXCLUSIVE 8u /* with CREATE: fail with EXIST if present */
 
-/* SPAWN_EX passes up to this many handles; the child reads them with
- * INHERIT_EX(index). */
-#define TWEAK_SPAWN_HANDLES 4u
+typedef struct {            /* FS_STAT, 32 bytes */
+    u32 size;
+    u32 type;               /* 1 file, 2 directory */
+    u64 bytes;              /* file size, 0 for a directory */
+    u64 mtime;              /* seconds since the Unix epoch (0: unknown) */
+    u64 id;                 /* stable per-volume file id */
+} TweakStat;
+_Static_assert(sizeof(TweakStat) == 32, "TweakStat v1 is 32 bytes");
+
+/* FS_SNAPSHOT_ROLLBACK flags. */
+#define TWEAK_ROLLBACK_AT_BOOT 1u /* at the next mount instead of now; id 0 cancels */
+#define TWEAK_ROLLBACK_TRIAL 2u   /* M11: only if no boot is confirmed within a4 (1..8) boots; id 0 ends it */
+#define TWEAK_TRIAL_MAX 8u
+
+#define TWEAK_SNAPSHOT_SCHEDULED 1u /* TweakSnapshot.flags: rollback at the next mount */
+#define TWEAK_SNAPSHOT_TRIAL 2u     /* M11: fallback of the running trial; bits 8-15 = boots left */
+
+typedef struct {            /* FS_SNAPSHOT_LIST, 104 bytes */
+    u32 size;
+    u32 flags;              /* TWEAK_SNAPSHOT_* */
+    u64 id;                 /* stable, never reused on the volume */
+    u64 generation;         /* the volume commit that created it */
+    u64 time;               /* seconds since the Unix epoch (0: unknown) */
+    u64 blocks;             /* 4 KiB blocks it referenced when taken */
+    char name[64];          /* NUL-terminated */
+} TweakSnapshot;
+_Static_assert(sizeof(TweakSnapshot) == 104, "TweakSnapshot v1 is 104 bytes");
 
 int tweak_syscall_supported(u64 id);
-
-/* ---- M7 device ABI ---- */
-
-/* TweakDeviceBar.flags */
-#define TWEAK_BAR_MEM32 1u
-#define TWEAK_BAR_MEM64 2u
-#define TWEAK_BAR_IO 3u
-#define TWEAK_BAR_KIND_MASK 0xFu
-#define TWEAK_BAR_PREFETCH 0x10u
-
-typedef struct {
-    u64 size;
-    u32 index;
-    u32 flags;
-} TweakDeviceBar;
-
-typedef struct {
-    u32 address; /* segment << 16 | bus << 8 | device << 3 | function */
-    u16 vendor;
-    u16 device;
-    u8 class_code;
-    u8 subclass;
-    u8 prog_if;
-    u8 revision;
-    u16 msix_count;
-    u8 msi;
-    u8 claimed;
-    u32 bar_count;
-    u32 config_size;
-    TweakDeviceBar bar[6];
-} TweakDeviceInfo;
-
-/* DEVICE_CONFIG(handle, offset, width | TWEAK_CONFIG_WRITE, value): width
- * 1, 2 or 4, naturally aligned. Reads return the value. Writes are refused
- * for the BARs, expansion ROM, interrupt line/pin and the MSI/MSI-X
- * capabilities (the kernel owns those); the command register keeps only
- * I/O, memory, bus master, SERR, parity and INTx-disable bits. */
-#define TWEAK_CONFIG_WRITE 0x100u
-
-/* DEVICE_MAP_REGION(handle, bar index, flags, TweakRegionInfo *): uncached
- * unless TWEAK_MAP_WC (prefetchable BARs only). Pages holding the MSI-X
- * table or PBA are left unmapped. */
-#define TWEAK_MAP_WC 1u
-typedef struct {
-    u64 va;
-    u64 size;
-} TweakRegionInfo;
-
-/* DMA_ALLOC(handle, bytes, flags, TweakDmaInfo *): zeroed, pinned memory
- * mapped read/write in the caller and at iova in the device's IOMMU domain
- * (read-only for the device with TWEAK_DMA_DEVICE_READONLY). At most 4 MiB
- * per buffer. DMA_FREE(handle, iova) revokes the device's access; the
- * caller's view stays until it unmaps it (SECTION_UNMAP). */
-#define TWEAK_DMA_DEVICE_READONLY 1u
-typedef struct {
-    u64 va;
-    u64 iova;
-    u64 size;
-} TweakDmaInfo;

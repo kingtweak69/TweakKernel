@@ -456,132 +456,343 @@ typedef struct { u32 size, version, op, flags;                        /* IO REQU
   ASCII; a name holds no reference and vanishes with the object, so a lookup
   is never stale and an id is never resurrected.
 
-## M6 additive extension (still ABI 2)
+## M7 additive extension (still ABI 2)
 
-What a full-screen terminal emulator needs: the screen, the keyboard, a
-terminal channel to the program it runs, and a way to hand that channel to
-the program. `ABI_INFO(SYSCALLS)` is 81; features add `FB` (bit 20),
-`INPUT` (21), `TERM` (22) and `SPAWN_EX` (23). Handle types: `FB` 12,
-`INPUT` 13, `TERM` 14. `VM_QUERY` reports a mapped framebuffer as type
-`DEVICE` (4).
+`TWEAK_SYS_ABI` still returns `2`. M7 appends calls 71–78; 0–70 keep their
+numbers and contracts. `ABI_INFO(1)` returns 79, and `ABI_INFO(2)` adds
+`STORAGE (1<<20)` (volumes, `FS_OPEN`, `FS_READDIR`) and `PE_IMAGE (1<<21)`
+(`IMAGE_*`, `PROCESS_CREATE_IMAGE`).
 
-| # | Name | Arguments | Result |
-| --- | --- | --- | --- |
-| 71 | `FB_ACQUIRE` | `TweakFbInfo *out` | FB handle (QUERY, MANAGE) |
-| 72 | `INPUT_OPEN` | | INPUT handle (READ, WAIT, QUERY) |
-| 73 | `INPUT_READ` | handle, buf, len | bytes, or AGAIN when empty |
-| 74 | `TERM_CREATE` | `i64 out[2]` | 0; `out` = {host, client} |
-| 75 | `TERM_READ` | handle, buf, len | bytes; 0 = EOF (client); AGAIN; STATE = peer gone |
-| 76 | `TERM_WRITE` | handle, buf, len | bytes (may be partial); AGAIN when full; STATE = peer gone |
-| 77 | `TERM_CONTROL` | handle, op, arg | 0, or the events for `TAKE_EVENTS` |
-| 78 | `TERM_QUERY` | handle, `TweakTermInfo *` | 0 |
-| 79 | `SPAWN_EX` | name, len, `const i64 *handles`, count ≤ 4 | PROC handle |
-| 80 | `INHERIT_EX` | index | the child's copy of `handles[index]`, or BADH |
+### New errors
 
-```c
-typedef struct { u64 va, size; u32 width, height, stride, format; } TweakFbInfo;  /* 32 bytes */
-typedef struct { u16 cols, rows; u32 mode, events, in_used, out_used,
-                 peer_open, side, reserved; } TweakTermInfo;                    /* 32 bytes */
-```
+| Value | Name | Meaning |
+|---|---|---|
+| -9 | `TWEAK_ERR_NOENT` | The volume, path component or directory entry does not exist |
+| -10 | `TWEAK_ERR_NOTSUP` | Well-formed input the kernel deliberately does not run: a 32-bit PE32 image, or a PE for another machine |
+| -11 | `TWEAK_ERR_IO` | A device read failed, or a volume's metadata contradicts itself (bad cluster chain, entry outside the volume) |
 
-`format` is the UEFI GOP pixel format: 0 = bytes R,G,B,x (a `u32` pixel is
-`0x00BBGGRR`), 1 = bytes B,G,R,x (`0x00RRGGBB`). `stride` is in pixels.
+### Calls
 
-### Contracts
-
-* **Framebuffer.** One owner at a time (`STATE` otherwise, and when there is
-  no linear framebuffer). The mapping is a device region: read/write,
-  no-exec, never a `VM_*` target; `SECTION_UNMAP(base)` removes it. The
-  frames belong to the display and are never freed. The mapping and the
-  handle each hold a reference, so ownership ends when both are gone
-  (process exit does both). While owned, the kernel console draws nothing
-  (serial keeps logging); on release it clears the screen and resumes.
-* **Keyboard.** One opener at a time; opening flushes keys nobody was
-  listening for. Bytes are raw PS/2 scancode set 1 (controller translation
-  on), queued by IRQ1 into a 512-byte ring; overflow drops the newest bytes.
-  Signaled while bytes are queued. Decoding is the reader's job.
-* **Terminal channel.** IN (host to client) holds 4 KiB, OUT (client to
-  host) 16 KiB; one call moves at most 4 KiB. Nothing blocks: `AGAIN` means
-  wait on the handle. An end is signaled when it can read, when its peer has
-  closed, when its last write returned `AGAIN` and room has appeared (until a
-  write succeeds), and — client end — while control events or an EOF are
-  pending. Delivered bytes are wiped from kernel memory (they may be a
-  password). Host controls: `INTERRUPT` (1; also discards queued IN),
-  `SUSPEND` (2), `EOF` (3; the client's next read of an empty IN returns 0
-  once), `RESIZE` (4; `arg = cols | rows << 16`, both nonzero). Client
-  controls: `SET_MODE` (16; `HIDDEN_INPUT` = 1 says input is not being
-  echoed), `TAKE_EVENTS` (17; returns and clears `INTERRUPT` 1, `SUSPEND` 2,
-  `RESIZE` 4). The other side's controls are `PERM`. There is no line
-  discipline: echo and line editing are the client program's.
-* **SPAWN_EX.** Validates every handle (any type but legacy MAP) before
-  creating anything; each is duplicated into the child with the rights the
-  parent holds. All or nothing. `INHERIT_EX` is `BADH` past the count or
-  once the child closed that handle.
-
-## M7 additive extension (still ABI 2): device handles
-
-Drivers are ordinary processes (see `DRIVERS.md`). A driver claims one PCI
-function and gets exactly that function's resources: its register windows,
-its interrupts, and DMA memory that the IOMMU lets that device (and nothing
-else) reach. New handle type `HANDLE_DEVICE` (15).
-
-| # | Call | Arguments | Result |
+| Number | Name | Arguments | Result |
 |---|---|---|---|
-| 81 | `DEVICE_LIST` | `TweakDeviceInfo *out, max` | number of functions (fills up to `max`) |
-| 82 | `DEVICE_CLAIM` | `address` (`seg << 16 \| bus << 8 \| dev << 3 \| fn`) | device handle (READ, WRITE, MANAGE, QUERY) |
-| 83 | `DEVICE_CONFIG` | `h, offset, width \| TWEAK_CONFIG_WRITE (0x100), value` | value read, or 0 for a write |
-| 84 | `DEVICE_MAP_REGION` | `h, bar, flags (TWEAK_MAP_WC = 1), TweakRegionInfo *out` | 0 |
-| 85 | `DEVICE_IRQ` | `h, index, event handle (0 = unbind)` | the CPU vector used |
-| 86 | `DMA_ALLOC` | `h, bytes, flags (TWEAK_DMA_DEVICE_READONLY = 1), TweakDmaInfo *out` | 0 |
-| 87 | `DMA_FREE` | `h, iova` | 0 |
-| 88 | `DEVICE_RESET` | `h` | 0, or `NOSYS` without function-level reset |
+| 71 | `VOLUME_INFO` | volume index, buffer, size (≥ 64) | 0; writes `TweakVolumeInfo`; NOENT past the last volume |
+| 72 | `FS_OPEN` | volume, path, length (1..260), flags (0) | file handle (READ, QUERY); INVAL for a directory |
+| 73 | `FS_READDIR` | volume, directory path, length (0..260, 0 = root), index, buffer, size (≥ 272) | 1 and writes `TweakDirEntry`; 0 past the end |
+| 74 | `IMAGE_CREATE` | file handle (READ), from either backend | image section handle (READ, EXEC, QUERY) |
+| 75 | `IMAGE_QUERY` | image (QUERY), buffer, size (≥ 64) | 0; writes `TweakImageInfo` |
+| 76 | `IMAGE_MAP` | image (READ+EXEC), base or 0, flags (0) | base of a private, relocated copy |
+| 77 | `IMAGE_UNMAP` | base returned by IMAGE_MAP | 0 |
+| 78 | `PROCESS_CREATE_IMAGE` | exe image (READ+EXEC), name, length (1..15), loader image or 0, flags (0) | process handle (WAIT, QUERY, MANAGE) |
+
+Existing file calls work on volume files: `FILE_READ` streams through the
+FAT driver (the whole destination is validated before any device I/O),
+`FILE_QUERY` reports size = capacity = the file size, `FILE_WRITE` is PERM
+(volumes are mounted read-only), and `IO_SUBMIT` reads complete
+synchronously as for RAM files.
+
+### Structures
 
 ```c
-typedef struct { u64 size; u32 index; u32 flags; } TweakDeviceBar;   /* flags: 1 mem32, 2 mem64, 3 io; 0x10 prefetchable */
-typedef struct {
-    u32 address; u16 vendor, device;
-    u8 class_code, subclass, prog_if, revision;
-    u16 msix_count; u8 msi, claimed;      /* claimed: owned, or never claimable */
-    u32 bar_count, config_size;
-    TweakDeviceBar bar[6];
-} TweakDeviceInfo;                                                     /* 120 bytes */
-typedef struct { u64 va, size; } TweakRegionInfo;                      /* 16 bytes */
-typedef struct { u64 va, iova, size; } TweakDmaInfo;                   /* 24 bytes */
+typedef struct { u32 size, version, fs_type, flags;   /* VOLUME_INFO, 64 bytes */
+    u64 sectors, cluster_bytes; u32 device, partition; char label[24]; } TweakVolumeInfo;
+    /* fs_type 12/16/32; flags 1 = READONLY; partition is the 1-based table index, 0 = whole disk */
+
+typedef struct { u32 size, attr; u64 file_size; char name[256]; } TweakDirEntry;  /* 272 bytes */
+    /* attr is the FAT attribute byte (0x10 directory); name is UTF-8 */
+
+typedef struct { u32 size, version; u64 image_base, image_size,   /* IMAGE_QUERY, 64 bytes */
+    stack_reserve, stack_commit; u32 entry_rva, flags;
+    u16 subsystem, sections, characteristics, dll_characteristics; u32 reserved; } TweakImageInfo;
+    /* flags: 1 DLL, 2 RELOCATABLE, 4 IMPORTS, 8 TLS, 16 CLR (.NET), 32 DELAY_IMPORTS */
+```
+
+`VM_QUERY` reports a mapped image as type `IMAGE (4)`.
+
+### Contracts
+
+* **Paths.** Relative to the volume root; `\` and `/` both separate; empty
+  components and `.` are skipped; matching is case-insensitive for ASCII and
+  exact otherwise, against the long name or the 8.3 alias. Paths are UTF-8
+  (BMP only). Drive letters, prefixes and current directories are user-space
+  policy. There is no access control between processes yet: any process may
+  read any file on any volume.
+* **Images.** `IMAGE_CREATE` accepts PE32+ for x86-64 only. It refuses a
+  section that is both writable and executable, `SectionAlignment` below
+  4 KiB, `SizeOfImage` above 256 MiB, more than 96 sections, and any header
+  field that points outside the file or the image (INVAL). A PE32 or
+  non-x86-64 image is NOTSUP. The image is laid out once into the section's
+  frames at its preferred base and never modified afterwards.
+* **Mapping.** `IMAGE_MAP` copies the image into private pages of the caller:
+  headers READ, each section its own protection, gaps unmapped. Base 0 picks
+  the preferred base if that range is free, else the lowest free 64 KiB-aligned
+  range at or above `0x10000000`; a nonzero base must be 64 KiB aligned. Any
+  base other than the preferred one applies the image's base relocations
+  (DIR64 and HIGHLOW); an image without them is STATE there, and malformed
+  relocations fail the whole map. `VM_PROTECT` works on image pages (so a
+  loader can make the IAT writable and back), still never W+X; `VM_COMMIT`,
+  `VM_DECOMMIT` and `VM_RELEASE` are INVAL on them. Imports, TLS, exception
+  data and .NET metadata are recorded, not processed.
+* **Processes.** `PROCESS_CREATE_IMAGE` refuses a DLL or an exe without an
+  entry point (INVAL). Without a loader it refuses an exe with imports or a
+  TLS directory (STATE): the kernel resolves neither. It maps the exe (and
+  the loader, if given), reserves and commits a stack of the exe's
+  `SizeOfStackReserve` (clamped to 64 KiB..8 MiB), and starts one thread with
+  Windows x64 entry conventions: RSP ≡ 8 (mod 16), a null return address, and
+  32 bytes of home space above it. Without a loader the thread starts at the
+  exe's entry; with one it starts at the loader's entry with `rcx` = exe base
+  and `rdx` = loader base (also `rdi`/`rsi`). The kernel never builds a PEB or
+  TEB; that is the loader's job. The child is linked to the caller like a
+  `SPAWN` child and counts toward the same process and thread limits.
+
+## M8 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M8 appends calls 79–86; 0–78 keep their
+numbers and contracts. `ABI_INFO(1)` returns 87, and `ABI_INFO(2)` adds
+`SPAWN (1<<22)`, `PIPE (1<<23)`, `INPUT (1<<24)` and `DISPLAY (1<<25)`.
+New handle types: PIPE 12 (either end), INPUT 13. `VM_QUERY` reports the
+mapped framebuffer as type `DEVICE (5)`.
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 79 | `PROCESS_SPAWN` | executable file (READ), `TweakSpawn` pointer, size (≥ 160) | process handle (WAIT, QUERY, MANAGE) |
+| 80 | `PIPE_CREATE` | pointer to `i64[2]` | 0; writes {read end (READ, WAIT, QUERY), write end (WRITE, WAIT, QUERY)} |
+| 81 | `PIPE_READ` | read end (READ), buffer, length | bytes; 0 at EOF (empty and no writer); AGAIN when empty |
+| 82 | `PIPE_WRITE` | write end (WRITE), buffer, length | bytes written (may be partial); AGAIN when full; STATE when no reader is left |
+| 83 | `INPUT_OPEN` | device (0 = keyboard) | input handle (READ, WAIT); NOENT for other devices |
+| 84 | `INPUT_READ` | input (READ), buffer, max events (1..256) | events copied (0 when none are pending) |
+| 85 | `DISPLAY_INFO` | buffer, size (≥ 32) | 0; writes `TweakDisplayInfo`; NOENT without a framebuffer |
+| 86 | `DISPLAY_MAP` | flags (0) | base of the framebuffer mapped RW+NX; STATE while another process owns it |
+
+### Structures
+
+```c
+typedef struct { u32 size, version, flags, nhandles;      /* PROCESS_SPAWN request, 160 bytes */
+    u64 args, args_len, env, env_len;                       /* NUL-terminated strings back to back */
+    i64 handles[8]; u32 rights[8]; char name[16]; } TweakSpawn;
+
+typedef struct { u32 size, version; u64 pid, image_base, image_size, stack_base, stack_size;
+    u32 argc, envc; u64 argv, envp;                         /* startup block, 176 bytes, read-only */
+    u32 nhandles, flags; i64 handles[8]; u64 reserved[4]; } TweakStartup;
+
+typedef struct { u16 usage; u8 pressed, mods; u32 time; } TweakKeyEvent;   /* 8 bytes */
+    /* usage: USB HID keyboard page; mods: 1 shift, 2 ctrl, 4 alt, 8 gui, 16 caps lock */
+
+typedef struct { u32 size, version, width, height, pitch, format; u64 bytes; } TweakDisplayInfo;
+    /* format 1: a u32 pixel is 0x00RRGGBB; 2: 0x00BBGGRR */
 ```
 
 ### Contracts
 
-* **Claiming.** Exclusive (`STATE` while owned). Only endpoints: bridges,
-  host bridges and the IOMMU are never claimable (`STATE`). Refused (`STATE`)
-  when the machine has no IOMMU, because a claimed device could otherwise
-  DMA anywhere. Claiming moves the function into a new IOMMU domain, masks
-  its MSI-X entries, and enables memory decoding and bus mastering with
-  INTx off.
-* **Config space.** Reads anywhere inside the function's config space (4 KiB
-  with ECAM, 256 bytes otherwise), widths 1/2/4, naturally aligned
-  (`INVAL`). Writes are `PERM` for the standard header from 0x10 (BARs,
-  ROM, interrupt line/pin) and for the MSI and MSI-X capabilities. The
-  command register keeps only I/O, memory, bus master, parity, SERR and
-  INTx-disable; status bits are write-1-to-clear.
-* **Register windows.** Memory BARs of at least a page; uncached, or
-  write-combining for prefetchable BARs (`INVAL` otherwise). A device region
-  as in M6: read/write, no-exec, removed with `SECTION_UNMAP(va)`. The pages
-  holding the MSI-X table and PBA are left unmapped (touching them faults):
-  only the kernel programs interrupt messages.
-* **Interrupts.** `index` is an MSI-X entry (or 0 for MSI). The event needs
-  `SIGNAL`; the device holds a reference to it while bound. Each interrupt
-  sets the event (auto-reset events wake one waiter). Rebinding replaces the
-  old binding. Needs an APIC (`INVAL` otherwise). No INTx.
-* **DMA.** Zeroed, pinned memory (a section, so at most 4 MiB), mapped in
-  the caller read/write and in the device's domain at `iova` (from 256 MiB
-  up, with an unmapped guard page after each buffer), device-writable unless
-  `TWEAK_DMA_DEVICE_READONLY`. At most 16 per device. `DMA_FREE` revokes the
-  device's access (IOTLB invalidated before it returns); the caller's view
-  stays until `SECTION_UNMAP`.
-* **Reset.** Function-level reset when the function supports it; the
-  standard header is restored and bound interrupts reprogrammed.
-* **Release.** The device lives while its handle or a register-window
-  mapping does. On release the kernel masks its interrupts and frees their
-  vectors, stops bus mastering, resets it (FLR when supported), blocks it in
-  the IOMMU, and only then unpins its DMA memory.
+* **Executables.** `PROCESS_SPAWN` loads a static ELF64 for x86-64 from any
+  file: `ET_EXEC` at its link addresses, or a static PIE (`ET_DYN`) relocated
+  to the lowest free 64 KiB-aligned base at or above `0x10000000` using its
+  `R_X86_64_RELATIVE` relocations. It refuses an interpreter, `DT_NEEDED`,
+  PLT or `DT_REL`/`DT_RELR` relocations, `PT_TLS`, other machines or classes
+  (NOTSUP), and W+X, misaligned or page-sharing segments and images over
+  256 MiB (INVAL). Pages get their segment's protection; the region is
+  `VR_IMAGE` like a PE mapping.
+* **Startup.** The child gets a 1 MiB committed stack and one thread at the
+  entry point with System V entry state: RSP ≡ 8 (mod 16) over a null return
+  address, `rdi` = the read-only `TweakStartup`. `argv`/`envp` point at
+  NUL-terminated strings inside the same block. At most 256 arguments and
+  256 environment strings, 60 KiB of strings in total; each block must end
+  with its NUL.
+* **Inherited handles.** `handles[i]` is duplicated into the child with
+  `rights[i]` (0 = the same rights; wider is PERM); 0 leaves slot `i` empty
+  (the child sees 0). By convention slots 0, 1 and 2 are stdin, stdout and
+  stderr. Every handle is validated before the process is created.
+* **Pipes.** 16 KiB ring, 32 pipes. Calls never block; wait on the end
+  (`WAIT_ONE`/`WAIT_MULTIPLE`) and retry. The read end is signaled while
+  data is buffered or no writer is left; the write end while space is free or
+  no reader is left. Closing the last handle to an end wakes the other one.
+* **Keyboard.** One queue of 256 events shared by every input handle, fed by
+  the PS/2 driver (IRQ1). When the queue is full the newest event is
+  dropped.
+* **Display.** One owner at a time. The first `DISPLAY_MAP` takes the
+  framebuffer and stops the kernel console from drawing on it; the owner's
+  death releases it (the console redraws). The mapping is never freed as
+  memory and no `VM_*` call applies to it.
 
+## M9 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M9 appends calls 87–91; 0–86 keep their
+numbers and contracts, except that `FS_OPEN` now accepts flags (0 still means
+read-only, exactly as before). `ABI_INFO(1)` returns 92 and `ABI_INFO(2)`
+adds `FS_WRITE (1<<26)`. `VOLUME_INFO` reports TweakFS volumes with
+`fs_type` `0x7F5` and `TWEAK_VOLUME_READONLY` only when they can't be
+written. The format is specified in [TWEAKFS.md](TWEAKFS.md).
+
+### New errors
+
+| Value | Name | Meaning |
+|---|---|---|
+| -12 | `TWEAK_ERR_EXIST` | The name already exists (exclusive create, mkdir, rename over a directory) |
+| -13 | `TWEAK_ERR_NOSPC` | The volume has no free block or inode |
+| -14 | `TWEAK_ERR_NOTEMPTY` | The directory to remove still has entries |
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 72 | `FS_OPEN` (extended) | volume, path, length, flags: 1 WRITE, 2 CREATE, 4 TRUNCATE, 8 EXCLUSIVE | file handle (READ, QUERY, plus WRITE with WRITE) |
+| 87 | `FS_MKDIR` | volume, path, length | 0; EXIST if the name is taken |
+| 88 | `FS_REMOVE` | volume, path, length | 0; NOTEMPTY for a non-empty directory; STATE while the file is open |
+| 89 | `FS_RENAME` | volume, from, from length, to, to length | 0; a file may replace a file (STATE if that file is open) |
+| 90 | `FILE_SET_SIZE` | file (WRITE), size (≤ 1 TiB) | 0; shrinking frees blocks, growing reads as zeros |
+| 91 | `FS_STAT` | volume, path, length (0 = root), buffer, size (≥ 32) | 0; writes `TweakStat` (works on FAT too) |
+
+```c
+typedef struct { u32 size, type; u64 bytes, mtime, id; } TweakStat;  /* 32 bytes; type 1 file, 2 dir */
+```
+
+### Contracts
+
+* CREATE and TRUNCATE require WRITE; EXCLUSIVE requires CREATE. WRITE on a
+  read-only volume (any FAT volume) is PERM, as are `FS_MKDIR`, `FS_REMOVE`
+  and `FS_RENAME` there.
+* `FILE_WRITE` on a TweakFS file copies the whole span in first (1 MiB per
+  call), then commits it as one transaction: either all of it is durable or
+  none of it is. A bad buffer changes nothing.
+* `FILE_READ`/`FILE_QUERY` always see the current size, including writes
+  made through other handles.
+* A file can't be removed or replaced while any process has it open.
+  Directories can't be moved into themselves.
+* `mtime` comes from the CMOS clock read at boot plus elapsed ticks (0 when
+  no clock was readable).
+
+## M10 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M10 appends calls 92–95 for TweakFS
+snapshots; 0–91 are unchanged. `ABI_INFO(1)` returns 96 and `ABI_INFO(2)`
+adds `FS_SNAPSHOT (1<<27)`. The on-disk side is in
+[TWEAKFS.md](TWEAKFS.md#snapshots-v2).
+
+### Calls
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 92 | `FS_SNAPSHOT_CREATE` | volume, name, length (1..63) | snapshot id (> 0); EXIST for a taken name, NOSPC at 64 snapshots |
+| 93 | `FS_SNAPSHOT_LIST` | volume, index, buffer, size (≥ 104) | 1 and a `TweakSnapshot`, 0 past the end (FAT volumes have none) |
+| 94 | `FS_SNAPSHOT_DELETE` | volume, id | 0; STATE while a rollback to it is scheduled |
+| 95 | `FS_SNAPSHOT_ROLLBACK` | volume, id, flags: 1 AT_BOOT | 0; now: STATE while any file on the volume is open; AT_BOOT: at the next mount, id 0 cancels |
+
+```c
+typedef struct {
+    u32 size, flags;                /* flags: 1 = rollback scheduled for the next boot */
+    u64 id, generation, time, blocks;
+    char name[64];                  /* NUL-terminated */
+} TweakSnapshot;                    /* 104 bytes */
+```
+
+### Contracts
+
+* Create, delete and rollback need a writable TweakFS volume (PERM
+  otherwise) and are each one atomic, durable transaction.
+* Names follow the file-name rules (INVAL otherwise) and are unique
+  ignoring ASCII case. Ids are never reused on a volume.
+* After an immediate rollback the volume's files are those of the snapshot;
+  the snapshot itself remains. The kernel logs
+  `tfs: volume N rolled back to snapshot ID`.
+* A scheduled rollback happens while the kernel mounts the volume, before
+  init starts, and is logged as `vol: N scheduled rollback to snapshot ID:
+  done`.
+
+## M11 additive extension (still ABI 2)
+
+`TWEAK_SYS_ABI` still returns `2`. M11 adds boot trials: call 96 is
+appended, and `FS_SNAPSHOT_ROLLBACK` gains a flag. `ABI_INFO(1)` returns 97
+and `ABI_INFO(2)` adds `BOOT_TRIAL (1<<28)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 95 | `FS_SNAPSHOT_ROLLBACK` (extended) | volume, id, flags: 2 TRIAL, boots (1..8) | 0; TRIAL: unless a boot is confirmed within `boots` boots, the boot after them rolls back to `id`; id 0 ends a trial. AT_BOOT together with TRIAL is INVAL |
+| 96 | `FS_BOOT_CONFIRM` | volume | 1 when a trial was running (it ends, the changes stay), 0 otherwise (also on FAT) |
+
+`TweakSnapshot.flags` gains `TWEAK_SNAPSHOT_TRIAL (2)` for the trial's
+fallback, with the boots it still allows in bits 8–15. The fallback cannot
+be deleted (STATE) while the trial runs.
+
+The kernel logs `vol: N trial boot, fallback snapshot ID, K more boots
+before it falls back` for each counted boot, `vol: N unconfirmed trial,
+rollback to snapshot ID: done` when it falls back, and `tfs: volume N boot
+confirmed, trial ended`. In TweakOS Native the session shell confirms the
+boot once it is running with a keyboard.
+
+## M12 additive extension (still ABI 2)
+
+No new calls. `INPUT_OPEN` accepts device `1` (`TWEAK_INPUT_POINTER`): every
+mouse feeds one pointer queue, as every keyboard (PS/2 or USB) feeds the
+keyboard queue (device `0`). `INPUT_READ` on a pointer handle returns
+16-byte events. `ABI_INFO(2)` adds `POINTER (1<<29)`.
+
+```c
+typedef struct {
+    i32 dx, dy;      /* relative motion in device counts, x right, y down */
+    i16 wheel;       /* steps, positive away from the user */
+    u8 buttons;      /* held after this event: 1 left, 2 right, 4 middle */
+    u8 reserved;
+    u32 time;        /* tick of the newest motion in it */
+} TweakPointerEvent; /* 16 bytes */
+```
+
+Motion with unchanged buttons is merged into the newest unread event, so a
+slow reader gets the total movement and never loses a button change to
+motion. When the queue is full (256 events), new events are dropped, never
+the oldest. Other device numbers are NOENT.
+
+
+## M15 additive extension (still ABI 2)
+
+Call 97 is appended. `ABI_INFO(1)` returns 98 and `ABI_INFO(2)` adds
+`WALL_CLOCK (1<<30)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 97 | `CLOCK_WALL` | — | wall-clock nanoseconds since 1970-01-01 UTC; STATE when no clock was readable at boot |
+
+The value is the RTC reading taken at boot plus elapsed ticks, so it has
+tick resolution (10 ms). It moves forward with the tick and is never set
+from user mode. `TICKS` remains the monotonic clock.
+
+## 0.16.5 additive extension (still ABI 2)
+
+Call 98 is appended. `ABI_INFO(1)` returns 99 and `ABI_INFO(2)` adds
+`INPUT_INFO (1<<31)`.
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 98 | `INPUT_INFO` | `TweakInputInfo*`, size (≥ 32) | 0; INVAL when the size is short |
+
+```c
+typedef struct {
+    u32 size, version;   /* 32, 1 */
+    u32 ps2_present;     /* an i8042 controller answered */
+    u32 ps2_irqs;        /* keyboard interrupts (IRQ 1) taken */
+    u32 ps2_bytes;       /* bytes read from the keyboard port */
+    u32 usb_keyboards, usb_mice;
+    u32 keys;            /* key events queued for programs */
+} TweakInputInfo;
+```
+
+It exists to diagnose a keyboard that does nothing on a real machine.
+`tsh` shows it on its bottom line until the first key arrives. The PS/2
+keyboard port is now also polled on every timer tick, for machines whose
+keyboard interrupt never reaches the legacy PIC.
+
+## 0.16.6 loader extension (still ABI 2)
+
+No new calls. The native executable loader accepts two more things a static
+PIE built with C++ contains:
+
+- **`PT_TLS`**, when its image lies inside a loaded segment, `filesz ≤
+  memsz ≤ 64 MiB`, and its alignment is a power of two no larger than a
+  page. The kernel only validates it. The program's C library builds each
+  thread's TLS block from it (tlibc: x86-64 variant II, FS pointing at the
+  thread control block).
+- **A PLT relocation table whose entries are all `R_X86_64_NONE`.** The
+  linker leaves one behind when it relaxes a call it had already given a PLT
+  slot, such as `__tls_get_addr` in the compiler's prebuilt C++ runtime.
+  `DT_PLTREL` must be `DT_RELA`. A PLT entry of any other type still fails
+  with "dynamic linking", because it needs a dynamic linker.

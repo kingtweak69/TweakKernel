@@ -185,24 +185,15 @@ TWEAKSYS tweak_completion_post, 67
 TWEAKSYS tweak_completion_get, 68
 TWEAKSYS tweak_io_submit, 69
 TWEAKSYS tweak_io_cancel, 70
-TWEAKSYS tweak_fb_acquire, 71
-TWEAKSYS tweak_input_open, 72
-TWEAKSYS tweak_input_read, 73
-TWEAKSYS tweak_term_create, 74
-TWEAKSYS tweak_term_read, 75
-TWEAKSYS tweak_term_write, 76
-TWEAKSYS tweak_term_control, 77
-TWEAKSYS tweak_term_query, 78
-TWEAKSYS tweak_spawn_ex, 79
-TWEAKSYS tweak_inherit_ex, 80
-TWEAKSYS tweak_device_list, 81
-TWEAKSYS tweak_device_claim, 82
-TWEAKSYS tweak_device_config, 83
-TWEAKSYS tweak_device_map_region, 84
-TWEAKSYS tweak_device_irq, 85
-TWEAKSYS tweak_dma_alloc, 86
-TWEAKSYS tweak_dma_free, 87
-TWEAKSYS tweak_device_reset, 88
+/* M7 */
+TWEAKSYS tweak_volume_info, 71
+TWEAKSYS tweak_fs_open, 72
+TWEAKSYS tweak_fs_readdir, 73
+TWEAKSYS tweak_image_create, 74
+TWEAKSYS tweak_image_query, 75
+TWEAKSYS tweak_image_map, 76
+TWEAKSYS tweak_image_unmap, 77
+TWEAKSYS tweak_process_create_image, 78
 
 .global tweak_thread_exit
 tweak_thread_exit:

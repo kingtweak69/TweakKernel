@@ -110,6 +110,20 @@ typedef struct {
     void *VendorTable;
 } EFI_CONFIGURATION_TABLE;
 
+typedef EFI_STATUS(EFIAPI *EFI_GET_VARIABLE)(CHAR16 *Name, EFI_GUID *Vendor, UINT32 *Attributes, UINTN *DataSize,
+                                            void *Data);
+/* The runtime services table, up to GetVariable. */
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    void *GetTime;
+    void *SetTime;
+    void *GetWakeupTime;
+    void *SetWakeupTime;
+    void *SetVirtualAddressMap;
+    void *ConvertPointer;
+    EFI_GET_VARIABLE GetVariable;
+} EFI_RUNTIME_SERVICES;
+
 struct EFI_SYSTEM_TABLE {
     EFI_TABLE_HEADER Hdr;
     CHAR16 *FirmwareVendor;
@@ -120,7 +134,7 @@ struct EFI_SYSTEM_TABLE {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void *RuntimeServices;
+    EFI_RUNTIME_SERVICES *RuntimeServices;
     EFI_BOOT_SERVICES *BootServices;
     UINTN NumberOfTableEntries;
     EFI_CONFIGURATION_TABLE *ConfigurationTable;

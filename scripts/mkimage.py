@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Build a GPT disk that boots TweakKernel from UEFI and from a legacy BIOS.
-
-UEFI: the ESP holds EFI/BOOT/BOOTX64.EFI and EFI/TWEAK/KERNEL.ELF.
-BIOS: the protective MBR's boot code is TweakBoot stage 1, and a BIOS boot
-partition (GUID 21686148-6449-6E6F-744E-656564454649) holds stage 2 in
-its first 64 sectors followed by the raw kernel ELF. The disk locations
-are patched into both stages here.
-
-usage: mkimage.py BOOTX64.EFI KERNEL.ELF disk.img [MBR.BIN STAGE2.BIN]
-"""
+"""Build a GPT disk whose ESP contains the TweakKernel UEFI loader and kernel."""
 
 import struct
 import sys
@@ -170,44 +161,20 @@ class Fat16:
         return bytes(self.blob)
 
 
-STAGE2_SECTORS = 64
-
-
-def gpt(fat: bytes, bios: tuple[bytes, bytes, bytes] | None = None) -> bytes:
+def gpt(fat: bytes) -> bytes:
     sector = 512
     part_start = 2048
     part_sectors = len(fat) // sector
-    bios_start = part_start + part_sectors
-    bios_blob = b""
-    if bios is not None:
-        mbr_code, stage2, kernel = bios
-        if len(mbr_code) != 440:
-            raise SystemExit(f"stage 1 must be 440 bytes, got {len(mbr_code)}")
-        if len(stage2) > STAGE2_SECTORS * sector:
-            raise SystemExit(f"stage 2 is {len(stage2)} bytes; at most {STAGE2_SECTORS * sector}")
-        if stage2[4:8] != b"TWK2":
-            raise SystemExit("stage 2 has no TWK2 header")
-        st2 = bytearray(stage2)
-        struct.pack_into("<QI", st2, 8, bios_start + STAGE2_SECTORS, len(kernel))
-        bios_blob = bytes(st2).ljust(STAGE2_SECTORS * sector, b"\0") + kernel
-        bios_blob = bios_blob.ljust((len(bios_blob) + 2047) // 2048 * 2048, b"\0")
-    bios_sectors = len(bios_blob) // sector
-    disk_sectors = bios_start + bios_sectors + 34
+    disk_sectors = part_start + part_sectors + 34
     disk = bytearray(disk_sectors * sector)
     disk[part_start * sector : part_start * sector + len(fat)] = fat
-    disk[bios_start * sector : bios_start * sector + len(bios_blob)] = bios_blob
     esp = guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
     unique = guid("12345678-1234-1234-1234-123456789ABC")
     disk_guid = guid("AABBCCDD-EEFF-0011-2233-445566778899")
     part_end = part_start + part_sectors - 1
     label = "EFI SYSTEM".encode("utf-16le").ljust(72, b"\0")
     entry = struct.pack("<16s16sQQQ72s", esp, unique, part_start, part_end, 0, label)
-    if bios_blob:
-        bios_type = guid("21686148-6449-6E6F-744E-656564454649")
-        bios_unique = guid("12345678-1234-1234-1234-123456789ABD")
-        bios_label = "TWEAKBOOT BIOS".encode("utf-16le").ljust(72, b"\0")
-        entry += struct.pack("<16s16sQQQ72s", bios_type, bios_unique, bios_start, bios_start + bios_sectors - 1, 0, bios_label)
-    entries = entry.ljust(128 * 128, b"\0")
+    entries = entry + b"\0" * (128 * 127)
     ecrc = checksum(entries)
 
     def header(current: int, backup: int, entry_lba: int) -> bytes:
@@ -231,9 +198,6 @@ def gpt(fat: bytes, bios: tuple[bytes, bytes, bytes] | None = None) -> bytes:
     backup_entries = disk_sectors - 33
     backup = header(disk_sectors - 1, 1, backup_entries)
     mbr = bytearray(512)
-    if bios is not None:
-        mbr[0:440] = bios[0]
-        struct.pack_into("<QH", mbr, 0x1A8, bios_start, (len(bios[1]) + sector - 1) // sector)
     mbr[446] = 0x00
     mbr[450] = 0xEE
     mbr[451:454] = b"\xFF\xFF\xFF"
@@ -250,8 +214,8 @@ def gpt(fat: bytes, bios: tuple[bytes, bytes, bytes] | None = None) -> bytes:
 
 
 def main() -> None:
-    if len(sys.argv) not in (4, 6):
-        raise SystemExit("usage: mkimage.py BOOTX64.EFI KERNEL.ELF disk.img [MBR.BIN STAGE2.BIN]")
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: mkimage.py BOOTX64.EFI KERNEL.ELF disk.img")
     boot = Path(sys.argv[1]).read_bytes()
     kernel = Path(sys.argv[2]).read_bytes()
     fat = Fat16(65536)
@@ -260,10 +224,7 @@ def main() -> None:
     fat.mkdir(("EFI", "TWEAK"))
     fat.add_file(("EFI", "BOOT"), "BOOTX64", "EFI", boot)
     fat.add_file(("EFI", "TWEAK"), "KERNEL", "ELF", kernel)
-    bios = None
-    if len(sys.argv) == 6:
-        bios = (Path(sys.argv[4]).read_bytes(), Path(sys.argv[5]).read_bytes(), kernel)
-    Path(sys.argv[3]).write_bytes(gpt(fat.finish(), bios))
+    Path(sys.argv[3]).write_bytes(gpt(fat.finish()))
 
 
 if __name__ == "__main__":

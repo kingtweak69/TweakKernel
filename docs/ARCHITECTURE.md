@@ -26,17 +26,6 @@ link the kernel.
 
 ## Boot path
 
-Two loaders produce the same `TweakHandoff`: the UEFI application below,
-and the legacy BIOS loader in `boot/bios` (stage 1 in the protective MBR,
-stage 2 in a GPT BIOS boot partition; see the README's Firmware section).
-The BIOS loader fills `mem[]` from E820 (`efi_type` 0), takes the
-framebuffer from VESA (32 bpp, `TWEAK_FB_BGR` for the usual red-at-bit-16
-layout), scans for the RSDP, and reports the firmware vendor as
-`PC BIOS (legacy boot)`. Its page tables and handoff live between 1 and
-2 MiB, below the kernel's load address, and are reserved like the UEFI
-loader's.
-
-
 `BOOTX64.EFI` is an EFI application (PE32+ subsystem 10). It is produced by
 linking a position-independent ELF (`-shared -Bsymbolic`) with
 `linker/elf_x86_64_efi.lds`, then `scripts/elf2efi.sh` converts it with
@@ -730,3 +719,425 @@ kernel only after `m4-parent` exits 0 and no process, thread, event,
 semaphore, section or port remains, section frames are zero, every process
 freed exactly the pages it held, and free pages plus heap pages equal their
 value before M4 (the heap may grow; it never shrinks).
+
+## M7: storage and Windows images
+
+Version `0.7.0-m7`. M7 gives the kernel a disk, a filesystem and the ability
+to start a process from a Windows PE32+ executable on that disk. It is
+numbered after the branch (`develop/m7-acceptance`); the SMP work planned as
+M6 above is still planned and M7 does not depend on it. Everything stays
+UP and non-preemptible.
+
+### Layers
+
+```text
+kernel/platform/pc/pci.c   legacy 0xCF8/0xCFC config access, bus scan, BARs
+kernel/drivers/nvme.c      NVMe 1.x controller, polled, read-only -> BlockDev
+kernel/core/part.c         GPT (header + entry CRCs) / MBR / whole-disk scan
+kernel/core/fat.c          FAT12/16/32 read-only, VFAT long names
+kernel/core/volume.c       block-device registry, volume table (mounted at boot)
+kernel/core/io.c           KFile gains a VOLUME backend beside the RAM one
+kernel/core/pe.c           PE32+ parse/validate, layout, base relocation
+kernel/core/image.c        image section from a file (IMAGE_CREATE)
+kernel/core/vm.c           VR_IMAGE regions: private relocated copies
+kernel/core/process.c      proc_create_image: exe (+ loader) + stack + thread
+```
+
+`pe.c`, `part.c` and `fat.c` are pure: they see only a read callback and a
+page callback, so the host suite runs them on byte arrays, corrupted copies
+and fuzzed input with the sanitizers on.
+
+### Device access
+
+The NVMe driver maps BAR0 into a new uncached kernel window
+(`TWEAK_MMIO_BASE`, PML4[258], PCD|PWT, NX). It is populated during boot,
+before the first user PML4 copies the kernel half, so every address space
+sees it. One admin and one I/O queue pair, 16 entries each, completion by
+phase-bit polling with INTx masked; each command moves at most 8 sectors
+through one 4 KiB DMA bounce page (PRP1 only). The device can only reach
+frames the driver allocated for it. The 64-bit BAR may sit above 4 GiB
+(QEMU places it at 0xC0_0000_0000); only DMA buffers must be in the
+physical allocator's range.
+
+A syscall that reads a volume file polls the device inside the syscall with
+interrupts masked, so a slow or hung device stalls the CPU for up to the
+polling budget. That is acceptable for one CPU and boot-time-sized data; the
+fix is interrupt-driven completion (MSI-X), which needs the APIC work.
+
+### Filesystem semantics
+
+Paths are relative to one volume; `\` and `/` both separate; matching is
+ASCII-case-insensitive against the long name or the 8.3 alias, as Windows
+does on FAT. The driver checks every on-disk number before use: cluster
+links must stay inside the volume, a free or bad cluster inside a chain is
+corruption, a chain shorter than its file size is corruption, directories
+are bounded at 65 536 entries, and BPB fields must agree with the partition.
+A cluster loop inside a file is bounded by the file size (it yields wrong
+data, never a hang). Each open file keeps its FAT node and a sequential-read
+cursor, so streaming reads cost one FAT step per cluster.
+
+### Images and processes
+
+`IMAGE_CREATE` reads up to 64 KiB of headers, validates them (`pe.h`), and
+copies headers and each section's file bytes into a fresh image section at
+the image's preferred base. Those frames are never mapped writable and never
+relocated, so the section is a pristine, shareable copy.
+
+`IMAGE_MAP` gives each mapping private frames: it copies the pristine pages,
+applies base relocations if the base differs, then maps each page with its
+section's protection (headers R, gaps unmapped). The region is `VR_IMAGE`:
+its frames are charged to and freed with the process like private memory,
+`VM_PROTECT` works on it (W^X still holds), and only `IMAGE_UNMAP` removes
+it. There is no copy-on-write, so two processes running the same exe each
+pay for every page; that is the main memory cost of this design and the
+first optimisation once CoW exists.
+
+`PROCESS_CREATE_IMAGE` builds an empty address space (`proc_alloc`), maps the
+exe and an optional loader image, commits the stack, and starts one thread
+with Windows x64 entry conventions. With a loader the thread starts in the
+loader with the exe base in `rcx`. This is where TweakWin's ntdll plugs in:
+the kernel provides the process, the mapped images and the entry state; the
+loader builds the PEB/TEB, resolves imports, runs TLS callbacks and DllMain,
+and calls the entry point. `user/pe/tkldr.dll` is a 100-line stand-in that
+binds three KERNEL32 functions to prove the path.
+
+### What M7 does not do
+
+No writes to any disk; no exFAT/NTFS; no AHCI/USB storage (the boot disk is
+still read only by firmware); no demand paging (an image is read completely
+at IMAGE_CREATE and copied completely at IMAGE_MAP); no copy-on-write or
+shared image pages; no per-file access control; no 32-bit (WoW64) images;
+no import, TLS, SEH or .NET processing in the kernel; NVMe polled with a
+queue depth of one.
+
+## M8: TweakOS Native bring-up
+
+Version `0.8.0-m8`. M8 is the first time TweakOS userland runs on
+TweakKernel: after the boot checks the kernel starts a native `init`, which
+starts a session shell on the framebuffer with the keyboard. It adds four
+kernel facilities and a Rust userland in `native/`.
+
+### Kernel
+
+```text
+kernel/core/elfexe.c        static ELF64 executables (ET_EXEC, static PIE)
+kernel/core/process.c       proc_create_elf, startup block (args, env, handles)
+kernel/core/pipe.c          pipes with two waitable ends
+kernel/core/input.c         keyboard event queue (HID usages)
+kernel/platform/pc/ps2.c    i8042 keyboard on IRQ1 (+ ps2_set1.c decoder)
+kernel/core/display.c       framebuffer ownership (VR_DEVICE mapping)
+kernel/core/native.c        starts TweakOS/System/init after the checks
+```
+
+Native programs and PE images share one mapping path
+(`vm_place_image` + `vm_install_image`): choose a 64 KiB-aligned base, fill
+private frames, relocate, then map each page with its own protection as one
+`VR_IMAGE` region. The kernel never interprets dynamic linking: a native
+executable is one static image, as rustc's `x86_64-unknown-none` produces.
+
+Handles are how a process gets anything: a child receives only what its
+parent passes in `TweakSpawn.handles` (stdin/stdout/stderr by convention),
+never an ambient console. The keyboard and display are the exceptions for
+now: any process may open them, and the display has a single owner. That
+is acceptable while init and the session are the only programs that use
+them; a session-scoped capability for both is the next step once there is
+more than one session.
+
+The kernel console yields the framebuffer to its owner and keeps logging to
+serial. The UEFI GOP byte-order naming was wrong in `fbcon.c` (RGB means red
+in the low byte); M8 fixes both the console and the user-visible format.
+
+### Userland (`native/`)
+
+A Cargo workspace for `x86_64-unknown-none`, pinned to Rust 1.95.0:
+
+- **`tweak-rt`**: the native runtime. Entry (`entry!`), a heap over one
+  1 GiB reservation committed in 1 MiB steps, raw syscalls, errors, owned
+  handles, waits, files and directories, `Command`/`Child` for native
+  programs, `Image` for Windows executables, pipes, stdout/stderr through
+  inherited handles (falling back to the serial log), the keyboard with a US
+  layout, and the framebuffer. It is TweakKernel's own ABI, not POSIX.
+- **`init`**: lists volumes, runs a spawn/pipe/exit-code self-test with
+  `hello`, then starts `tsh` and restarts it (three attempts).
+- **`tsh`**: the bring-up session. A 160×50 text console (8×16 cells from
+  the kernel's public-domain 8×8 font), line editing, quoting, and commands
+  for volumes, directories, files and running native or Windows programs.
+  Every console line is mirrored to serial as `tsh| ...` for headless tests.
+- **`hello`**: prints its arguments and environment; exits with argc.
+
+`make` builds the workspace and places the binaries in the FAT32 volume at
+`TweakOS/System/` (with `tkldr.dll` for Windows programs with imports).
+
+### Gaps that remain before TweakOS Native is usable
+
+The root is still the FAT32 volume and read-only; the chosen native root
+filesystem, TweakFS, is the next milestone (with writes, so packages and
+settings can persist). After that: TweakShell's portable crates behind a
+TweakKernel backend in place of `tsh`'s console; a TweakPkg core on
+`tweak-rt`; per-session capabilities for the keyboard and display; a USB
+keyboard (xHCI) for real hardware; and SMP.
+
+## M9: TweakFS, the native root
+
+Version `0.9.0-m9`. TweakOS Native now boots from its own filesystem and
+can write to it.
+
+```text
+kernel/core/tfs.c          TweakFS v1 (copy-on-write, atomic commits, fsck)
+kernel/core/volume.c       FAT and TweakFS volumes; TweakFS found by GPT type
+kernel/core/io.c           KFile FILE_TFS backend: read, write, resize
+kernel/drivers/nvme.c      + Write and Flush commands, write-protect detection
+kernel/platform/pc/rtc.c   CMOS clock -> kernel/core/clock.c wall time
+scripts/tweakfs.py         mkfs / check / ls / cat, an independent implementation
+```
+
+The design and the on-disk format are in [TWEAKFS.md](TWEAKFS.md). The main
+choices were copy-on-write over journaling, so snapshots (TweakOS's rollback)
+can be added without a format change, and one transaction per call, so every
+call is atomic and durable when it returns. The price is write
+amplification: a small write rewrites the data block, its pointer blocks, the
+inode-table blocks above it and a bitmap block, then the superblock, with two
+flushes. That is fine for system files and settings and slow for bulk
+writes; batching several calls into one commit is the next performance step.
+
+`init` and `tsh` read the root volume from `TWEAKOS_ROOT` (set by the
+kernel), and paths without a volume prefix resolve there. The native root
+holds `TweakOS/System` (programs), `TweakOS/Config` and `Users`. The Windows
+test fixtures stay on the FAT32 volume.
+
+## M10: TweakFS snapshots and rollback
+
+Version `0.10.0-m10`. TweakFS becomes version 2: whole-volume snapshots
+that can be rolled back to immediately or at the next boot. This is the
+mechanism TweakOS's update safety rests on: take a snapshot before a
+change, and if the system doesn't come back, the next boot undoes it before
+anything runs.
+
+The design follows from the M9 format. Every committed tree is already
+immutable, so a snapshot only has to keep one tree's blocks from being
+freed. Rather than reference counts or per-block birth times, TweakFS keeps
+one held map (a bitmap of blocks any snapshot can reach). Freeing checks it.
+Snapshot deletion, the only operation that has to work out what became
+unreferenced, walks the live tree and the remaining snapshots in memory.
+That is O(used blocks) per delete. It is simple to verify, and fsck checks
+the same invariant from scratch.
+
+```text
+kernel/core/tfs.c          v2: held map, snapshot table, create/list/delete/rollback/schedule, fsck of every snapshot
+kernel/core/volume.c       scheduled rollback applied (and logged) at mount
+kernel/core/syscall.c      FS_SNAPSHOT_CREATE/LIST/DELETE/ROLLBACK (92-95)
+native/tweak-rt/src/fs.rs  snapshots(), create_snapshot(), delete_snapshot(), rollback(), rollback_at_boot()
+native/tsh                 snap [N:] [list | create | delete | rollback [--boot] | cancel]
+scripts/tweakfs.py         v2 check, snaps, ls/cat --snap
+scripts/qemu.sh            two boots of the same disk
+```
+
+The free list of a transaction is now hashed, since rollback and delete
+release many blocks in one transaction.
+
+## M11: boot trials
+
+Version `0.11.0-m11`. Snapshots become automatic recovery: before a risky
+change, userland names a fallback snapshot and the number of boots the
+change may take to prove itself. The kernel counts every boot while
+mounting, before anything runs. A boot that hangs, panics or loses power
+counts the same as one that fails cleanly. If no boot confirms in time, the
+next mount rolls back. Confirming is the session's job: `tsh` confirms once
+it is up with a keyboard, since a usable session is what "the boot worked"
+means for TweakOS Native today. A package manager would arm a trial right
+after installing, so a bad update undoes itself without the user doing
+anything.
+
+The trial lives in two superblock fields (fallback id, boots left). It needs
+no new structures, and every change to it is an ordinary atomic commit.
+
+## M12: USB keyboards and mice
+
+Version `0.12.0-m12`. Most PCs have no PS/2 port, and games need a mouse.
+TweakKernel now drives the xHCI USB controller and supports keyboards and
+mice in boot protocol on its root ports.
+
+```text
+kernel/drivers/xhci.c     controller handoff, reset, rings, port reset, slots, control and interrupt transfers
+kernel/core/hid.c         configuration descriptor parsing, keyboard/mouse boot reports -> input events
+kernel/core/input.c       + the pointer queue (INPUT_OPEN 1)
+kernel/platform/pc/pci.c  + pci_map_bar: one MMIO window allocator for all drivers
+kernel/core/timer.c       + a tick hook (the xHCI event ring is drained every 10 ms)
+```
+
+The driver is polled like the NVMe one: commands run synchronously at boot,
+and afterwards the timer tick drains the event ring, hands each report to
+the HID decoder and queues the transfer again. That keeps it independent of
+interrupt routing (no MSI or IOAPIC yet) at the cost of up to 10 ms of
+input latency. The HID decoder is pure code, so it is tested on the host
+with real and hostile descriptors; the controller logic is tested in QEMU.
+
+Not yet (after M13): report-protocol HID (gaming mice with more buttons,
+absolute tablets, gamepads), USB 3 hubs, interrupts, and USB storage.
+
+## M13: USB hubs and hot-plug
+
+Version `0.13.0-m13`. On real PCs keyboards are often behind a hub, and
+people plug things in after boot. The xHCI driver now does both.
+
+All device work after the controller reset runs from the timer tick, which
+must never wait, so it is organised as **jobs**: "root port N changed" (from
+port status change events) and "port P of hub H changed" (from the hub's
+status-change endpoint). One job runs at a time. Each is a small coroutine:
+it submits a command or control transfer, records where it stopped, and
+resumes when the event ring delivers the completion. Every wait has a 2 s
+deadline. Both job kinds end in the same enumeration, which also handles
+route strings, transaction translators (low and full speed behind a high-speed
+hub) and hub slot contexts. A disconnect releases a keyboard's held keys,
+then disables the slots of the device and everything behind it, leaves
+first, and returns their pages. Boot-time devices go through the same path:
+`xhci_init` queues a job per root port and `xhci_settle` waits for the queue
+to drain before init starts. A control endpoint halted by a refused
+optional request is reset and moved past it.
+
+## M14: a terminal-hosted session
+
+Version `0.14.0-m14`. For TweakShell to run on TweakKernel, the session
+shell has to work inside a terminal instead of owning the screen:
+
+- `tsh --stdio` reads bytes from its inherited stdin pipe and writes UTF-8
+  text with ANSI sequences (true colour, backspace, clear) to its stdout
+  pipe. There is no terminal driver, so line editing and echo stay in tsh:
+  Enter is CR or CRLF, DEL/BS erase, 0x03 interrupts the running program
+  (bytes typed while it runs are kept), 0x04 on an empty line ends the
+  session, escape sequences are skipped. Its log mirror is tagged
+  `tsh-stdio|`.
+- init starts the program named in `TweakOS/Config/session` (first line:
+  a program in the system directory or a path, then arguments) instead of
+  `tsh`, and its self-test runs `tsh --stdio` over pipes.
+
+
+## M15: wall-clock time
+
+Version `0.15.0-m15`. The kernel already read the RTC at boot for TweakFS
+timestamps (`clock_now`, in seconds). M15 makes that reading available to
+programs, in nanoseconds, through `CLOCK_WALL` (97). C libraries on TweakOS
+Native (TweakWin's tlibc) need it for `CLOCK_REALTIME` and `time()`, and
+Windows programs need it for `GetSystemTime`. tweak-rt has
+`time::wall_ns()` and `time::utc()`. tsh has `date`, and init logs the time
+at start.
+
+M15 also raises the thread limits, which were sized for the first
+milestones and are too small for a C library's threads or a Windows
+program's: 64 threads per process (`PROC_THREAD_MAX`, was 16) and 128 in
+the system (`THREAD_CAP`, was 32). The scheduler's table check
+(`sched_check`) now takes up to `SCHED_SLOTS_MAX` (256) slots, and a static
+assertion keeps `THREAD_CAP` within it.
+
+## M16: TweakOS on a USB stick
+
+Version `0.16.0-m16`. TweakOS Native can run from a USB stick on a PC that
+has other systems on its own drives. Nothing is installed and those drives
+are only read.
+
+- **USB mass storage** (`kernel/drivers/xhci.c`, `kernel/core/usbstor.c`):
+  - **Enumeration.** The xHCI enumeration job recognises a Bulk-Only
+    Transport interface (class 8, SCSI transparent, protocol 0x50) and
+    configures its bulk IN and OUT endpoints, including the SuperSpeed burst
+    size.
+  - **Setup.** At boot, `xhci_storage_start` sends INQUIRY, TEST UNIT READY
+    and READ CAPACITY(10), or (16) for large disks, and registers each
+    512-byte-sector disk as a block device (`usb0`, …).
+  - **Commands.** Reads and writes are READ/WRITE(10) (or (16)), up to
+    64 KiB per command, through a bounce buffer of 16 pages that become one
+    chained TD. Flush is SYNCHRONIZE CACHE; a stick that refuses it has no
+    cache to flush.
+  - **Errors.** A stalled endpoint is reset in the controller, its dequeue
+    pointer is moved past the failed TD, and the halt is cleared in the
+    device. Transport errors get a Bulk-Only reset. NOT READY and UNIT
+    ATTENTION are retried after REQUEST SENSE.
+  - **Waiting.** Block I/O runs synchronously in the caller's context with
+    interrupts off and drains the event ring itself, so the timer's
+    `xhci_poll` never competes for events. Other devices' events pass
+    through as usual.
+- **Boot order:** USB is brought up before the volume scan, and NVMe disks
+  are scanned first. The machine's own volumes keep their numbers whatever
+  is plugged in; the stick's come after. `native_boot` prefers TweakFS
+  volumes, so init starts from the stick's root.
+- **The stick image** (`make usb` → `build/tweakos-usb.img`,
+  `scripts/mkusb.py`): GPT with the EFI system partition (loader, kernel) and
+  a 192 MiB TweakFS root holding `init`, `tsh`, `hello` and a Windows test
+  program.
+- **Not handled yet:**
+  - USB Attached SCSI (UAS-only enclosures);
+  - sectors other than 512 bytes;
+  - disks plugged in after boot (configured, not mounted);
+  - more than two USB disks.
+
+  A stick pulled out while mounted fails its I/O, and TweakFS then goes
+  read-only.
+
+### First boot on a real laptop
+
+The first real-hardware boot (an AMD laptop) stopped right after the
+loader's "exiting boot services": the kernel never drew anything. These
+were the causes, all things QEMU hides:
+
+- **The framebuffer was at 504 GiB.** The kernel used the framebuffer only
+  below 4 GiB, and later reached it through the HHDM, which also covers
+  4 GiB. The early console now uses it wherever the loader identity-mapped
+  it. Right after the kernel's page tables are set up, the framebuffer is
+  mapped into its own kernel window (`TWEAK_FBWIN_BASE`, PML4[259]) and
+  drawn through that.
+- **The kernel's first instruction waited for COM1 forever.** Laptops have
+  no serial port, and an absent port can read "never ready". The wait in
+  `boot.S` is now bounded (and skipped when the port reads all ones). The
+  loader and the kernel's UART driver detect the port once (scratch
+  register) and leave it alone if it is absent, instead of spending 100,000
+  reads on every character.
+- **The loader could allocate above 4 GiB.** Its page tables, handoff and
+  memory map are now allocated below 4 GiB (`AllocateMaxAddress`), where
+  the kernel can reach them.
+- **The loader was stale.** Its objects did not depend on any header, so
+  it kept announcing an old version (and would have kept an old handoff
+  layout). It now rebuilds when the headers change.
+- **Consoles read video memory.** Both the kernel console and `tsh`
+  scrolled by copying the framebuffer onto itself, and reads from video
+  memory are very slow on real hardware. Both now keep the text themselves
+  and scroll by half a screen, redrawing from that copy with writes only.
+  On wide screens they draw larger glyphs (the kernel ×2 from 1600 pixels
+  and ×3 from 2400; `tsh` ×2 from 2400).
+
+- **SYSRET on AMD.** STAR[63:48] held 0x28 (RPL 0). Intel ORs RPL 3 into
+  the SS and CS that SYSRET loads, but AMD loads STAR + 8 and STAR + 16 as
+  computed. So on the AMD laptop, user mode ran with SS = 0x30 after every
+  system call. The first timer interrupt then saved that selector, and the
+  `iretq` back to the process faulted: `#GP(0x30)` in `isr_common`, right
+  after the first system calls. STAR now holds 0x2B. QEMU behaves like
+  Intel and could not show this.
+
+A QEMU check for the console, serial and allocation fixes: 2560×1600, no serial port at all
+(`-serial none`), the TweakOS stick and a foreign NVMe drive. It boots to
+the session and the drive is unchanged.
+
+### Booting through Ventoy (0.16.3)
+
+Ventoy boots an image file on its own exFAT/NTFS partition, and the
+firmware-level disk it emulates is gone once the kernel runs. To keep the
+TweakFS root reachable:
+
+- **Loader** (`probe_ventoy`): reads Ventoy's `VentoyOsParam` UEFI variable
+  (normal mode). The loader checks its GUID and checksum and copies the
+  image location data (runs of image sectors and where they lie on the
+  Ventoy disk) into the handoff (`TweakHandoff.vtoy`, boot protocol v2). In
+  memdisk mode it reads `VentoyRamDisk` (address and size of the in-memory
+  copy) and reserves that range.
+- **Kernel** (`kernel/core/vtoydev.c`): after the USB disks are registered
+  and before the volume scan, it finds the Ventoy disk (Ventoy's GUID at
+  0x180 of sector 0) and registers `vtoy0`. That device maps each image
+  sector through the run list and coalesces contiguous runs into single
+  reads and writes. In memdisk mode it maps the copy into its own kernel
+  window (`TWEAK_RAMDISK_BASE`, PML4[260]) and registers `vtoyram`.
+- **Parsing** (`kernel/core/ventoy.c`): shared by the loader and the kernel,
+  with host tests in M8.
+
+Found along the way: a USB stick that answers its first command with UNIT
+ATTENTION, which is normal, used to hang the storage setup. The retry
+waited for timer ticks with interrupts off. It now spins a bounded time
+instead.
+

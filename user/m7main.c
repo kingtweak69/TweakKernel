@@ -1,284 +1,261 @@
-/* M7 acceptance: a user-space NVMe driver on a device handle.
- *
- * Claims the NVMe controller, maps its registers, brings it up with admin
- * queues in IOMMU-mapped DMA memory, takes completions through MSI-X
- * interrupts bound to events, reads two known sectors, and proves that the
- * IOMMU confines the device: DMA into a freed buffer, into a never-mapped
- * address, and into a buffer the device may only read all fail (and the
- * kernel logs the faults). Exit releases the device. */
 #include "m7lib.h"
 
-/* Which disk the NVMe test may use. QEMU (the default): the scratch disk
- * scripts/qemu.sh builds, serial "tweak0001", 16 MiB, data at LBA 0.
- * Real hardware (make hw): TWEAK_NVME_SERIAL pins one physical drive and
- * TWEAK_NVME_BASE is the first LBA of a scratch file holding the same
- * pattern (scripts/nvme-scratch.sh). Every read and write is BASE + offset
- * inside that file, and nothing is written unless the pattern is found
- * at BASE first. */
-#ifndef TWEAK_NVME_SERIAL
-#define TWEAK_NVME_SERIAL "tweak0001"
-#endif
-#ifndef TWEAK_NVME_BASE
-#define TWEAK_NVME_BASE 0UL
-#endif
-#define NB ((unsigned long)(TWEAK_NVME_BASE))
-/* Block numbers go in one 32-bit command word here; refuse anything larger. */
-#define LBA(x) ((unsigned int)(NB + (x)))
+/* M7 ring-3 acceptance workload. Spawned by the kernel after M5_OK when an
+ * NVMe data disk is attached. It reads files through NVMe -> GPT -> FAT,
+ * then loads real PE32+ executables built by clang/lld-link from that disk
+ * and runs them as processes. One ordered marker per area; the kernel
+ * prints M7_OK only after this process exits 0 and every object is gone. */
 
-#define REG_CAP 0x00
-#define REG_VS 0x08
-#define REG_CC 0x14
-#define REG_CSTS 0x1C
-#define REG_AQA 0x24
-#define REG_ASQ 0x28
-#define REG_ACQ 0x30
+#define GAMES "Games/Tweak Test/"
 
-#define QDEPTH 16u
+static const char k_readme[] =
+    "TweakKernel M7 data volume. This file is read from NVMe through GPT and FAT32.\n";
+#define BIG_SIZE (300ul * 1024 + 123)
 
-static volatile unsigned char *g_regs;
-static unsigned long g_dstrd;
-static unsigned long g_timeout_ticks;
+static unsigned char g_buf[64 * 1024];
 
-typedef struct {
-    volatile unsigned int *sq; /* 16 dwords per entry */
-    volatile unsigned int *cq; /* 4 dwords per entry */
-    unsigned long sq_iova, cq_iova;
-    unsigned int qid, tail, head, phase, cid;
-    long event;
-} Queue;
-
-static unsigned int r32(unsigned long off) { return *(volatile unsigned int *)(g_regs + off); }
-static void w32(unsigned long off, unsigned int v) { *(volatile unsigned int *)(g_regs + off) = v; }
-static unsigned long r64(unsigned long off) { return (unsigned long)r32(off) | ((unsigned long)r32(off + 4) << 32); }
-static void w64(unsigned long off, unsigned long v) {
-    w32(off, (unsigned int)v);
-    w32(off + 4, (unsigned int)(v >> 32));
+static long open0(const char *path) {
+    return tweak_fs_open(0, path, m4_len(path), 0);
 }
 
-static void zero(volatile void *p, unsigned long n) {
-    volatile unsigned char *b = p;
-    for (unsigned long i = 0; i < n; i++) b[i] = 0;
+static void test_volumes(void) {
+    CHECK(tweak_abi_info(0) == 2);
+    CHECK(tweak_abi_info(1) >= 79); /* later milestones append calls */
+    long feat = tweak_abi_info(2);
+    CHECK((feat & TWEAK_FEATURE_STORAGE) && (feat & TWEAK_FEATURE_PE_IMAGE));
+    TweakVolumeInfo v;
+    CHECK(tweak_volume_info(0, &v, sizeof(v)) == 0 && v.size == sizeof(v) && v.fs_type == 32 &&
+          m7_streq(v.label, "TWEAKGAMES") && v.partition == 1 && v.cluster_bytes == 512);
+    CHECK(tweak_volume_info(1, &v, sizeof(v)) == 0 && v.fs_type == 16 && m7_streq(v.label, "TWEAKDATA2") &&
+          v.partition == 2);
+    /* 2 is the TweakFS root (M9); 3 is the boot stick's EFI partition, read
+     * over USB mass storage (M16); there is no fifth. */
+    CHECK(tweak_volume_info(3, &v, sizeof(v)) == 0 && v.fs_type == 16 && m7_streq(v.label, "TWEAKKERNEL") &&
+          v.partition == 1);
+    CHECK(tweak_volume_info(4, &v, sizeof(v)) == -TWEAK_ERR_NOENT);
+    CHECK(tweak_volume_info(0, &v, 16) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_volume_info(0, (TweakVolumeInfo *)0x10, sizeof(v)) == -TWEAK_ERR_FAULT);
+    say("m7: volumes\n");
 }
 
-static int wait_ready(int want) {
-    for (unsigned long t = 0; t <= g_timeout_ticks; t++) {
-        if ((int)(r32(REG_CSTS) & 1) == want) return 0;
-        tweak_sleep(1);
+static void test_files(void) {
+    long f = open0(GAMES "Data/readme.txt");
+    CHECK(f > 0);
+    TweakFileInfo info;
+    CHECK(tweak_file_query(f, &info) == 0 && info.size == sizeof(k_readme) - 1);
+    char buf[128];
+    CHECK(tweak_file_read(f, buf, sizeof(buf), 0) == (long)(sizeof(k_readme) - 1));
+    CHECK(m7_memeq(buf, k_readme, sizeof(k_readme) - 1));
+    CHECK(tweak_file_read(f, buf, 5, 10) == 5 && m7_memeq(buf, k_readme + 10, 5));
+    CHECK(tweak_file_read(f, buf, 5, info.size) == 0);
+    CHECK(tweak_file_write(f, buf, 1, 0) == -TWEAK_ERR_PERM); /* read-only handle */
+    CHECK(tweak_file_read(f, (void *)0x10, 5, 0) == -TWEAK_ERR_FAULT);
+    CHECK(tweak_close(f) == 0);
+
+    /* Windows path semantics: either separator, any case, 8.3 aliases. */
+    f = tweak_fs_open(0, "\\games\\TWEAK TEST\\data\\README.TXT", 33, 0);
+    CHECK(f > 0 && tweak_file_read(f, buf, 6, 0) == 6 && m7_memeq(buf, "TweakK", 6));
+    CHECK(tweak_close(f) == 0);
+    f = open0("short.txt");
+    CHECK(f > 0 && tweak_file_read(f, buf, sizeof(buf), 0) == 9 && m7_memeq(buf, "8.3 only\n", 9));
+    CHECK(tweak_close(f) == 0);
+    f = open0("GAMES/TWEAKT~1/DATA/README.TXT"); /* the generated short name */
+    CHECK(f > 0 && tweak_close(f) == 0);
+    f = open0(GAMES "Data/\xc3\x9cn\xc3\xaf" "c\xc3\xb8" "d\xc3\xa9 \xc3\xb1" "ame.txt"); /* UTF-8 LFN */
+    CHECK(f > 0 && tweak_file_read(f, buf, sizeof(buf), 0) == 10 && m7_memeq(buf, "utf-8 lfn\n", 10));
+    CHECK(tweak_close(f) == 0);
+
+    CHECK(open0(GAMES "Data/missing.txt") == -TWEAK_ERR_NOENT);
+    CHECK(open0("Nope/readme.txt") == -TWEAK_ERR_NOENT);
+    CHECK(open0(GAMES "Data") == -TWEAK_ERR_INVAL);                 /* a directory */
+    CHECK(open0(GAMES "Data/readme.txt/x") == -TWEAK_ERR_INVAL);    /* a file used as a directory */
+    CHECK(tweak_fs_open(0, "", 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_fs_open(0, "a\0b", 3, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_fs_open(0, "readme.txt", 10, 0x10) == -TWEAK_ERR_INVAL); /* flags */
+    CHECK(tweak_fs_open(0, "SHORT.TXT", 9, 1) == -TWEAK_ERR_PERM);      /* M9: write on read-only FAT */
+    CHECK(tweak_fs_open(9, "readme.txt", 10, 0) == -TWEAK_ERR_NOENT); /* no volume 9 */
+    CHECK(tweak_fs_open(0, (const char *)0x10, 10, 0) == -TWEAK_ERR_FAULT);
+
+    f = tweak_fs_open(1, "HELLO.TXT", 9, 0);
+    CHECK(f > 0 && tweak_file_read(f, buf, sizeof(buf), 0) == 17 && m7_memeq(buf, "hello from FAT16\n", 17));
+    CHECK(tweak_close(f) == 0);
+    say("m7: files\n");
+}
+
+static unsigned char big_at(unsigned long i) {
+    return (unsigned char)((i * 7 + (i >> 9)) & 0xFF);
+}
+
+static void test_fragmented(void) {
+    long f = open0(GAMES "Data/big.bin");
+    CHECK(f > 0);
+    TweakFileInfo info;
+    CHECK(tweak_file_query(f, &info) == 0 && info.size == BIG_SIZE);
+    /* Large sequential reads across many fragmented clusters. */
+    unsigned long off = 0;
+    while (off < BIG_SIZE) {
+        long got = tweak_file_read(f, g_buf, sizeof(g_buf), off);
+        CHECK(got > 0);
+        for (long i = 0; i < got; i++) CHECK(g_buf[i] == big_at(off + (unsigned long)i));
+        off += (unsigned long)got;
     }
-    return -1;
+    CHECK(off == BIG_SIZE && tweak_file_read(f, g_buf, 1, off) == 0);
+    /* Odd-sized reads, then a backwards seek (the cursor must restart). */
+    long got = tweak_file_read(f, g_buf, 777, 200001);
+    CHECK(got == 777);
+    for (long i = 0; i < got; i++) CHECK(g_buf[i] == big_at(200001 + (unsigned long)i));
+    got = tweak_file_read(f, g_buf, 1000, 3);
+    CHECK(got == 1000);
+    for (long i = 0; i < got; i++) CHECK(g_buf[i] == big_at(3 + (unsigned long)i));
+    CHECK(tweak_close(f) == 0);
+    say("m7: fragmented read\n");
 }
 
-/* Submits one command; returns its 15-bit status (0 = success), or -1 on
- * timeout. Completions arrive by MSI-X: wait on the queue's event and look
- * at the phase bit (the interrupt only says "look"). */
-static long submit(Queue *q, unsigned int opcode, unsigned int nsid, unsigned long prp1, unsigned int cdw10,
-                   unsigned int cdw11, unsigned int cdw12, unsigned int *result) {
-    volatile unsigned int *e = q->sq + q->tail * 16;
-    zero(e, 64);
-    unsigned int cid = ++q->cid & 0xFFFF;
-    e[0] = opcode | (cid << 16);
-    e[1] = nsid;
-    e[6] = (unsigned int)prp1;
-    e[7] = (unsigned int)(prp1 >> 32);
-    e[10] = cdw10;
-    e[11] = cdw11;
-    e[12] = cdw12;
-    q->tail = (q->tail + 1) % QDEPTH;
-    __asm__ volatile("sfence" ::: "memory");
-    w32(0x1000 + (2 * q->qid) * (4UL << g_dstrd), q->tail);
-    for (int tries = 0; tries < 40; tries++) {
-        volatile unsigned int *c = q->cq + q->head * 4;
-        if (((c[3] >> 16) & 1) == q->phase) {
-            unsigned int status = (c[3] >> 17) & 0x7FFF;
-            unsigned int got = c[3] & 0xFFFF;
-            if (result) *result = c[0];
-            q->head = (q->head + 1) % QDEPTH;
-            if (q->head == 0) q->phase ^= 1;
-            w32(0x1000 + (2 * q->qid + 1) * (4UL << g_dstrd), q->head);
-            if (got != cid) return -2;
-            return status;
-        }
-        tweak_wait_one(q->event, 10);
+static void test_directories(void) {
+    static const char *const want[] = {".", "..", "readme.txt", "big.bin", "filler.bin",
+                                       "\xc3\x9cn\xc3\xaf" "c\xc3\xb8" "d\xc3\xa9 \xc3\xb1" "ame.txt"};
+    TweakDirEntry e;
+    const char *dir = GAMES "Data";
+    unsigned long n = 0;
+    for (;; n++) {
+        long r = tweak_fs_readdir(0, dir, m4_len(dir), n, &e, sizeof(e));
+        CHECK(r == 0 || r == 1);
+        if (r == 0) break;
+        CHECK(n < sizeof(want) / sizeof(want[0]) && m7_streq(e.name, want[n]) && e.size == sizeof(e));
+        if (n == 3) CHECK(e.file_size == BIG_SIZE && !(e.attr & TWEAK_FATTR_DIRECTORY));
+        if (n < 2) CHECK(e.attr & TWEAK_FATTR_DIRECTORY);
     }
-    return -1;
+    CHECK(n == sizeof(want) / sizeof(want[0])); /* the deleted entry is skipped */
+    /* The FAT32 root: label skipped, Games first. */
+    CHECK(tweak_fs_readdir(0, "", 0, 0, &e, sizeof(e)) == 1 && m7_streq(e.name, "Games") &&
+          (e.attr & TWEAK_FATTR_DIRECTORY));
+    CHECK(tweak_fs_readdir(0, "", 0, 1, &e, sizeof(e)) == 1 && m7_streq(e.name, "SHORT.TXT"));
+    CHECK(tweak_fs_readdir(0, "", 0, 2, &e, sizeof(e)) == 0);
+    const char *file = GAMES "Data/readme.txt";
+    CHECK(tweak_fs_readdir(0, file, m4_len(file), 0, &e, sizeof(e)) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_fs_readdir(0, "Nope", 4, 0, &e, sizeof(e)) == -TWEAK_ERR_NOENT);
+    CHECK(tweak_fs_readdir(0, "", 0, 0, &e, 16) == -TWEAK_ERR_INVAL);
+    say("m7: directories\n");
 }
 
-static int same(const volatile unsigned char *a, const char *b, unsigned long n) {
-    for (unsigned long i = 0; i < n; i++) {
-        if (a[i] != (unsigned char)b[i]) return 0;
+/* Finds an exported symbol's RVA in a mapped image. */
+static unsigned long export_rva(unsigned long base, const char *name) {
+    const unsigned char *b = (const unsigned char *)base;
+    const unsigned char *opt = b + *(const unsigned int *)(b + 0x3C) + 24;
+    unsigned int dir = *(const unsigned int *)(opt + 112);
+    if (!dir) return 0;
+    const unsigned char *ed = b + dir;
+    unsigned int names = *(const unsigned int *)(ed + 24);
+    const unsigned int *funcs = (const unsigned int *)(b + *(const unsigned int *)(ed + 28));
+    const unsigned int *namev = (const unsigned int *)(b + *(const unsigned int *)(ed + 32));
+    const unsigned short *ords = (const unsigned short *)(b + *(const unsigned int *)(ed + 36));
+    for (unsigned int i = 0; i < names; i++) {
+        if (m7_streq((const char *)(b + namev[i]), name)) return funcs[ords[i]];
     }
-    return 1;
+    return 0;
 }
 
-static void say_text(const char *label, const volatile unsigned char *s, unsigned long n) {
-    char buf[96];
-    unsigned long k = 0;
-    while (label[k] && k < 40) { buf[k] = label[k]; k++; }
-    while (n && (s[n - 1] == ' ' || s[n - 1] == 0)) n--;
-    for (unsigned long i = 0; i < n && k < 94; i++) buf[k++] = (char)s[i];
-    buf[k++] = '\n';
-    tweak_write(buf, k);
+static long load(const char *path) {
+    long f = open0(path);
+    CHECK(f > 0);
+    long img = tweak_image_create(f);
+    CHECK(tweak_close(f) == 0);
+    return img;
 }
 
-int main(void) {
-    say("m7: start\n");
+static void test_rejected(void) {
+    CHECK(load("Games/Legacy/old32.exe") == -TWEAK_ERR_NOTSUP); /* 32-bit PE32 */
+    CHECK(load(GAMES "Data/readme.txt") == -TWEAK_ERR_INVAL);   /* not a PE */
+    CHECK(tweak_image_create(0x1234) == -TWEAK_ERR_BADH);
+    /* A plain section is not an image. */
+    long s = tweak_section_create(4096, 0);
+    CHECK(s > 0);
+    TweakImageInfo ii;
+    CHECK(tweak_image_query(s, &ii, sizeof(ii)) == -TWEAK_ERR_INVAL && tweak_image_map(s, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_close(s) == 0);
+    say("m7: image rejected\n");
+}
 
-    /* ---- discovery and claiming ---------------------------------------- */
-    /* The kernel's limit (PCI_MAX_FUNCS); a laptop has 45 functions. */
-    static TweakDeviceInfo list[256];
-    long n = tweak_device_list(list, 256);
-    CHECK(n > 0 && n <= 256);
-    long nvme = -1, host = -1;
-    for (long i = 0; i < n; i++) {
-        if (list[i].class_code == 1 && list[i].subclass == 8 && list[i].prog_if == 2) nvme = i;
-        if (list[i].class_code == 6 && list[i].subclass == 0) host = i;
-    }
-    CHECK(nvme >= 0 && host >= 0);
-    TweakDeviceInfo *info = &list[nvme];
-    CHECK(info->msix_count >= 2 && !info->claimed && list[host].claimed);
-    CHECK(tweak_device_claim(list[host].address) == -TWEAK_ERR_STATE); /* bridges stay the kernel's */
-    CHECK(tweak_device_claim(0x00FFF8u) == -TWEAK_ERR_INVAL);         /* no such function */
-    long dev = tweak_device_claim(info->address);
-    CHECK(dev > 0);
-    CHECK(tweak_device_claim(info->address) == -TWEAK_ERR_STATE); /* exclusive */
-    CHECK(tweak_device_list(list, 256) == n && list[nvme].claimed);
-    say("m7: claimed the nvme controller\n");
+static void test_map(void) {
+    long img = load(GAMES "Hello World.exe");
+    CHECK(img > 0);
+    TweakImageInfo ii;
+    CHECK(tweak_image_query(img, &ii, sizeof(ii)) == 0 && ii.size == sizeof(ii));
+    CHECK(ii.image_base == 0x140000000ul && ii.entry_rva == 0x1000 && ii.subsystem == 3);
+    CHECK((ii.flags & TWEAK_IMAGE_RELOCATABLE) && !(ii.flags & TWEAK_IMAGE_IMPORTS) && !(ii.flags & TWEAK_IMAGE_DLL));
+    /* First map lands on the preferred base, the second is relocated. */
+    long a = tweak_image_map(img, 0, 0);
+    long b = tweak_image_map(img, 0, 0);
+    CHECK(a == 0x140000000l && b > 0 && b != a && (b & 0xFFFF) == 0);
+    unsigned long rva = export_rva((unsigned long)a, "tweak_self");
+    CHECK(rva != 0 && rva == export_rva((unsigned long)b, "tweak_self"));
+    CHECK(*(const unsigned long *)((unsigned long)a + rva) == (unsigned long)a + rva);
+    CHECK(*(const unsigned long *)((unsigned long)b + rva) == (unsigned long)b + rva); /* DIR64 applied */
+    TweakVmInfo vi;
+    CHECK(tweak_vm_query((unsigned long)a + 0x1000, &vi, sizeof(vi)) == 0 && vi.type == TWEAK_VM_TYPE_IMAGE &&
+          vi.prot == RX && vi.region_base == (unsigned long)a && vi.region_size == ii.image_size);
+    CHECK(tweak_vm_query((unsigned long)a, &vi, sizeof(vi)) == 0 && vi.prot == RO); /* headers */
+    /* A loader-style IAT patch: RX -> RW -> RX on a private copy is allowed;
+     * W+X never is. */
+    CHECK(tweak_vm_protect((unsigned long)b + 0x1000, 4096, RW) == RX);
+    CHECK(tweak_vm_protect((unsigned long)b + 0x1000, 4096, RX) == RW);
+    CHECK(tweak_vm_protect((unsigned long)b + 0x1000, 4096, 7) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_vm_release((unsigned long)a) == -TWEAK_ERR_INVAL); /* images only unmap with IMAGE_UNMAP */
+    CHECK(tweak_image_map(img, (unsigned long)a, 0) == -TWEAK_ERR_STATE); /* range in use */
+    CHECK(tweak_image_map(img, 0x150001000ul, 0) == -TWEAK_ERR_INVAL); /* not 64 KiB aligned */
+    CHECK(tweak_image_map(img, 0, 1) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_image_unmap((unsigned long)a + 0x1000) == -TWEAK_ERR_FAULT);
+    CHECK(tweak_image_unmap((unsigned long)a) == 0 && tweak_image_unmap((unsigned long)b) == 0);
+    CHECK(tweak_vm_query((unsigned long)a, &vi, sizeof(vi)) == 0 && vi.state == TWEAK_VM_STATE_FREE);
+    CHECK(tweak_close(img) == 0);
+    say("m7: image map and relocate\n");
+}
 
-    /* ---- configuration space ------------------------------------------- */
-    CHECK(tweak_device_config(dev, 0, 2, 0) == info->vendor);
-    CHECK(tweak_device_config(dev, 2, 2, 0) == info->device);
-    long cmd = tweak_device_config(dev, 4, 2, 0);
-    CHECK(cmd >= 0 && (cmd & 0x6) == 0x6); /* memory + bus master */
-    CHECK(tweak_device_config(dev, 0x10, 4 | TWEAK_CONFIG_WRITE, 0xFFFFFFFFu) == -TWEAK_ERR_PERM);
-    CHECK(tweak_device_config(dev, 0x3C, 1 | TWEAK_CONFIG_WRITE, 5) == -TWEAK_ERR_PERM);
-    CHECK(tweak_device_config(dev, 3, 2, 0) == -TWEAK_ERR_INVAL); /* misaligned */
-    CHECK(tweak_device_config(dev, 4096, 4, 0) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_device_config(dev, 4, 2 | TWEAK_CONFIG_WRITE, (unsigned long)cmd | 0x8000u) == 0);
-    CHECK((tweak_device_config(dev, 4, 2, 0) & 0x8000) == 0); /* reserved bit filtered */
-    say("m7: config space filtered\n");
+static long run(long img, long ldr, const char *name) {
+    long p = tweak_process_create_image(img, name, m4_len(name), ldr, 0);
+    CHECK(p > 0);
+    TweakExitInfo ei;
+    CHECK(tweak_wait_one(p, TWEAK_WAIT_INFINITE) == 0);
+    CHECK(tweak_exit_info(p, &ei, sizeof(ei)) == 0 && ei.reason == TWEAK_EXIT_NORMAL);
+    CHECK(tweak_close(p) == 0);
+    return ei.status;
+}
 
-    /* ---- registers -------------------------------------------------------- */
-    TweakRegionInfo regs;
-    CHECK(tweak_device_map_region(dev, 0, TWEAK_MAP_WC, &regs) == -TWEAK_ERR_INVAL); /* not prefetchable */
-    CHECK(tweak_device_map_region(dev, 5, 0, &regs) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_device_map_region(dev, 0, 0, &regs) == 0 && regs.va && regs.size >= 0x2000);
-    g_regs = (volatile unsigned char *)regs.va;
-    unsigned long cap = r64(REG_CAP);
-    g_dstrd = (cap >> 32) & 0xF;
-    g_timeout_ticks = ((cap >> 24) & 0xFF) * 50 + 50;
-    CHECK(((cap >> 37) & 1) == 1); /* NVM command set */
-    unsigned int vs = r32(REG_VS);
-    say_num("m7: nvme version major=", vs >> 16);
+static void test_exe(void) {
+    long img = load(GAMES "Hello World.exe");
+    CHECK(img > 0);
+    CHECK(run(img, 0, "Hello World.ex") == 0x77);
+    CHECK(run(img, 0, "hello-again") == 0x77); /* the image object is reusable */
+    CHECK(tweak_process_create_image(img, "", 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_process_create_image(img, "x", 1, 0, 1) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_close(img) == 0);
+    say("m7: windows exe ran\n");
+}
 
-    /* ---- DMA memory and interrupts --------------------------------------- */
-    TweakDmaInfo dma;
-    CHECK(tweak_dma_alloc(dev, 0, 0, &dma) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_dma_alloc(dev, 64 * 1024, 0, &dma) == 0 && dma.size == 64 * 1024 && dma.iova >= 0x10000000UL);
-    volatile unsigned char *mem = (volatile unsigned char *)dma.va;
-    CHECK(mem[0] == 0 && mem[65535] == 0);
-    Queue aq = {(volatile unsigned int *)(mem + 0x0000), (volatile unsigned int *)(mem + 0x1000), dma.iova,
-                dma.iova + 0x1000, 0, 0, 0, 1, 0, 0};
-    Queue iq = {(volatile unsigned int *)(mem + 0x2000), (volatile unsigned int *)(mem + 0x3000),
-                dma.iova + 0x2000, dma.iova + 0x3000, 1, 0, 0, 1, 0, 0};
-    volatile unsigned char *ident = mem + 0x4000;
-    volatile unsigned char *data = mem + 0x6000;
-    aq.event = tweak_event_create(0);
-    iq.event = tweak_event_create(0);
-    CHECK(aq.event > 0 && iq.event > 0);
-    CHECK(tweak_device_irq(dev, info->msix_count, aq.event) == -TWEAK_ERR_INVAL);
-    CHECK(tweak_device_irq(dev, 0, dev) == -TWEAK_ERR_BADH); /* not an event */
-    long v0 = tweak_device_irq(dev, 0, aq.event);
-    long v1 = tweak_device_irq(dev, 1, iq.event);
-    CHECK(v0 >= 0x50 && v1 >= 0x50 && v0 != v1);
-    say("m7: msi-x vectors bound to events\n");
+static void test_imports(void) {
+    long exe = load(GAMES "imports.exe");
+    long ldr = load(GAMES "tkldr.dll");
+    CHECK(exe > 0 && ldr > 0);
+    TweakImageInfo ii;
+    CHECK(tweak_image_query(exe, &ii, sizeof(ii)) == 0 && (ii.flags & TWEAK_IMAGE_IMPORTS));
+    CHECK(tweak_image_query(ldr, &ii, sizeof(ii)) == 0 && (ii.flags & TWEAK_IMAGE_DLL));
+    /* The kernel resolves no imports: without a loader the exe is refused. */
+    CHECK(tweak_process_create_image(exe, "imports", 7, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(tweak_process_create_image(ldr, "dll", 3, 0, 0) == -TWEAK_ERR_INVAL); /* a DLL is not a program */
+    CHECK(run(exe, ldr, "imports.exe") == 0x78);
+    CHECK(tweak_close(exe) == 0 && tweak_close(ldr) == 0);
+    say("m7: imports via loader\n");
+}
 
-    /* ---- controller bring-up --------------------------------------------- */
-    w32(REG_CC, 0);
-    CHECK(wait_ready(0) == 0);
-    w32(REG_AQA, ((QDEPTH - 1) << 16) | (QDEPTH - 1));
-    w64(REG_ASQ, aq.sq_iova);
-    w64(REG_ACQ, aq.cq_iova);
-    w32(REG_CC, (4u << 20) | (6u << 16) | 1u); /* IOCQES 16 B, IOSQES 64 B, 4 KiB pages, enable */
-    CHECK(wait_ready(1) == 0);
-    CHECK((r32(REG_CSTS) & 2) == 0); /* no fatal status */
-    say("m7: controller enabled, admin queues in DMA memory\n");
-
-    CHECK(submit(&aq, 0x06, 0, dma.iova + 0x4000, 1, 0, 0, 0) == 0); /* Identify controller */
-    CHECK(same(ident + 4, TWEAK_NVME_SERIAL, sizeof(TWEAK_NVME_SERIAL) - 1));
-    say_text("m7: identify model=", ident + 24, 40);
-    CHECK(submit(&aq, 0x06, 1, dma.iova + 0x5000, 0, 0, 0, 0) == 0); /* Identify namespace 1 */
-    volatile unsigned char *ns = mem + 0x5000;
-    unsigned long nsze = *(volatile unsigned long *)ns;
-    unsigned int flbas = ns[26] & 0xF;
-    unsigned int lbads = ns[128 + 4 * flbas + 2];
-    CHECK(NB + 4096 < (1UL << 32));
-    CHECK(lbads == 9 && (NB == 0 ? nsze == (16UL << 20) / 512 : nsze > LBA(2048)));
-    say_num("m7: namespace 1 blocks=", (long)nsze);
-
-    /* I/O completion queue 1 on MSI-X vector 1, then its submission queue. */
-    CHECK(submit(&aq, 0x05, 0, iq.cq_iova, ((QDEPTH - 1) << 16) | 1, (1u << 16) | 3u, 0, 0) == 0);
-    CHECK(submit(&aq, 0x01, 0, iq.sq_iova, ((QDEPTH - 1) << 16) | 1, (1u << 16) | 1u, 0, 0) == 0);
-
-    /* ---- reads ------------------------------------------------------------- */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(0), 0, 0, 0) == 0); /* LBA 0, one block */
-    CHECK(same(data, "TWEAKNVME LBA0 ", 15));
-    for (int i = 0; i < 256; i++) CHECK(data[15 + i] == (unsigned char)i);
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x7000, LBA(800), 0, 7, 0) == 0); /* LBA 800, 8 blocks */
-    CHECK(same(data + 0x1000, "TWEAKNVME LBA800", 16));
-    say("m7: nvme read through iommu ok\n");
-
-    /* ---- the IOMMU confines the device -------------------------------------- *
-     * What matters is whether the device's write reached memory, so that is
-     * what is checked. Real hardware completes a blocked transfer with an
-     * error status; QEMU 8.2's AMD-Vi model drops the data and reports
-     * success (and logs a fault only when it finds a present entry with the
-     * wrong permission), so the status is reported, not required. */
-    /* 1. A buffer the device may only read: writes from it work, a read into
-     *    it is refused (present entry, no write permission: logged fault). */
-    TweakDmaInfo ro;
-    CHECK(tweak_dma_alloc(dev, 4096, TWEAK_DMA_DEVICE_READONLY, &ro) == 0 && ro.iova > dma.iova);
-    volatile unsigned char *rom = (volatile unsigned char *)ro.va;
-    for (int i = 0; i < 512; i++) rom[i] = (unsigned char)(0xA5 ^ i);
-    CHECK(submit(&iq, 0x01, 1, ro.iova, LBA(3), 0, 0, 0) == 0); /* write LBA 3 from it */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(3), 0, 0, 0) == 0);
-    for (int i = 0; i < 512; i++) CHECK(data[i] == (unsigned char)(0xA5 ^ i));
-    for (int i = 0; i < 512; i++) rom[i] = 0x11;
-    long st = submit(&iq, 0x02, 1, ro.iova, LBA(0), 0, 0, 0); /* LBA 0 into it */
-    CHECK(st >= 0);
-    for (int i = 0; i < 512; i++) CHECK(rom[i] == 0x11); /* the device could not write it */
-    say_num("m7: ro-dma blocked st=", st);
-    /* 2. A freed buffer: the device loses it, the process keeps its view. */
-    TweakDmaInfo gone;
-    CHECK(tweak_dma_alloc(dev, 4096, 0, &gone) == 0);
-    volatile unsigned char *gm = (volatile unsigned char *)gone.va;
-    CHECK(submit(&iq, 0x02, 1, gone.iova, LBA(0), 0, 0, 0) == 0 && same(gm, "TWEAKNVME LBA0 ", 15));
-    for (int i = 0; i < 512; i++) gm[i] = 0x22;
-    CHECK(tweak_dma_free(dev, gone.iova) == 0);
-    CHECK(tweak_dma_free(dev, gone.iova) == -TWEAK_ERR_INVAL);
-    st = submit(&iq, 0x02, 1, gone.iova, LBA(0), 0, 0, 0);
-    CHECK(st >= 0);
-    for (int i = 0; i < 512; i++) CHECK(gm[i] == 0x22);
-    say_num("m7: freed blocked st=", st);
-    CHECK(tweak_section_unmap(gone.va) == 0);
-    /* 3. An address never mapped (below the DMA window). */
-    st = submit(&iq, 0x02, 1, 0x1000, LBA(0), 0, 0, 0);
-    CHECK(st >= 0);
-    say_num("m7: unmapped st=", st);
-    /* The queues still work afterwards. */
-    CHECK(submit(&iq, 0x02, 1, dma.iova + 0x6000, LBA(0), 0, 0, 0) == 0 && same(data, "TWEAKNVME LBA0 ", 15));
-    say("m7: iommu blocked device dma to unmapped, read-only and freed memory\n");
-
-    /* ---- reset and release ---------------------------------------------------- */
-    long r = tweak_device_reset(dev);
-    CHECK(r == 0 || r == -TWEAK_ERR_NOSYS);
-    if (r == 0) {
-        CHECK((r32(REG_CSTS) & 1) == 0); /* FLR disabled the controller */
-        say("m7: function level reset ok\n");
-    }
-    CHECK(tweak_device_irq(dev, 1, 0) == 0); /* unbind */
-    CHECK(tweak_section_unmap(regs.va) == 0);
-    CHECK(tweak_close(dev) == 0);
-    CHECK(tweak_device_list(list, 256) == n && !list[nvme].claimed);
-    say("m7: released\n");
+void main(void) {
+    test_volumes();
+    test_files();
+    test_fragmented();
+    test_directories();
+    test_rejected();
+    test_map();
+    test_exe();
+    test_imports();
+    say("m7: done\n");
     tweak_exit(0);
 }
