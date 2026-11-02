@@ -162,7 +162,7 @@ static void test_elf_real(void) {
     ElfExe e;
     CHECK(parse(g_m4child, &e) == ELFEXE_OK && !e.pie && e.lo == 0x400000);
     CHECK(elfexe_relocate(&e, 0x400000, page_fn, 0) == ELFEXE_OK); /* nothing to do */
-    CHECK(strcmp(elfexe_strerror(ELFEXE_E_DYNAMIC), "dynamic linking or TLS") == 0);
+    CHECK(strcmp(elfexe_strerror(ELFEXE_E_DYNAMIC), "dynamic linking") == 0);
 }
 
 typedef void (*Mut)(Blob b);
@@ -174,7 +174,13 @@ static void x_rel(Blob b) { b.data[16] = 1; }
 static void x_phentsize(Blob b) { b.data[54] = 32; }
 static void x_phoff(Blob b) { wr64(b.data + 32, 0x7FFFFFFF); }
 static void x_interp(Blob b) { wr32(ph_of(b, find_ph(b, 1)), 3); }
-static void x_tls(Blob b) { wr32(ph_of(b, find_ph(b, 2)), 7); }
+/* A TLS segment whose image lies outside every PT_LOAD (0.16.6 accepts
+ * TLS only inside the loaded image). */
+static void x_tls(Blob b) {
+    u8 *p = ph_of(b, find_ph(b, 2));
+    wr32(p, 7);
+    wr64(p + 16, 0x7FFF00000000ULL);
+}
 static void x_wx(Blob b) { wr32(ph_of(b, find_ph(b, 1)) + 4, 7); }
 static void x_filesz(Blob b) { wr64(ph_of(b, find_ph(b, 1)) + 32, 0x7FFFFFFFFFULL); }
 static void x_congruent(Blob b) { u8 *p = ph_of(b, find_ph(b, 1)); wr64(p + 16, rd64(p + 16) + 4); }
@@ -202,7 +208,7 @@ static void test_elf_malformed(void) {
     } cases[] = {
         {x_magic, ELFEXE_E_FORMAT},    {x_class32, ELFEXE_E_MACHINE},  {x_bigendian, ELFEXE_E_MACHINE},
         {x_machine, ELFEXE_E_MACHINE}, {x_rel, ELFEXE_E_FORMAT},       {x_phentsize, ELFEXE_E_FORMAT},
-        {x_phoff, ELFEXE_E_FORMAT},    {x_interp, ELFEXE_E_DYNAMIC},   {x_tls, ELFEXE_E_DYNAMIC},
+        {x_phoff, ELFEXE_E_FORMAT},    {x_interp, ELFEXE_E_DYNAMIC},   {x_tls, ELFEXE_E_FORMAT},
         {x_wx, ELFEXE_E_POLICY},       {x_filesz, ELFEXE_E_FORMAT},    {x_congruent, ELFEXE_E_POLICY},
         {x_entry, ELFEXE_E_FORMAT},    {x_overlap, ELFEXE_E_POLICY},   {x_huge, ELFEXE_E_POLICY},
     };
@@ -251,6 +257,38 @@ static void test_elf_malformed(void) {
     CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_E_RELOC);
     wr64(r + 8, info);
     CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == ELFEXE_OK);
+
+    /*
+     * A PLT table: accepted when every entry is R_X86_64_NONE (what the
+     * linker leaves after relaxing __tls_get_addr), refused when an entry
+     * needs a dynamic linker, and bounds-checked like RELA.
+     */
+    int spare[2], ns = 0;
+    for (int i = 0; i < 16 && ns < 2; i++) {
+        u64 t = rd64(dyn + i * 16);
+        if (t == 0) break;
+        if (t != 7 && t != 8 && t != 9) spare[ns++] = i;
+    }
+    CHECK(ns == 2);
+    if (ns == 2) {
+        u64 zero_at = e.hi - 24; /* the image's zero-filled tail */
+        CHECK(memcmp(pg.pages + (zero_at - e.lo), (u8[24]){0}, 24) == 0);
+        struct { u64 jmprel, pltrel; int want; } cases[] = {
+            {zero_at, 7, ELFEXE_OK},             /* one NONE entry */
+            {rela, 7, ELFEXE_E_DYNAMIC},         /* a RELATIVE entry in the PLT */
+            {zero_at, 17, ELFEXE_E_RELOC},       /* DT_PLTREL = DT_REL */
+            {e.hi + 4096, 7, ELFEXE_E_RELOC},    /* outside the image */
+        };
+        for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            memcpy(dyn, save, sizeof(save));
+            wr64(dyn + spare[0] * 16, 23); /* DT_JMPREL */
+            wr64(dyn + spare[0] * 16 + 8, cases[c].jmprel);
+            wr64(dyn + spare[1] * 16, cases[c].pltrel == 7 ? 2 : 20);
+            wr64(dyn + spare[1] * 16 + 8, cases[c].pltrel == 7 ? 24 : cases[c].pltrel);
+            CHECK(elfexe_relocate(&e, 0x10000000, page_fn, &pg) == cases[c].want);
+        }
+        memcpy(dyn, save, sizeof(save));
+    }
     free(pg.pages);
 }
 

@@ -27,6 +27,7 @@
 #define DT_RELAENT 9
 #define DT_REL 17
 #define DT_RELSZ 18
+#define DT_PLTREL 20
 #define DT_JMPREL 23
 #define DT_RELR 36
 
@@ -70,6 +71,8 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
     }
     e->lo = ~0ULL;
     e->hi = 0;
+    u64 tls_va = 0, tls_filesz = 0, tls_memsz = 0;
+    int tls = 0;
     for (u32 i = 0; i < phnum; i++) {
         const u8 *ph = h + phoff + (u64)i * 56;
         u32 pt = rd32(ph);
@@ -82,7 +85,18 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
             return fail(e, ELFEXE_E_DYNAMIC, "needs an interpreter");
         }
         if (pt == PT_TLS && memsz) {
-            return fail(e, ELFEXE_E_DYNAMIC, "thread-local storage segment");
+            /* Thread-local storage (0.16.6): the initial image sits inside a
+             * PT_LOAD; the C library copies it for each thread. Only its
+             * shape is checked here, and containment below. */
+            u64 align = rd64(ph + 48);
+            if (tls || filesz > memsz || (align & (align - 1)) || align > PAGE || memsz > (64u << 20)) {
+                return fail(e, ELFEXE_E_FORMAT, "bad thread-local storage segment");
+            }
+            tls = 1;
+            tls_va = va;
+            tls_filesz = filesz;
+            tls_memsz = memsz;
+            continue;
         }
         if (pt == PT_DYNAMIC) {
             if (!e->pie) {
@@ -135,6 +149,16 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
         }
         if (phi > e->hi) {
             e->hi = phi;
+        }
+    }
+    if (tls) {
+        int inside = 0;
+        for (u32 k = 0; k < e->nseg && !inside; k++) {
+            const ElfExeSeg *s = &e->seg[k];
+            inside = tls_va >= s->vaddr && tls_va + tls_filesz >= tls_va && tls_va + tls_filesz <= s->vaddr + s->filesz;
+        }
+        if (!inside || tls_va + tls_memsz < tls_va) {
+            return fail(e, ELFEXE_E_FORMAT, "thread-local storage outside the loaded image");
         }
     }
     if (e->nseg == 0) {
@@ -235,6 +259,7 @@ int elfexe_relocate(const ElfExe *e, u64 base, PePageFn page, void *pctx) {
         return ELFEXE_OK; /* ET_EXEC, or a PIE with nothing to relocate */
     }
     u64 rela = 0, relasz = 0, relaent = 24;
+    u64 jmprel = 0, pltrelsz = 0, pltrel = DT_RELA;
     for (u64 off = 0; off + 16 <= e->dyn_size; off += 16) {
         u8 d[16];
         if (img_get(e, page, pctx, e->dyn_vaddr + off, d, 16)) {
@@ -255,12 +280,19 @@ int elfexe_relocate(const ElfExe *e, u64 base, PePageFn page, void *pctx) {
         case DT_RELAENT:
             relaent = val;
             break;
-        case DT_NEEDED:
         case DT_JMPREL:
+            jmprel = val;
+            break;
+        case DT_PLTRELSZ:
+            pltrelsz = val;
+            break;
+        case DT_PLTREL:
+            pltrel = val;
+            break;
+        case DT_NEEDED:
         case DT_REL:
         case DT_RELR:
             return ELFEXE_E_DYNAMIC;
-        case DT_PLTRELSZ:
         case DT_RELSZ:
             if (val) {
                 return ELFEXE_E_DYNAMIC;
@@ -268,6 +300,28 @@ int elfexe_relocate(const ElfExe *e, u64 base, PePageFn page, void *pctx) {
             break;
         default:
             break;
+        }
+    }
+    /*
+     * A PLT table is only accepted empty in effect: every entry R_X86_64_NONE.
+     * The linker leaves such entries behind in a static PIE when it relaxes a
+     * call it had already given a PLT slot, such as __tls_get_addr in the
+     * compiler's C++ runtime. A PLT entry that needs a symbol needs a dynamic
+     * linker, which TweakKernel does not have.
+     */
+    if (jmprel || pltrelsz) {
+        if (pltrel != DT_RELA || pltrelsz % 24 || jmprel < e->lo || jmprel >= e->hi ||
+            pltrelsz > e->hi - jmprel) {
+            return ELFEXE_E_RELOC;
+        }
+        for (u64 off = 0; off < pltrelsz; off += 24) {
+            u8 r[24];
+            if (img_get(e, page, pctx, jmprel + off, r, 24)) {
+                return ELFEXE_E_RELOC;
+            }
+            if ((u32)rd64(r + 8) != R_X86_64_NONE) {
+                return ELFEXE_E_DYNAMIC;
+            }
         }
     }
     if (relasz == 0) {
@@ -327,7 +381,7 @@ const char *elfexe_strerror(int err) {
     case ELFEXE_E_POLICY:
         return "segment policy";
     case ELFEXE_E_DYNAMIC:
-        return "dynamic linking or TLS";
+        return "dynamic linking";
     case ELFEXE_E_IO:
         return "read failed";
     case ELFEXE_E_RELOC:

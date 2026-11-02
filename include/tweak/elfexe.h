@@ -7,7 +7,10 @@
  * R_X86_64_RELATIVE relocations, the default output for Rust's
  * x86_64-unknown-none). Pure code over the same read/page callbacks as the
  * PE loader; pages are indexed from the page-aligned lowest PT_LOAD
- * address. No interpreter, no shared libraries, no PT_TLS. */
+ * address. No interpreter and no shared libraries. A PLT table is accepted
+ * only when every entry is R_X86_64_NONE (0.16.6). PT_TLS is accepted when
+ * its image lies inside a loaded segment (0.16.6); the program's C library
+ * sets up thread-local storage from it, the kernel only validates it. */
 
 #define ELFEXE_SEGMENTS 16u
 #define ELFEXE_SPAN_MAX (256ULL << 20)
@@ -17,7 +20,7 @@ enum {
     ELFEXE_E_FORMAT = -1, /* not ELF64 / malformed */
     ELFEXE_E_MACHINE = -2,/* another machine or class: NOTSUP */
     ELFEXE_E_POLICY = -3, /* W+X, overlapping or misaligned segments */
-    ELFEXE_E_DYNAMIC = -4,/* interpreter, DT_NEEDED, PLT or TLS: NOTSUP */
+    ELFEXE_E_DYNAMIC = -4,/* interpreter, DT_NEEDED or a PLT entry needing a symbol: NOTSUP */
     ELFEXE_E_IO = -5,
     ELFEXE_E_RELOC = -6,
 };

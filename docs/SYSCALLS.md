@@ -780,3 +780,19 @@ It exists to diagnose a keyboard that does nothing on a real machine.
 `tsh` shows it on its bottom line until the first key arrives. The PS/2
 keyboard port is now also polled on every timer tick, for machines whose
 keyboard interrupt never reaches the legacy PIC.
+
+## 0.16.6 loader extension (still ABI 2)
+
+No new calls. The native executable loader accepts two more things a static
+PIE built with C++ contains:
+
+- **`PT_TLS`**, when its image lies inside a loaded segment, `filesz ≤
+  memsz ≤ 64 MiB`, and its alignment is a power of two no larger than a
+  page. The kernel only validates it. The program's C library builds each
+  thread's TLS block from it (tlibc: x86-64 variant II, FS pointing at the
+  thread control block).
+- **A PLT relocation table whose entries are all `R_X86_64_NONE`.** The
+  linker leaves one behind when it relaxes a call it had already given a PLT
+  slot, such as `__tls_get_addr` in the compiler's prebuilt C++ runtime.
+  `DT_PLTREL` must be `DT_RELA`. A PLT entry of any other type still fails
+  with "dynamic linking", because it needs a dynamic linker.
