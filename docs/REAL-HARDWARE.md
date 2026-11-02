@@ -107,7 +107,9 @@ hardware. Also useful:
   - one CPU core is used;
   - the timer and interrupts use the legacy PIT and 8259 PIC, which nearly
     every PC still provides;
-  - touchpads that aren't USB or PS/2 mice (I2C-HID) are not supported.
+  - touchpads that aren't USB or PS/2 mice (I2C-HID) are not supported;
+  - up to four USB (xHCI) controllers are driven (0.16.8; earlier kernels
+    drove only the first, so devices on other ports got no power).
 
 ## Limits of the stick
 

@@ -2,7 +2,7 @@
 
 #include "tweak/types.h"
 
-/* Finds the first xHCI controller, takes it from the firmware, resets it
+/* Finds every xHCI controller (up to 4), takes each from the firmware, resets it
  * and brings up the boot keyboards and mice on its root ports. Must run
  * before the first user address space is created (it maps registers into
  * the kernel MMIO window). Returns 1 when a controller is running. */

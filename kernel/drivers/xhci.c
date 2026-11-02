@@ -198,6 +198,7 @@ typedef struct {
     u64 td_ring;  /* the ring the TD is on (its physical base) */
     u32 td_len;   /* bytes the TD asked for */
     u32 got;      /* bytes it moved */
+    u8 ctl;       /* its controller (index into g_ctl) */
 } UsbDisk;
 
 enum { JOB_ROOT = 1, JOB_HUB = 2 };
@@ -210,7 +211,7 @@ typedef struct {
 } Job;
 
 /* The running job: where it stopped, what it waits for, its variables. */
-static struct {
+typedef struct {
     int active;
     Job j;
     int line;
@@ -233,7 +234,7 @@ static struct {
     HidIface ifs[HID_MAX_IFACES];
     UsbHub hub;
     UsbStorageIface stor;
-} J;
+} JobState;
 
 typedef struct {
     volatile u8 *cap, *op, *rt, *db;
@@ -259,7 +260,23 @@ typedef struct {
     u32 connects, disconnects;
 } Xhci;
 
-static Xhci g_x;
+/* Every xHCI controller gets its own state; the driver's code works on the
+ * current one (g_x, J). Laptops spread their ports over two or three
+ * controllers, so all of them are driven. The timer tick visits each and
+ * puts the current one back; disk I/O selects its stick's controller with
+ * interrupts off. */
+#define MAX_CTL 4
+typedef struct {
+    Xhci x;
+    JobState j;
+    PciFunc pci;
+} Ctl;
+static Ctl g_ctl[MAX_CTL];
+static u32 g_nctl;
+static Ctl *g_cur = &g_ctl[0];
+static u32 g_disks; /* usbN names, across controllers */
+#define g_x (g_cur->x)
+#define J (g_cur->j)
 
 static u32 rd32(volatile u8 *b, u32 off) {
     return *(volatile u32 *)(b + off);
@@ -630,6 +647,7 @@ static int disk_open(int di, const UsbStorageIface *s) {
     u->burst_in = s->burst_in;
     u->burst_out = s->burst_out;
     u->used = 1;
+    u->ctl = (u8)(g_cur - g_ctl);
     u->cmd = dma_page(&u->cmd_phys);
     int bad = !u->cmd || ring_init(&u->in) != 0 || ring_init(&u->out) != 0;
     for (u32 i = 0; i < DISK_PAGES && !bad; i++) {
@@ -863,6 +881,8 @@ static int disk_io(BlockDev *b, u64 lba, u32 count, void *buf, int write) {
         return -1;
     }
     u64 flags = irq_off();
+    Ctl *saved = g_cur;
+    g_cur = &g_ctl[u->ctl];
     int rc = 0;
     u8 *p = buf;
     u32 per = DISK_PAGES * TWEAK_PAGE_SIZE / BLK_SECTOR;
@@ -891,6 +911,7 @@ static int disk_io(BlockDev *b, u64 lba, u32 count, void *buf, int write) {
         lba += n;
         count -= n;
     }
+    g_cur = saved;
     irq_restore(flags);
     return rc;
 }
@@ -909,16 +930,31 @@ static int disk_flush(BlockDev *b) {
         return -1;
     }
     u64 flags = irq_off();
+    Ctl *saved = g_cur;
+    g_cur = &g_ctl[u->ctl];
     u8 cdb[16];
     u8 cl = scsi_sync_cache(cdb);
     int st = scsi(u, cdb, cl, 0, 0, 1);
+    g_cur = saved;
     irq_restore(flags);
     /* Many sticks have no cache to flush and refuse the command: fine. */
     return st < 0 ? -1 : 0;
 }
 
 /* Boot: SCSI bring-up of every configured disk, then a block device each. */
+static u32 storage_start(void);
 u32 xhci_storage_start(void) {
+    u32 n = 0;
+    Ctl *saved = g_cur;
+    for (u32 c = 0; c < g_nctl; c++) {
+        g_cur = &g_ctl[c];
+        n += storage_start();
+    }
+    g_cur = saved;
+    return n;
+}
+
+static u32 storage_start(void) {
     u32 n = 0;
     for (u32 k = 0; k < MAX_DISKS; k++) {
         UsbDisk *u = &g_x.disks[k];
@@ -968,7 +1004,7 @@ u32 xhci_storage_start(void) {
         }
         BlockDev *b = &u->blk;
         tweak_memset(b, 0, sizeof(*b));
-        b->name[0] = 'u', b->name[1] = 's', b->name[2] = 'b', b->name[3] = (char)('0' + g_x.disk_count);
+        b->name[0] = 'u', b->name[1] = 's', b->name[2] = 'b', b->name[3] = (char)('0' + g_disks);
         b->sectors = u->blocks;
         b->read = disk_read;
         b->write = disk_write;
@@ -981,6 +1017,7 @@ u32 xhci_storage_start(void) {
             continue;
         }
         g_x.disk_count++;
+        g_disks++;
         n++;
         klog("usb: %s %s %s, %u MiB\n", b->name, vendor, product, (unsigned)(u->blocks >> 11));
     }
@@ -1512,7 +1549,17 @@ static void event(const Trb *e) {
     }
 }
 
+static void poll_one(void);
 void xhci_poll(void) {
+    Ctl *saved = g_cur; /* the tick may interrupt work on another controller */
+    for (u32 c = 0; c < g_nctl; c++) {
+        g_cur = &g_ctl[c];
+        poll_one();
+    }
+    g_cur = saved;
+}
+
+static void poll_one(void) {
     if (!g_x.ready) {
         return;
     }
@@ -1659,44 +1706,63 @@ static int setup(const PciFunc *f) {
     return 0;
 }
 
-static PciFunc g_found;
-
 static int find_xhci(const PciFunc *f, void *ctx) {
     (void)ctx;
-    if (f->class_code == 0x0C && f->subclass == 0x03 && f->prog_if == 0x30) {
-        g_found = *f;
-        return 1;
+    if (f->class_code == 0x0C && f->subclass == 0x03 && f->prog_if == 0x30 && g_nctl < MAX_CTL) {
+        g_ctl[g_nctl++].pci = *f;
+    }
+    return 0; /* keep scanning: every controller */
+}
+
+u32 xhci_init(void) {
+    tweak_memset(g_ctl, 0, sizeof(g_ctl));
+    g_nctl = 0;
+    g_disks = 0;
+    pci_scan(find_xhci, 0);
+    if (!g_nctl) {
+        klog("xhci: none\n");
+        return 0;
+    }
+    u32 running = 0;
+    for (u32 c = 0; c < g_nctl; c++) {
+        g_cur = &g_ctl[c];
+        if (setup(&g_cur->pci) == 0) {
+            g_x.ready = 1;
+            running++;
+        }
+    }
+    g_cur = &g_ctl[0];
+    if (g_nctl > 1) klog("xhci: %u controllers, %u running\n", g_nctl, running);
+    return running ? 1 : 0;
+}
+
+void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
+    *devices = *keyboards = *mice = *hubs = 0;
+    for (u32 c = 0; c < g_nctl; c++) {
+        const Xhci *x = &g_ctl[c].x;
+        *devices += x->devices;
+        *keyboards += x->keyboards;
+        *mice += x->mice;
+        *hubs += x->hubs;
+    }
+}
+
+/* Whether any controller still has enumeration work. */
+static int busy(void) {
+    for (u32 c = 0; c < g_nctl; c++) {
+        if (g_ctl[c].j.active || g_ctl[c].x.qcount) {
+            return 1;
+        }
     }
     return 0;
 }
 
-u32 xhci_init(void) {
-    tweak_memset(&g_x, 0, sizeof(g_x));
-    tweak_memset(&J, 0, sizeof(J));
-    tweak_memset(&g_found, 0, sizeof(g_found));
-    pci_scan(find_xhci, 0);
-    if (!g_found.vendor) {
-        klog("xhci: none\n");
-        return 0;
-    }
-    if (setup(&g_found) != 0) {
-        return 0;
-    }
-    g_x.ready = 1;
-    return 1;
-}
-
-void xhci_counts(u32 *devices, u32 *keyboards, u32 *mice, u32 *hubs) {
-    *devices = g_x.devices;
-    *keyboards = g_x.keyboards;
-    *mice = g_x.mice;
-    *hubs = g_x.hubs;
-}
-
 void xhci_settle(u64 max_ticks) {
     u64 deadline = timer_ticks() + max_ticks;
-    while ((J.active || g_x.qcount) && timer_ticks() < deadline) {
+    while (busy() && timer_ticks() < deadline) {
         arch_pause();
     }
-    klog("usb: devices=%u keyboards=%u mice=%u hubs=%u\n", g_x.devices, g_x.keyboards, g_x.mice, g_x.hubs);
+    u32 devices, keyboards, mice, hubs;
+    xhci_counts(&devices, &keyboards, &mice, &hubs);
+    klog("usb: devices=%u keyboards=%u mice=%u hubs=%u\n", devices, keyboards, mice, hubs);
 }

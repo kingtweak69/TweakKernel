@@ -457,6 +457,14 @@ Banner `TweakKernel 0.16.0-m16`. `make qemu` boots seven times.
 | 7 | the same stick again: `cat /Users/me/note.txt` → `written to the stick`, `snap` lists `stick` | Writes persist on the stick |
 | after | `tweakfs.py check` of the stick passes; the stick holds `Users/me/note.txt`; the foreign drive's SHA-256 is unchanged | TweakFS stays consistent over USB, and the PC's drive is never written |
 
+**0.16.8: every xHCI controller.** Laptops spread their ports over two or
+three xHCI controllers; earlier kernels drove only the first, so a mouse on
+another one never powered up (no light on an optical mouse). Boots 6 and 7
+now put the keyboard and a mouse on a second controller (`qemu-xhci`
+`xhci2`), the stick staying on the first: `xhci: 2 controllers, 2 running`,
+`usb: devices=3 keyboards=1 mice=1 hubs=0`, and the whole session is typed
+through the keyboard on the second controller.
+
 The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
 with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
 malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),

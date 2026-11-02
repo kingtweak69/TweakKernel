@@ -114,7 +114,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.16.7-m16" \
+    "TweakKernel 0.16.8-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -438,7 +438,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.16.7-m16" \
+    "TweakKernel 0.16.8-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -568,7 +568,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.16.7-m16 is running on this machine." \
+    "TweakKernel 0.16.8-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
@@ -608,7 +608,9 @@ SAVED_IMG="$IMG"
 SAVED_RUNDATA="$RUNDATA"
 IMG="$STICK"
 RUNDATA="$FOREIGN"
-USB_INPUT="-device usb-kbd,bus=xhci.0,port=2"
+# 0.16.8: the keyboard and a mouse are on a second xHCI controller, as on
+# laptops whose ports are spread over several; the session is typed there.
+USB_INPUT="-device qemu-xhci,id=xhci2 -device usb-kbd,bus=xhci2.0,port=1 -device usb-mouse,bus=xhci2.0,port=2"
 boot "$LOG6" usbroot
 RC6="$DRIVE_RC"
 boot "$LOG7" usbroot2
@@ -617,6 +619,8 @@ USB_INPUT=""
 IMG="$SAVED_IMG"
 RUNDATA="$SAVED_RUNDATA"
 for needle in \
+    "xhci: 2 controllers, 2 running" \
+    "usb: devices=3 keyboards=1 mice=1 hubs=0" \
     "usb: usb0 QEMU     QEMU HARDDISK" \
     "vol: 2 usb0 part 2 tweakfs label=TWEAKOS" \
     "native: starting init" \
