@@ -24,6 +24,9 @@ void input_init(void);
 KObject *input_object(u32 device);
 /* Driver side: a key press/release with a HID usage (0 is ignored). */
 void input_key(u16 usage, int pressed);
+/* Polls the keyboards and mice now (what the timer tick does); for long
+ * device waits that run with interrupts off. A no-op before input is set up. */
+void input_poll_in_wait(void);
 u32 input_key_count(void);
 /* Fills the driver counters of INPUT_INFO (PS/2 and USB; kmain.c). */
 void input_driver_counters(void *info);

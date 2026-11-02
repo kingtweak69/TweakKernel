@@ -1,6 +1,7 @@
 #include "kernel/drivers/xhci.h"
 
 #include "kernel/platform/pc/pci.h"
+#include "kernel/platform/pc/ps2.h"
 #include "tweak/arch.h"
 #include "tweak/blk.h"
 #include "tweak/console.h"
@@ -703,9 +704,31 @@ static void drain_events(void) {
 
 #define SYNC_SPINS 200000000ull
 
+/* While a synchronous wait spins on one controller (interrupts off, so the
+ * tick cannot poll), the others' events are handled too: a keyboard on
+ * another controller keeps its reports flowing during disk I/O instead of
+ * overflowing its queue and losing keys. */
+static void drain_others(void) {
+    Ctl *saved = g_cur;
+    for (u32 c = 0; c < g_nctl; c++) {
+        if (&g_ctl[c] == saved || !g_ctl[c].x.ready) {
+            continue;
+        }
+        g_cur = &g_ctl[c];
+        drain_events();
+    }
+    g_cur = saved;
+}
+
 static int wait_flag(volatile int *flag) {
     for (u64 i = 0; i < SYNC_SPINS; i++) {
         drain_events();
+        if (g_nctl > 1 && (i & 255) == 0) {
+            drain_others();
+        }
+        if ((i & 4095) == 0) {
+            ps2_poll(); /* the PS/2 keyboard too (interrupts are off) */
+        }
         if (*flag) {
             return 0;
         }

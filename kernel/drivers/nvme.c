@@ -4,6 +4,7 @@
 #include "tweak/arch.h"
 #include "tweak/blk.h"
 #include "tweak/console.h"
+#include "tweak/input.h"
 #include "tweak/layout.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
@@ -120,6 +121,9 @@ static int submit(Nvme *c, Queue *q, NvmeCmd *cmd, u32 *dw0) {
         volatile NvmeCqe *e = &q->cq[q->head];
         u16 st = e->status;
         if ((st & 1) != q->phase) {
+            if ((spin & 4095) == 4095) {
+                input_poll_in_wait(); /* keep keyboards drained (interrupts are off) */
+            }
             arch_pause();
             continue;
         }
