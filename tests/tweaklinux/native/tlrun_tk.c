@@ -381,8 +381,15 @@ static void load_guest(const TweakStartup *startup, const char *name,
         uint64_t va=base+ph.vaddr;
         uint64_t lo=page_down(va),hi=page_up(va+ph.memsz);
         if (!lo || hi<lo) fail("bad guest load address");
+        uint64_t vm_flags = TWEAK_VM_COMMIT;
+#ifdef TWEAK_VM_GUEST_IMAGE
+        /* Opt in only for legacy Linux ET_EXEC addresses inside the
+         * native image-window hole; the kernel refuses mapped pages. */
+        if (lo>=0x400000ull && hi<=0x7f0000ull)
+            vm_flags |= TWEAK_VM_GUEST_IMAGE;
+#endif
         int64_t mapped = tk6(TWEAK_SYS_VM_RESERVE,lo,hi-lo,
-                             TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
+                             TWEAK_PROT_READ|TWEAK_PROT_WRITE,vm_flags,0,0);
         if (mapped<0 || (uint64_t)mapped!=lo) {
             trace_vm_hex("TweakLinux: ELF PT_LOAD start ",lo);
             trace_vm_hex("TweakLinux: ELF PT_LOAD length ",hi-lo);
