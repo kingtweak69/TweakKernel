@@ -24,6 +24,7 @@
 #define TL_AUX_ENTRY 9u
 #define TL_EM_X86_64 62u
 #define TL_PT_LOAD 1u
+#define TL_PT_PHDR 6u
 #define TL_PT_DYNAMIC 2u
 #define TL_PT_INTERP 3u
 #define TL_PF_X 1u
@@ -367,6 +368,18 @@ static void load_guest(const TweakStartup *startup, const char *name,
     for (uint32_t i=0;i<eh.phnum;++i) {
         struct elf_phdr ph;
         copy_bytes((uint8_t *)&ph,file_data+eh.phoff+(uint64_t)i*sizeof ph,sizeof ph);
+        if (!interpreter && ph.type==TL_PT_PHDR)
+            linux_phdr = base + ph.vaddr;
+        /* Linux AT_PHDR must point at the program's mapped headers, when
+         * present. glibc derives the ELF load bias from this address.
+         * A detached copy is only a fallback for synthetic tiny ELFs whose
+         * headers are not themselves covered by a PT_LOAD segment. */
+        if (!interpreter && ph.type==TL_PT_LOAD &&
+            ph.offset <= eh.phoff &&
+            eh.phoff - ph.offset <= ph.filesz &&
+            (uint64_t)eh.phnum * sizeof(struct elf_phdr) <=
+                ph.filesz - (eh.phoff - ph.offset))
+            linux_phdr = base + ph.vaddr + (eh.phoff - ph.offset);
         if (ph.type==TL_PT_INTERP) {
             if (interpreter || interp_path[0] || !ph.filesz ||
                 ph.filesz>=sizeof(interp_path) ||
