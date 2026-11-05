@@ -231,7 +231,7 @@ static void load_guest(const TweakStartup *startup, const char *name,
         vol = (uint32_t)(path[0]-'0');
         path+=2;
     }
-    while (*path=='/' || *path=='\\\\') ++path;
+    while (*path=='/' || *path=='\\') ++path;
     size_t plen = str_len(path);
     if (!plen || plen>=260) fail("invalid guest volume/path");
     int64_t fd = tk6(TWEAK_SYS_FS_OPEN,vol,(uint64_t)path,plen,0,0,0);
