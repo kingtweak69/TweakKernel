@@ -192,6 +192,37 @@ $(PE_DIR)/old32.exe: $(PE_DIR)/old32.obj
 
 PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
 
+# Temporary cross-repository QEMU proof for TweakLinux on real ABI 2.
+# This lives on an isolated validation branch; do not vendor into main.
+TL_PROOF_ROOT := $(ROOT)/tests/tweaklinux
+TL_PROOF_OUT := $(TL_PROOF_ROOT)/build/native
+$(TL_PROOF_OUT)/.built: $(wildcard $(TL_PROOF_ROOT)/native/* $(TL_PROOF_ROOT)/src/decode.c)
+	$(MAKE) -C $(TL_PROOF_ROOT) -f native/Makefile native-check TWEAKKERNEL=$(ROOT)
+	touch $@
+
+# Actual upstream BusyBox source, NOT a synthetic ELF or a Linux-host runner.
+# The target TweakKernel reserves 0x400000-0x800000 for native process images.
+# Link a real statically-linked Linux BusyBox at a free ET_EXEC base instead.
+$(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
+	mkdir -p $(TL_PROOF_OUT)/busybox-src
+	curl -fsSL --retry 3 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 -o $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2
+	echo "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2" | sha256sum -c -
+	tar -xjf $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2 -C $(TL_PROOF_OUT)/busybox-src
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 allnoconfig
+	sed -i -e 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' -e 's/^# CONFIG_ECHO is not set$/CONFIG_ECHO=y/' -e 's/^CONFIG_EXTRA_LDFLAGS="".*$/CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"/' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 oldconfig </dev/null
+	@grep -qx 'CONFIG_STATIC=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	@grep -qx 'CONFIG_ECHO=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	@grep -qx 'CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 -j4 busybox
+	cp $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/busybox $@
+	@readelf -Wh $@
+	@readelf -Wl $@
+	@! readelf -Wl $@ | grep -q INTERP
+	@readelf -Wl $@ | grep ' LOAD ' | head -1 | grep -q '0x0000000020000000'
+	$@ echo busybox-native-ok | grep -qx busybox-native-ok
+
+
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
@@ -207,7 +238,7 @@ $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 .PHONY: native
 native: $(NATIVE_OUT)/.built
 
-$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built $(TL_PROOF_OUT)/busybox-real scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
@@ -217,6 +248,14 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
 		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"3:/TweakOS/System/tlrun-tk.tk=$(TL_PROOF_OUT)/tlrun-tk.tk" \
+		"3:/TweakOS/System/hello-linux.elf=$(TL_PROOF_OUT)/hello-linux.elf" \
+		"3:/TweakOS/System/read-file-linux.elf=$(TL_PROOF_OUT)/read-file-linux.elf" \
+		"3:/TweakOS/System/mmap-stat-linux.elf=$(TL_PROOF_OUT)/mmap-stat-linux.elf" \
+		"3:/TweakOS/System/dyn-hello-linux.elf=$(TL_PROOF_OUT)/dyn-hello-linux.elf" \
+		"3:/TweakOS/System/ld-tweaklinux.so=$(TL_PROOF_OUT)/ld-tweaklinux.so" \
+		"3:/TweakOS/System/busybox-real=$(TL_PROOF_OUT)/busybox-real" \
+		"3:/TweakOS/System/linux-io.txt=$(TL_PROOF_ROOT)/native/file_fixture.txt" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
 # M16: the TweakOS Native USB stick (EFI partition + TweakFS root).

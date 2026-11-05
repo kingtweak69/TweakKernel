@@ -40,6 +40,36 @@ SCRIPT = [
     ('ls "0:/games/tweak test"', "Hello World.exe"),
     ('cat "0:/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
     ("hello one two", "tsh| [exit 3]"),
+    # TweakLinux M0 proof: execute an unmodified Linux syscall ELF under
+    # the freestanding TweakLinux runtime on native TweakKernel ABI 2.
+    ("run tlrun-tk.tk 2:/TweakOS/System/hello-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| hello from Linux on TweakKernel",
+      "tsh| [exit 0]"]),
+    ("run tlrun-tk.tk 2:/TweakOS/System/read-file-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| TweakLinux native file I/O OK",
+      "tsh| TweakLinux native file I/O OK",
+      "tsh| [exit 0]"]),
+
+    ("run tlrun-tk.tk 2:/TweakOS/System/mmap-stat-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| TweakLinux native file I/O OK",
+      "tsh| Linux fstat mmap ABI2 ok",
+      "tsh| [exit 0]"]),
+
+    ("run tlrun-tk.tk 2:/TweakOS/System/dyn-hello-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| Linux ET_DYN interpreter handoff ok",
+      "tsh| Linux PT_INTERP main entry ok",
+      "tsh| [exit 0]"]),
+
+    # Real-world Linux app, not a hand-written test ELF: Ubuntu busybox-static.
+    ("run tlrun-tk.tk 2:/TweakOS/System/busybox-real echo busybox-native-ok",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| busybox-native-ok",
+      "tsh| [exit 0]"]),
+
     ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
