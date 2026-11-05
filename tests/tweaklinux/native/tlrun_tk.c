@@ -31,6 +31,14 @@
 #define TL_PF_R 4u
 
 /* Linux numbers for guests ONLY; TweakKernel uses TWEAK_SYS_* values. */
+#define LINUX_BRK 12ull
+#define LINUX_GETUID 102ull
+#define LINUX_GETGID 104ull
+#define LINUX_GETEUID 107ull
+#define LINUX_GETEGID 108ull
+#define LINUX_ARCH_PRCTL 158ull
+#define LINUX_GETTID 186ull
+#define LINUX_SET_TID_ADDRESS 218ull
 #define LINUX_WRITE 1ull
 #define LINUX_GETPID 39ull
 #define LINUX_EXIT 60ull
@@ -169,6 +177,41 @@ static int64_t linux_write(uint64_t fd, uint64_t ptr, uint64_t count) {
     }
     return (int64_t)done;
 }
+/* glibc/musl start-up essentials: Linux arch_prctl passes FS/GS base
+ * through to the real TweakKernel TLS syscalls. No Linux kernel involved. */
+static int64_t tl_linux_arch_prctl(uint64_t code, uint64_t arg) {
+    uint64_t which;
+    if (code == 0x1002ull || code == 0x1003ull) which = TWEAK_TLS_FS;
+    else if (code == 0x1001ull || code == 0x1004ull) which = TWEAK_TLS_GS;
+    else return -22; /* EINVAL */
+    if (code == 0x1002ull || code == 0x1001ull)
+        return tl_linux_error(tk3(TWEAK_SYS_TLS_SET, which, arg, 0));
+    if (!arg) return -14; /* EFAULT */
+    int64_t v = tk3(TWEAK_SYS_TLS_GET, which, 0, 0);
+    if (v < 0) return tl_linux_error(v);
+    *(uint64_t *)(uintptr_t)arg = (uint64_t)v;
+    return 0;
+}
+
+/* Minimal single-process brk arena. The Linux syscall returns the current
+ * break on failure, unlike most Linux syscalls. This is not a general
+ * Linux address-space manager and cannot support untrusted programs. */
+static uint64_t tl_brk_current;
+static uint64_t tl_linux_brk(uint64_t wanted) {
+    const uint64_t start = 0x50000000ull;
+    const uint64_t capacity = 8ull * 1024ull * 1024ull;
+    if (!tl_brk_current) {
+        int64_t m = tk6(TWEAK_SYS_VM_RESERVE, start, capacity,
+                        TWEAK_PROT_READ | TWEAK_PROT_WRITE,
+                        TWEAK_VM_COMMIT, 0, 0);
+        if (m != (int64_t)start) return 0;
+        tl_brk_current = start;
+    }
+    if (wanted >= start && wanted - start <= capacity)
+        tl_brk_current = wanted;
+    return tl_brk_current;
+}
+
 static uint32_t tl_unknown_syscalls;
 static void trace_linux_unimplemented(uint64_t number) {
     /* Serial-only bring-up instrumentation, bounded to avoid log floods. */
@@ -206,6 +249,14 @@ __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
         result = tl_linux_mmap(r->rdi,r->rsi,r->rdx,r->r10,r->r8,r->r9); break;
     case TL_LINUX_MPROTECT: result = tl_linux_mprotect(r->rdi,r->rsi,r->rdx); break;
     case TL_LINUX_MUNMAP: result = tl_linux_munmap(r->rdi,r->rsi); break;
+    case LINUX_BRK: result = (int64_t)tl_linux_brk(r->rdi); break;
+    case LINUX_ARCH_PRCTL: result = tl_linux_arch_prctl(r->rdi,r->rsi); break;
+    case LINUX_GETUID:
+    case LINUX_GETGID:
+    case LINUX_GETEUID:
+    case LINUX_GETEGID: result = 0; break; /* single-process compatibility identity */
+    case LINUX_GETTID:
+    case LINUX_SET_TID_ADDRESS:
     case LINUX_GETPID: result = (int64_t)guest_pid; break;
     case LINUX_EXIT:
     case LINUX_EXIT_GROUP: die((uint32_t)r->rdi);
