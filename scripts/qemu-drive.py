@@ -46,9 +46,10 @@ SCRIPT = [
      ["TweakLinux native: entering Linux ELF on TweakKernel",
       "tsh| hello from Linux on TweakKernel",
       "tsh| [exit 0]"]),
-    ("run tlrun-tk.tk 2:/TweakOS/System/file-linux.elf",
+    ("run tlrun-tk.tk 2:/TweakOS/System/read-file-linux.elf",
      ["TweakLinux native: entering Linux ELF on TweakKernel",
-      "tsh| linux file I/O ok",
+      "tsh| TweakLinux native file I/O OK",
+      "tsh| TweakLinux native file I/O OK",
       "tsh| [exit 0]"]),
 
     ("cd 0:/games/tweakt~1", None),
