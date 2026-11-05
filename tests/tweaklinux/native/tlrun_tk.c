@@ -8,7 +8,7 @@
 #include "tweak/syscall.h"
 #include "decode_native.h"
 
-#define TL_FILE_MAX (1024u * 1024u)
+#define TL_FILE_MAX (4u * 1024u * 1024u)
 #define TL_SEG_MAX 16u
 #define TL_PATCH_MAX 4096u
 #define TL_PAGE 4096ull
@@ -169,6 +169,20 @@ static int64_t linux_write(uint64_t fd, uint64_t ptr, uint64_t count) {
     }
     return (int64_t)done;
 }
+static uint32_t tl_unknown_syscalls;
+static void trace_linux_unimplemented(uint64_t number) {
+    /* Serial-only bring-up instrumentation, bounded to avoid log floods. */
+    if (tl_unknown_syscalls++ >= 16u) return;
+    char digits[24];
+    size_t n = 0;
+    do {
+        digits[n++] = (char)('0' + (number % 10u));
+        number /= 10u;
+    } while (number && n < sizeof(digits));
+    printn("TweakLinux: unimplemented Linux syscall ", 40);
+    while (n) printn(&digits[--n], 1);
+    printn("\n", 1);
+}
 /* TweakKernel redirects vector 6 to us with rdi=TweakExceptionRecord*.
  * EXC_RETURN restores the modified guest register state in the kernel. */
 __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
@@ -195,7 +209,10 @@ __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
     case LINUX_GETPID: result = (int64_t)guest_pid; break;
     case LINUX_EXIT:
     case LINUX_EXIT_GROUP: die((uint32_t)r->rdi);
-    default: result = -38; break; /* Linux ENOSYS */
+    default:
+        trace_linux_unimplemented(n);
+        result = -38; /* Linux ENOSYS */
+        break;
     }
     uint64_t resume = r->rip + (uint64_t)bytes;
     r->rip = resume;
@@ -317,7 +334,7 @@ static void load_guest(const TweakStartup *startup, const char *name,
     if (!loads || !entry_is_exec) fail("ELF entry not executable");
     *entry=base+eh.entry;
 }
-static uint64_t guest_stack(const char *path) {
+static uint64_t guest_stack(const TweakStartup *startup, const char *path) {
     int64_t addr=tk6(TWEAK_SYS_VM_RESERVE,0,TL_STACK,
                      TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
     if (addr<0) fail("cannot allocate guest stack");
@@ -334,7 +351,16 @@ static uint64_t guest_stack(const char *path) {
     *--sp=linux_phdr; *--sp=TL_AUX_PHDR;
     *--sp=0;                              /* envp[0] */
     *--sp=0;                              /* argv[argc] */
-    *--sp=(uint64_t)path; *--sp=1;        /* argv[0], argc */
+    /* Skip the native loader argv[0]; pass guest path and every real CLI
+     * argument intact. BusyBox uses argv[1] as its applet selector. */
+    const char *const *native_argv =
+        (const char *const *)(uintptr_t)startup->argv;
+    uint32_t argc = startup->argc - 1u;
+    if (argc > 64) fail("too many Linux guest arguments");
+    for (uint32_t i = argc; i != 0; --i)
+        *--sp = (uint64_t)(uintptr_t)native_argv[i];
+    *--sp=argc;
+    (void)path;
     return (uint64_t)sp;
 }
 __attribute__((noreturn)) void _start(const TweakStartup *startup) {
@@ -357,5 +383,5 @@ __attribute__((noreturn)) void _start(const TweakStartup *startup) {
     if (tk3(TWEAK_SYS_EXC_HANDLER,(uint64_t)exc_handler,0,0)<0)
         fail("cannot register TweakKernel #UD handler");
     println("TweakLinux native: entering Linux ELF on TweakKernel");
-    tl_enter_guest(entry,guest_stack(argv[1]));
+    tl_enter_guest(entry,guest_stack(startup,argv[1]));
 }
