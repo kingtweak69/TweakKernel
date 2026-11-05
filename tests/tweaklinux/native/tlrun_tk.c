@@ -136,6 +136,7 @@ static void patch_text(uint8_t *text, uint64_t va, uint64_t n) {
     }
 }
 #include "native_files.h"
+#include "native_vm.h"
 
 static int64_t linux_write(uint64_t fd, uint64_t ptr, uint64_t count) {
     if (fd != 1 && fd != 2) return -9; /* EBADF */
@@ -175,6 +176,11 @@ __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
         result = tl_linux_openat((int32_t)r->rdi,(const char *)(uintptr_t)r->rsi,r->rdx); break;
     case TL_LINUX_CLOSE: result = tl_linux_close(r->rdi); break;
     case TL_LINUX_LSEEK: result = tl_linux_lseek(r->rdi,(int64_t)r->rsi,r->rdx); break;
+    case TL_LINUX_FSTAT: result = tl_linux_fstat(r->rdi,r->rsi); break;
+    case TL_LINUX_MMAP:
+        result = tl_linux_mmap(r->rdi,r->rsi,r->rdx,r->r10,r->r8,r->r9); break;
+    case TL_LINUX_MPROTECT: result = tl_linux_mprotect(r->rdi,r->rsi,r->rdx); break;
+    case TL_LINUX_MUNMAP: result = tl_linux_munmap(r->rdi,r->rsi); break;
     case LINUX_GETPID: result = (int64_t)guest_pid; break;
     case LINUX_EXIT:
     case LINUX_EXIT_GROUP: die((uint32_t)r->rdi);
