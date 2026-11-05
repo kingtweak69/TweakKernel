@@ -241,8 +241,15 @@ static void trace_linux_unimplemented(uint64_t number) {
 /* TweakKernel redirects vector 6 to us with rdi=TweakExceptionRecord*.
  * EXC_RETURN restores the modified guest register state in the kernel. */
 __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
-    if (!r || r->size != sizeof(*r) || r->version != TWEAK_EXC_VERSION || r->vector != 6)
+    if (!r || r->size != sizeof(*r) || r->version != TWEAK_EXC_VERSION)
+        fail("bad TweakKernel guest exception record");
+    if (r->vector != 6) {
+        trace_vm_hex("TweakLinux: fault vector ", r->vector);
+        trace_vm_hex("TweakLinux: fault RIP ", r->rip);
+        trace_vm_hex("TweakLinux: fault address ", r->fault_address);
+        trace_vm_hex("TweakLinux: fault error code ", r->error_code);
         fail("unexpected guest exception");
+    }
     int bytes = lookup_patch(r->rip);
     if (bytes < 0) fail("#UD not from a patched Linux syscall");
     uint64_t n = r->rax;
