@@ -206,6 +206,7 @@ $(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
 	cp /usr/bin/busybox $@
 	@echo "Native guest BusyBox: $(readlink -f /usr/bin/busybox)"
 	@sha256sum $@
+	@readelf -Wl $@
 
 
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
