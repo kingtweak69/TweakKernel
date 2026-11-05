@@ -209,7 +209,7 @@ $(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
 	echo "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2" | sha256sum -c -
 	tar -xjf $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2 -C $(TL_PROOF_OUT)/busybox-src
 	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 allnoconfig
-	sed -i -e 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' -e 's/^# CONFIG_ECHO is not set$/CONFIG_ECHO=y/' -e 's/^CONFIG_EXTRA_LDFLAGS="".*$/CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"/' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^# CONFIG_ECHO is not set/CONFIG_ECHO=y/' -e 's/^CONFIG_EXTRA_LDFLAGS=""/CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"/' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
 	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 oldconfig </dev/null
 	@grep -qx 'CONFIG_STATIC=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
 	@grep -qx 'CONFIG_ECHO=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
