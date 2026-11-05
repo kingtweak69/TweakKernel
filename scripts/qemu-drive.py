@@ -40,6 +40,13 @@ SCRIPT = [
     ('ls "0:/games/tweak test"', "Hello World.exe"),
     ('cat "0:/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
     ("hello one two", "tsh| [exit 3]"),
+    # TweakLinux M0 proof: execute an unmodified Linux syscall ELF under
+    # the freestanding TweakLinux runtime on native TweakKernel ABI 2.
+    ("run tlrun-tk.tk 2:/TweakOS/System/hello-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| hello from Linux on TweakKernel",
+      "tsh| [exit 0]"]),
+
     ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
