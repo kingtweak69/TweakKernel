@@ -221,6 +221,9 @@ $(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
 	@! readelf -Wl $@ | grep -q INTERP
 	@readelf -Wl $@ | grep ' LOAD ' | head -1 | grep -q '0x0000000020000000'
 	$@ echo busybox-native-ok | grep -qx busybox-native-ok
+	@echo "===== BusyBox static libc fault site 0x200124ab ====="
+	@objdump -d -M intel --start-address=0x20012440 --stop-address=0x20012510 $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/busybox_unstripped
+	@addr2line -e $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/busybox_unstripped -f 0x200124ab
 
 
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
