@@ -1,0 +1,294 @@
+/* TweakLinux native M0: Linux x86-64 guest -> TweakKernel ABI 2.
+ * Freestanding and single-threaded. First bring-up for static ET_EXEC:
+ * Linux write, getpid and exit; unrecognized Linux calls return ENOSYS.
+ * NOT a sandbox. The guest shares the runtime's process address space.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "tweak/syscall.h"
+#include "decode_native.h"
+
+#define TL_FILE_MAX (1024u * 1024u)
+#define TL_SEG_MAX 16u
+#define TL_PATCH_MAX 4096u
+#define TL_PAGE 4096ull
+#define TL_STACK (1024ull * 1024ull)
+#define TL_ET_EXEC 2u
+#define TL_EM_X86_64 62u
+#define TL_PT_LOAD 1u
+#define TL_PT_DYNAMIC 2u
+#define TL_PT_INTERP 3u
+#define TL_PF_X 1u
+#define TL_PF_W 2u
+#define TL_PF_R 4u
+
+/* Linux numbers for guests ONLY; TweakKernel uses TWEAK_SYS_* values. */
+#define LINUX_WRITE 1ull
+#define LINUX_GETPID 39ull
+#define LINUX_EXIT 60ull
+#define LINUX_EXIT_GROUP 231ull
+
+struct elf_ehdr {
+    uint8_t ident[16];
+    uint16_t type, machine;
+    uint32_t version;
+    uint64_t entry, phoff, shoff;
+    uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+struct elf_phdr {
+    uint32_t type, flags;
+    uint64_t offset, vaddr, paddr, filesz, memsz, align;
+};
+_Static_assert(sizeof(struct elf_ehdr) == 64, "ELF64 ehdr");
+_Static_assert(sizeof(struct elf_phdr) == 56, "ELF64 phdr");
+_Static_assert(sizeof(TweakStartup) == 176, "TweakStartup v1");
+_Static_assert(sizeof(TweakExceptionRecord) == 192, "TweakExceptionRecord v1");
+
+typedef struct {
+    uint64_t rip;
+    uint8_t length;
+} Patch;
+static uint8_t file_data[TL_FILE_MAX];
+static Patch patches[TL_PATCH_MAX];
+static uint32_t npatches;
+static uint64_t guest_pid;
+static int64_t stdout_handle;
+
+extern void tl_enter_guest(uint64_t entry, uint64_t stack) __attribute__((noreturn));
+
+static inline int64_t tk6(uint64_t number, uint64_t a, uint64_t b, uint64_t c,
+                          uint64_t d, uint64_t e, uint64_t f) {
+    int64_t ret;
+    register uint64_t r10 __asm__("r10") = d;
+    register uint64_t r8 __asm__("r8") = e;
+    register uint64_t r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static int64_t tk3(uint64_t n, uint64_t a, uint64_t b, uint64_t c) {
+    return tk6(n,a,b,c,0,0,0);
+}
+__attribute__((noreturn)) static void die(uint64_t status) {
+    (void)tk3(TWEAK_SYS_EXIT,status,0,0);
+    for (;;) __asm__ volatile("ud2");
+}
+static size_t str_len(const char *s) {
+    size_t n = 0;
+    while (s && s[n] && n < 4096) ++n;
+    return n;
+}
+static void printn(const char *str, size_t n) {
+    while (n) {
+        uint64_t part = n > 256 ? 256 : n;
+        (void)tk3(TWEAK_SYS_DEBUG,(uint64_t)str,part,0);
+        n -= (size_t)part;
+        str += part;
+    }
+}
+static void println(const char *s) {
+    printn(s,str_len(s));
+    printn("\n",1);
+}
+__attribute__((noreturn)) static void fail(const char *why) {
+    printn("TweakLinux native: ",19);
+    println(why);
+    die(125);
+}
+static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t i=0;i<n;++i) dst[i] = src[i];
+}
+static void zero_bytes(uint8_t *dst, size_t n) {
+    for (size_t i=0;i<n;++i) dst[i] = 0;
+}
+static uint64_t page_down(uint64_t n) { return n & ~(TL_PAGE-1); }
+static uint64_t page_up(uint64_t n) { return (n + TL_PAGE-1) & ~(TL_PAGE-1); }
+
+/* Reject any #UD that wasn't caused by our own SYSCALL -> UD2 rewrite. */
+static int lookup_patch(uint64_t rip) {
+    for (uint32_t i=0;i<npatches;++i)
+        if (patches[i].rip == rip) return patches[i].length;
+    return -1;
+}
+static void patch_text(uint8_t *text, uint64_t va, uint64_t n) {
+    uint64_t pos = 0;
+    while (pos<n) {
+        struct tl_insn ins;
+        int pad = 0;
+        if (tl_next(text+pos,(size_t)(n-pos),&ins,&pad) != 0 || ins.len <= 0)
+            fail("unsupported executable instruction in guest");
+        if (ins.is_syscall) {
+            if (npatches == TL_PATCH_MAX) fail("too many Linux syscall sites");
+            uint64_t off = pos + (uint64_t)ins.op_off;
+            if (off+2>n || text[off]!=0x0f || text[off+1]!=0x05)
+                fail("decoder disagrees on Linux syscall");
+            /* #UD reports the actual UD2 opcode address, not a preceding
+             * REX prefix. Resume after the complete prefixed instruction. */
+            patches[npatches].rip = va + off;
+            patches[npatches].length = (uint8_t)(ins.len - ins.op_off);
+            ++npatches;
+            text[off+1] = 0x0b; /* 0F 05 -> 0F 0B, #UD */
+        }
+        pos += (uint64_t)ins.len;
+    }
+}
+static int64_t linux_write(uint64_t fd, uint64_t ptr, uint64_t count) {
+    if (fd != 1 && fd != 2) return -9; /* EBADF */
+    if (count > (1ull<<20)) return -22; /* EINVAL */
+    if (!count) return 0;
+    /* TweakKernel validates the user buffer for each DEBUG/PIPE_WRITE.
+     * No guest process isolation yet. */
+    const uint8_t *buf = (const uint8_t *)(uintptr_t)ptr;
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t part = count-done;
+        if (part>256) part=256;
+        int64_t r = stdout_handle > 0 ?
+            tk3(TWEAK_SYS_PIPE_WRITE,(uint64_t)stdout_handle,(uint64_t)(buf+done),part) :
+            tk3(TWEAK_SYS_DEBUG,(uint64_t)(buf+done),part,0);
+        if (r < 0) return done ? (int64_t)done : -5; /* EIO */
+        if (stdout_handle>0 && r==0) return (int64_t)done;
+        done += stdout_handle>0 ? (uint64_t)r : part;
+    }
+    return (int64_t)done;
+}
+/* TweakKernel redirects vector 6 to us with rdi=TweakExceptionRecord*.
+ * EXC_RETURN restores the modified guest register state in the kernel. */
+__attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
+    if (!r || r->size != sizeof(*r) || r->version != TWEAK_EXC_VERSION || r->vector != 6)
+        fail("unexpected guest exception");
+    int bytes = lookup_patch(r->rip);
+    if (bytes < 0) fail("#UD not from a patched Linux syscall");
+    uint64_t n = r->rax;
+    int64_t result;
+    switch (n) {
+    case LINUX_WRITE: result = linux_write(r->rdi,r->rsi,r->rdx); break;
+    case LINUX_GETPID: result = (int64_t)guest_pid; break;
+    case LINUX_EXIT:
+    case LINUX_EXIT_GROUP: die((uint32_t)r->rdi);
+    default: result = -38; break; /* Linux ENOSYS */
+    }
+    uint64_t resume = r->rip + (uint64_t)bytes;
+    r->rip = resume;
+    r->rcx = resume;      /* SYSCALL clobbers RCX with return RIP */
+    r->r11 = r->rflags;   /* SYSCALL clobbers R11 with RFLAGS */
+    r->rax = (uint64_t)result;
+    if (tk3(TWEAK_SYS_EXC_RETURN,(uint64_t)r,TWEAK_EXC_CONTINUE,0)<0)
+        fail("EXC_RETURN failed");
+    fail("EXC_RETURN unexpectedly returned");
+}
+static uint32_t volume_from(const TweakStartup *st) {
+    if (!st || !st->envp) return 0;
+    const char *const *env = (const char *const *)(uintptr_t)st->envp;
+    for (uint32_t i=0;i<st->envc && i<64;++i) {
+        const char *s=env[i];
+        const char *prefix="TWEAKOS_ROOT=";
+        size_t j=0;
+        while (prefix[j] && s[j] == prefix[j]) ++j;
+        if (prefix[j]) continue;
+        if (s[j]>='0' && s[j]<='9' && !s[j+1]) return (uint32_t)(s[j]-'0');
+    }
+    return 0;
+}
+static void load_guest(const TweakStartup *startup, const char *name, uint64_t *entry) {
+    uint32_t vol = volume_from(startup);
+    const char *path = name;
+    if (path[0]>='0' && path[0]<='9' && path[1]==':') {
+        vol = (uint32_t)(path[0]-'0');
+        path+=2;
+    }
+    while (*path=='/' || *path=='\\') ++path;
+    size_t plen = str_len(path);
+    if (!plen || plen>=260) fail("invalid guest volume/path");
+    int64_t fd = tk6(TWEAK_SYS_FS_OPEN,vol,(uint64_t)path,plen,0,0,0);
+    if (fd<0) fail("cannot open guest file on TweakFS");
+    TweakFileInfo info = {0};
+    if (tk3(TWEAK_SYS_FILE_QUERY,(uint64_t)fd,(uint64_t)&info,0)<0 ||
+        info.size<sizeof(struct elf_ehdr) || info.size>TL_FILE_MAX)
+        fail("guest ELF size not supported");
+    uint64_t off=0;
+    while (off<info.size) {
+        int64_t n=tk6(TWEAK_SYS_FILE_READ,(uint64_t)fd,(uint64_t)(file_data+off),
+                      info.size-off,off,0,0);
+        if (n<=0) fail("guest ELF read failed");
+        off+=(uint64_t)n;
+    }
+    (void)tk3(TWEAK_SYS_CLOSE,(uint64_t)fd,0,0);
+    struct elf_ehdr eh;
+    copy_bytes((uint8_t *)&eh,file_data,sizeof eh);
+    if (eh.ident[0]!=127 || eh.ident[1]!='E' || eh.ident[2]!='L' || eh.ident[3]!='F' ||
+        eh.ident[4]!=2 || eh.ident[5]!=1 || eh.type!=TL_ET_EXEC ||
+        eh.machine!=TL_EM_X86_64 || eh.phentsize!=sizeof(struct elf_phdr) ||
+        !eh.phnum || eh.phnum>TL_SEG_MAX ||
+        eh.phoff>info.size || (uint64_t)eh.phnum*sizeof(struct elf_phdr)>info.size-eh.phoff)
+        fail("requires static x86-64 ELF ET_EXEC");
+    uint32_t loads=0;
+    int entry_is_exec=0;
+    for (uint32_t i=0;i<eh.phnum;++i) {
+        struct elf_phdr ph;
+        copy_bytes((uint8_t *)&ph,file_data+eh.phoff+(uint64_t)i*sizeof ph,sizeof ph);
+        if (ph.type==TL_PT_INTERP || ph.type==TL_PT_DYNAMIC)
+            fail("dynamic Linux guests require later native milestone");
+        if (ph.type!=TL_PT_LOAD) continue;
+        if (!ph.memsz || ph.filesz>ph.memsz ||
+            ph.offset>info.size || ph.filesz>info.size-ph.offset ||
+            (ph.flags & (TL_PF_W|TL_PF_X)) == (TL_PF_W|TL_PF_X) ||
+            ph.memsz>16ull*1024*1024 ||
+            ph.vaddr+ph.memsz<ph.vaddr || ph.vaddr+ph.memsz>0x00007fffffff0000ull)
+            fail("unsupported or unsafe ELF load segment");
+        uint64_t lo = page_down(ph.vaddr);
+        uint64_t hi = page_up(ph.vaddr+ph.memsz);
+        if (!lo || hi<lo) fail("bad guest load address");
+        int64_t mapped = tk6(TWEAK_SYS_VM_RESERVE,lo,hi-lo,
+                             TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
+        if (mapped<0 || (uint64_t)mapped!=lo)
+            fail("guest segment conflicts with native loader or kernel VM");
+        copy_bytes((uint8_t *)(uintptr_t)ph.vaddr,file_data+ph.offset,(size_t)ph.filesz);
+        zero_bytes((uint8_t *)(uintptr_t)(ph.vaddr+ph.filesz),(size_t)(ph.memsz-ph.filesz));
+        if (ph.flags & TL_PF_X) {
+            patch_text((uint8_t *)(uintptr_t)ph.vaddr,ph.vaddr,ph.filesz);
+            if (eh.entry>=ph.vaddr && eh.entry<ph.vaddr+ph.memsz) entry_is_exec=1;
+        }
+        uint64_t prot = (ph.flags & TL_PF_R ? TWEAK_PROT_READ : 0) |
+                        (ph.flags & TL_PF_W ? TWEAK_PROT_WRITE : 0) |
+                        (ph.flags & TL_PF_X ? TWEAK_PROT_EXEC : 0);
+        if (tk3(TWEAK_SYS_VM_PROTECT,lo,hi-lo,prot)<0)
+            fail("could not apply ELF segment permissions");
+        ++loads;
+    }
+    if (!loads || !entry_is_exec) fail("ELF entry not executable");
+    *entry=eh.entry;
+}
+static uint64_t guest_stack(const char *path) {
+    int64_t addr=tk6(TWEAK_SYS_VM_RESERVE,0,TL_STACK,
+                     TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
+    if (addr<0) fail("cannot allocate guest stack");
+    uint64_t *sp=(uint64_t *)(uintptr_t)(((uint64_t)addr+TL_STACK-8)&~15ull);
+    /* Linux initial stack: argc, argv[0], null, envp null, AT_NULL/0.
+     * Guest points into live loader memory. Not yet an isolated address space. */
+    *--sp=0; *--sp=0;
+    *--sp=0;
+    *--sp=0;
+    *--sp=(uint64_t)path;
+    *--sp=1;
+    return (uint64_t)sp;
+}
+__attribute__((noreturn)) void _start(const TweakStartup *startup) {
+    if (!startup || startup->version != TWEAK_STARTUP_VERSION ||
+        startup->size < sizeof(*startup) || startup->argc < 2 || !startup->argv)
+        fail("usage: run tlrun-tk.tk VOLUME:/PATH/TO/LINUX-STATIC.ELF");
+    if (tk3(TWEAK_SYS_ABI,0,0,0)!=TWEAK_ABI_VERSION)
+        fail("TweakKernel ABI mismatch");
+    const char *const *argv=(const char *const *)(uintptr_t)startup->argv;
+    guest_pid=startup->pid;
+    stdout_handle=(startup->nhandles>1) ? startup->handles[1] : 0;
+    uint64_t entry=0;
+    load_guest(startup,argv[1],&entry);
+    if (tk3(TWEAK_SYS_EXC_HANDLER,(uint64_t)exc_handler,0,0)<0)
+        fail("cannot register TweakKernel #UD handler");
+    println("TweakLinux native: entering Linux ELF on TweakKernel");
+    tl_enter_guest(entry,guest_stack(argv[1]));
+}
