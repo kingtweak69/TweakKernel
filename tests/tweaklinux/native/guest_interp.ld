@@ -9,10 +9,11 @@ PHDRS {
 }
 SECTIONS {
   . = 0x20000000;
-  .interp : { KEEP(*(.interp)) } :interp :text
-  . = ALIGN(0x1000);
   .text : { *(.text .text.*) } :text
   . = ALIGN(0x1000);
+  /* Linux interpreter path is readable data, never executable code.
+   * Place it in a distinct PT_LOAD to avoid scanning it as instructions. */
+  .interp : { KEEP(*(.interp)) } :interp :ro
   .rodata : { *(.rodata .rodata.*) } :ro
   . = ALIGN(0x1000);
   .data : { *(.data .data.*) } :data
