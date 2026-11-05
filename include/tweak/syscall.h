@@ -228,6 +228,10 @@ _Static_assert(sizeof(TweakExitInfo) == 32, "TweakExitInfo v1 is 32 bytes");
 /* VM. Protection 0 means committed but inaccessible (VM_* calls only). */
 #define TWEAK_PROT_NONE 0u
 #define TWEAK_VM_COMMIT 1u
+/* ABI 2 guest-personality extension: opt-in mapping of provably unmapped
+ * pages in the reserved native ELF image window. Does NOT overwrite any
+ * live user page and excludes the native stack. */
+#define TWEAK_VM_GUEST_IMAGE 2u
 #define TWEAK_VM_STATE_FREE 1u
 #define TWEAK_VM_STATE_RESERVED 2u
 #define TWEAK_VM_STATE_COMMITTED 3u
