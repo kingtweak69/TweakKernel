@@ -200,6 +200,14 @@ $(TL_PROOF_OUT)/.built: $(wildcard $(TL_PROOF_ROOT)/native/* $(TL_PROOF_ROOT)/sr
 	$(MAKE) -C $(TL_PROOF_ROOT) -f native/Makefile native-check TWEAKKERNEL=$(ROOT)
 	touch $@
 
+$(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
+	@test -x /usr/bin/busybox || (echo "BusyBox static package is required" >&2; exit 1)
+	@! readelf -l /usr/bin/busybox | grep -q INTERP || (echo "BusyBox must be a real static ELF" >&2; exit 1)
+	cp /usr/bin/busybox $@
+	@echo "Native guest BusyBox: $(readlink -f /usr/bin/busybox)"
+	@sha256sum $@
+
+
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
@@ -215,7 +223,7 @@ $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 .PHONY: native
 native: $(NATIVE_OUT)/.built
 
-$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built $(TL_PROOF_OUT)/busybox-real scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
@@ -231,6 +239,7 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built scri
 		"3:/TweakOS/System/mmap-stat-linux.elf=$(TL_PROOF_OUT)/mmap-stat-linux.elf" \
 		"3:/TweakOS/System/dyn-hello-linux.elf=$(TL_PROOF_OUT)/dyn-hello-linux.elf" \
 		"3:/TweakOS/System/ld-tweaklinux.so=$(TL_PROOF_OUT)/ld-tweaklinux.so" \
+		"3:/TweakOS/System/busybox-real=$(TL_PROOF_OUT)/busybox-real" \
 		"3:/TweakOS/System/linux-io.txt=$(TL_PROOF_ROOT)/native/file_fixture.txt" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
