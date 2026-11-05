@@ -229,6 +229,8 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built scri
 		"3:/TweakOS/System/hello-linux.elf=$(TL_PROOF_OUT)/hello-linux.elf" \
 		"3:/TweakOS/System/read-file-linux.elf=$(TL_PROOF_OUT)/read-file-linux.elf" \
 		"3:/TweakOS/System/mmap-stat-linux.elf=$(TL_PROOF_OUT)/mmap-stat-linux.elf" \
+		"3:/TweakOS/System/dyn-hello-linux.elf=$(TL_PROOF_OUT)/dyn-hello-linux.elf" \
+		"3:/TweakOS/System/ld-tweaklinux.so=$(TL_PROOF_OUT)/ld-tweaklinux.so" \
 		"3:/TweakOS/System/linux-io.txt=$(TL_PROOF_ROOT)/native/file_fixture.txt" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
