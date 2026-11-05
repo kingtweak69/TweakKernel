@@ -200,13 +200,27 @@ $(TL_PROOF_OUT)/.built: $(wildcard $(TL_PROOF_ROOT)/native/* $(TL_PROOF_ROOT)/sr
 	$(MAKE) -C $(TL_PROOF_ROOT) -f native/Makefile native-check TWEAKKERNEL=$(ROOT)
 	touch $@
 
+# Actual upstream BusyBox source, NOT a synthetic ELF or a Linux-host runner.
+# The target TweakKernel reserves 0x400000-0x800000 for native process images.
+# Link a real statically-linked Linux BusyBox at a free ET_EXEC base instead.
 $(TL_PROOF_OUT)/busybox-real: $(TL_PROOF_OUT)/.built
-	@test -x /usr/bin/busybox || (echo "BusyBox static package is required" >&2; exit 1)
-	@! readelf -l /usr/bin/busybox | grep -q INTERP || (echo "BusyBox must be a real static ELF" >&2; exit 1)
-	cp /usr/bin/busybox $@
-	@echo "Native guest BusyBox: $(readlink -f /usr/bin/busybox)"
-	@sha256sum $@
+	mkdir -p $(TL_PROOF_OUT)/busybox-src
+	curl -fsSL --retry 3 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 -o $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2
+	echo "b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314  $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2" | sha256sum -c -
+	tar -xjf $(TL_PROOF_OUT)/busybox-1.36.1.tar.bz2 -C $(TL_PROOF_OUT)/busybox-src
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 allnoconfig
+	sed -i -e 's/^# CONFIG_STATIC is not set$/CONFIG_STATIC=y/' -e 's/^# CONFIG_ECHO is not set$/CONFIG_ECHO=y/' -e 's/^CONFIG_EXTRA_LDFLAGS="".*$/CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"/' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 oldconfig </dev/null
+	@grep -qx 'CONFIG_STATIC=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	@grep -qx 'CONFIG_ECHO=y' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	@grep -qx 'CONFIG_EXTRA_LDFLAGS="-Wl,-Ttext-segment=0x20000000"' $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/.config
+	$(MAKE) -C $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1 -j4 busybox
+	cp $(TL_PROOF_OUT)/busybox-src/busybox-1.36.1/busybox $@
+	@readelf -Wh $@
 	@readelf -Wl $@
+	@! readelf -Wl $@ | grep -q INTERP
+	@readelf -Wl $@ | grep ' LOAD ' | head -1 | grep -q '0x0000000020000000'
+	$@ echo busybox-native-ok | grep -qx busybox-native-ok
 
 
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
