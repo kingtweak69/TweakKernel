@@ -42,6 +42,10 @@ typedef struct {
 #define TWEAK_TID_MAX 0x7FFFFFFFULL
 
 enum { PSTATE_FREE = 0, PSTATE_LIVE = 1, PSTATE_DYING = 2, PSTATE_DEAD = 3 };
+/* Selected at exec. Native (0) keeps the Tweak syscall table. Linux (1)
+ * reinterprets the same SYSCALL registers as the Linux x86_64 ABI. */
+#define PROC_PERSONALITY_NATIVE 0u
+#define PROC_PERSONALITY_LINUX 1u
 enum { WK_NONE = 0, WK_SLEEP = 1, WK_OBJECTS = 2, WK_RECV = 3, WK_CHILD = 4, WK_COMPLETION = 5 };
 
 typedef struct {
@@ -67,6 +71,7 @@ typedef struct Process {
     u8 spawned;
     u8 orphaned;
     u8 verbose; /* M0-M3 acceptance logging */
+    u8 personality; /* PROC_PERSONALITY_* */
     char name[16];
     u64 cr3;
     u64 entry;
@@ -135,8 +140,14 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
 #define PROC_IMAGE_STACK_MAX (8ULL << 20)
 struct Section;
 Process *proc_create_image(const char *name, struct Section *exe, struct Section *ldr, int *err);
-/* M8: a native process from a static ELF64 file (any file backend). */
+/* M8: a native process from a static ELF64 file (any file backend).
+ * A Linux image (see elfexe) is started as a Linux personality instead;
+ * argv NULL means {name}. */
 Process *proc_create_elf(const char *name, KFile *f, int *err);
+Process *proc_create_elf_args(const char *name, KFile *f, const char *const *argv, u32 argc, int *err);
+/* Writes into a child's committed pages. The child's address space need not
+ * be current. 0 or -TWEAK_ERR_FAULT. */
+int proc_user_write(Process *p, u64 va, const void *src, u64 len);
 /* M8: builds the read-only TweakStartup block in c and points its first
  * thread's rdi at it. args/env are NUL-terminated string blocks. */
 int proc_write_startup(Process *c, const u8 *args, u64 args_len, const u8 *env, u64 env_len, const i64 *handles,

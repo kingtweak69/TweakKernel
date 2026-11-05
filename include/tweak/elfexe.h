@@ -7,7 +7,8 @@
  * R_X86_64_RELATIVE relocations, the default output for Rust's
  * x86_64-unknown-none). Pure code over the same read/page callbacks as the
  * PE loader; pages are indexed from the page-aligned lowest PT_LOAD
- * address. No interpreter and no shared libraries. A PLT table is accepted
+ * address. An interpreter (PT_INTERP) is recognized and rejected: dynamic
+ * linking is a later milestone. A PLT table is accepted
  * only when every entry is R_X86_64_NONE (0.16.6). PT_TLS is accepted when
  * its image lies inside a loaded segment (0.16.6); the program's C library
  * sets up thread-local storage from it, the kernel only validates it. */
@@ -41,6 +42,12 @@ typedef struct {
     u64 dyn_size;
     u32 nseg;
     ElfExeSeg seg[ELFEXE_SEGMENTS];
+    u64 phoff;       /* file offset of the program header table */
+    u16 phnum;
+    u16 phentsize;
+    u8 linux_abi;    /* Linux personality: OSABI, GNU ABI note, PT_INTERP, or ET_EXEC */
+    u8 has_interp;   /* PT_INTERP present (still rejected; dynamic linking is later) */
+    u8 pad[6];
     const char *error;
 } ElfExe;
 

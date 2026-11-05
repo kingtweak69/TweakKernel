@@ -131,6 +131,7 @@ static void test_elf_real(void) {
     for (int k = 0; k < 3; k++) {
         ElfExe e;
         CHECK(parse(bins[k], &e) == ELFEXE_OK && e.pie && e.lo == 0 && e.nseg >= 3 && e.dyn_vaddr != 0);
+        CHECK(!e.linux_abi && !e.has_interp);
         int rx = 0, rw = 0;
         for (u32 i = 0; i < e.nseg; i++) {
             rx += e.seg[i].prot == RX;

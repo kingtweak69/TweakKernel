@@ -9,6 +9,7 @@
 #include "tweak/io.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
+#include "tweak/linux.h"
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
@@ -614,6 +615,7 @@ void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
     if (p->nthreads != 0) {
         panic("process teardown left a live thread");
     }
+    linux_proc_cleanup(p);
     display_release(p);
     vm_teardown(&p->vm);
     u32 freed = 0;
@@ -806,6 +808,7 @@ static Process *proc_alloc(const char *name, int spawned, int want) {
 
 /* Undoes a creation that never ran: no thread survives, nothing is counted. */
 static void proc_abandon(Process *p) {
+    linux_proc_cleanup(p);
     for (int i = 0; i < THREAD_CAP; i++) {
         Thread *t = &g_thread[i];
         if (t->proc == p && t->state != PROC_UNUSED) {
@@ -911,7 +914,7 @@ static int elf_read_file(void *ctx, u64 off, void *dst, u64 len) {
     i64 got = file_read_kernel(c->file, off, dst, len);
     if (got < 0 || (u64)got != len) {
         c->err = got < 0 ? (int)got : -TWEAK_ERR_INVAL;
-        return -1;
+        return -TWEAK_ERR_FAULT;
     }
     return 0;
 }
@@ -922,9 +925,14 @@ static int elfexe_errno(int rc) {
                                                              : -TWEAK_ERR_INVAL;
 }
 
-/* Maps an ELF executable from f into p. Returns the load base and the
- * entry address. */
-static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *size_out) {
+/* Maps an ELF executable from f into p. */
+typedef struct {
+    u64 base, entry, size, phdr;
+    u16 phent, phnum;
+    u8 linux;
+} ElfMapped;
+
+static int map_elf(Process *p, KFile *f, ElfMapped *out) {
     u64 hlen = f->size < (64ULL << 10) ? f->size : (64ULL << 10);
     u8 *hdr = kmalloc(hlen ? hlen : 1);
     ElfExe *e = kmalloc(sizeof(ElfExe));
@@ -946,6 +954,17 @@ static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *siz
         }
     }
     kfree(hdr);
+    if (rc == 0 && e->linux_abi) {
+        /* The legacy fixed windows sit on top of a typical Linux ET_EXEC
+         * link address (0x400000) and on the break that follows it. */
+        int ur = vm_release_fixed(&p->vm, TWEAK_USER_IMAGE, TWEAK_USER_STACK_TOP - TWEAK_USER_IMAGE);
+        if (ur == 0) {
+            ur = vm_release_fixed(&p->vm, TWEAK_USER_MAP_BASE, TWEAK_USER_MAP_LIMIT - TWEAK_USER_MAP_BASE);
+        }
+        if (ur) {
+            rc = ur;
+        }
+    }
     u64 size = rc == 0 ? e->hi - e->lo : 0;
     u64 n = size / TWEAK_PAGE_SIZE;
     u64 at = 0;
@@ -996,15 +1015,30 @@ static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *siz
     kfree(fs.frames);
     kfree(prot);
     if (rc == 0) {
-        *base_out = at;
-        *entry_out = at + (e->entry - e->lo);
-        *size_out = size;
+        out->base = at;
+        out->entry = at + (e->entry - e->lo);
+        out->size = size;
+        out->linux = e->linux_abi;
+        out->phent = e->phentsize;
+        out->phnum = e->phnum;
+        out->phdr = 0;
+        for (u32 k = 0; k < e->nseg; k++) {
+            const ElfExeSeg *s = &e->seg[k];
+            if (e->phoff >= s->offset && e->phoff - s->offset < s->filesz) {
+                u64 va = s->vaddr + (e->phoff - s->offset);
+                out->phdr = at + (va - e->lo);
+                break;
+            }
+        }
+        if (!out->phdr) {
+            out->phnum = 0; /* musl skips the phdr walk when phnum is 0 */
+        }
     }
     kfree(e);
     return rc;
 }
 
-Process *proc_create_elf(const char *name, KFile *f, int *err) {
+Process *proc_create_elf_args(const char *name, KFile *f, const char *const *argv, u32 argc, int *err) {
     *err = -TWEAK_ERR_NOMEM;
     if (thread_records_live() >= THREAD_CAP) {
         return 0;
@@ -1013,33 +1047,49 @@ Process *proc_create_elf(const char *name, KFile *f, int *err) {
     if (!p) {
         return 0;
     }
-    u64 base = 0, entry = 0, size = 0, stack = 0;
-    int rc = map_elf(p, f, &base, &entry, &size);
+    ElfMapped img;
+    tweak_memset(&img, 0, sizeof(img));
+    u64 stack = 0;
+    int rc = map_elf(p, f, &img);
     if (rc == 0) {
         rc = vm_reserve(&p->vm, 0, TWEAK_NATIVE_STACK, TWEAK_PROT_READ | TWEAK_PROT_WRITE, TWEAK_VM_COMMIT, &stack);
     }
     Thread *t = 0;
+    u64 rsp = 0;
     if (rc == 0) {
-        p->entry = entry;
-        /* As if just called: RSP = 8 (mod 16) over a null return address. */
-        rc = thread_spawn(p, entry, stack + TWEAK_NATIVE_STACK - 8, 0, 0, 0, &t);
+        p->entry = img.entry;
+        p->image_base = img.base;
+        p->image_size = img.size;
+        p->stack_base = stack;
+        if (img.linux) {
+            rc = linux_prepare(p, stack, TWEAK_NATIVE_STACK, img.phdr, img.phent, img.phnum, img.entry, argv, argc,
+                               &rsp);
+            if (rc == 0) {
+                rc = thread_spawn(p, img.entry, rsp, 0, 0, 0, &t);
+            }
+        } else {
+            /* As if just called: RSP = 8 (mod 16) over a null return address. */
+            rc = thread_spawn(p, img.entry, stack + TWEAK_NATIVE_STACK - 8, 0, 0, 0, &t);
+        }
     }
     if (rc) {
         proc_abandon(p);
         *err = rc;
         return 0;
     }
-    p->image_base = base;
-    p->image_size = size;
-    p->stack_base = stack;
     *err = 0;
-    klog("proc: create pid=%u name=%s elf=%p entry=%p\n", (unsigned)p->pid, p->name, (void *)base, (void *)entry);
+    klog("proc: create pid=%u name=%s elf=%p entry=%p%s\n", (unsigned)p->pid, p->name, (void *)img.base,
+         (void *)img.entry, img.linux ? " linux" : "");
     return p;
+}
+
+Process *proc_create_elf(const char *name, KFile *f, int *err) {
+    return proc_create_elf_args(name, f, 0, 0, err);
 }
 
 /* Writes bytes into a child's committed pages through the HHDM (the child's
  * address space need not be current). */
-static int child_write(Process *c, u64 va, const void *src, u64 len) {
+int proc_user_write(Process *c, u64 va, const void *src, u64 len) {
     const u8 *s = src;
     while (len) {
         u64 leaf = 0;
@@ -1097,7 +1147,7 @@ int proc_write_startup(Process *c, const u8 *args, u64 args_len, const u8 *env, 
     for (u32 i = 0; i < nhandles && i < TWEAK_SPAWN_HANDLES; i++) {
         st.handles[i] = handles[i];
     }
-    int bad = child_write(c, at, &st, sizeof(st));
+    int bad = proc_user_write(c, at, &st, sizeof(st));
     /* Pointer tables, then the strings themselves. */
     u64 sp = strs;
     const u8 *blk[2] = {args, env};
@@ -1109,13 +1159,13 @@ int proc_write_startup(Process *c, const u8 *args, u64 args_len, const u8 *env, 
         for (u64 i = 0; i < blen[b] && !bad; i++) {
             if (blk[b][i] == 0) {
                 u64 ptr = sp + start;
-                bad = child_write(c, tab[b] + k * 8, &ptr, 8);
+                bad = proc_user_write(c, tab[b] + k * 8, &ptr, 8);
                 k++;
                 start = i + 1;
             }
         }
         if (!bad && blen[b]) {
-            bad = child_write(c, sp, blk[b], blen[b]);
+            bad = proc_user_write(c, sp, blk[b], blen[b]);
         }
         sp += blen[b];
     }

@@ -25,7 +25,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential python3 qemu-system-x86 ovmf clang lld llvm
+          sudo apt-get install -y build-essential python3 qemu-system-x86 ovmf clang lld llvm musl-tools bzip2 ca-certificates
 
       - name: Check native userland (rustfmt, clippy)
         working-directory: native

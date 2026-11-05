@@ -3,6 +3,7 @@
 #include "tweak/clock.h"
 #include "tweak/console.h"
 #include "tweak/kproc.h"
+#include "tweak/linux.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
 #include "tweak/string.h"
@@ -1963,6 +1964,11 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     sched_kernel_entry();
     Process *p = t->proc;
     accept_syscall_enter(proc_index(p));
+    /* Linux numbers overlap the native table (open is 2, which is native EXIT).
+     * The branch has to happen before any native number is interpreted. */
+    if (p->personality == PROC_PERSONALITY_LINUX) {
+        return linux_syscall(t, frame);
+    }
     u64 num = frame->rax;
     u64 a0 = frame->rdi, a1 = frame->rsi, a2 = frame->rdx;
     u64 a3 = frame->r10, a4 = frame->r8, a5 = frame->r9;

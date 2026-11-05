@@ -61,6 +61,7 @@ KERNEL_SRCS := \
 	kernel/core/vtoydev.c \
 	kernel/core/display.c \
 	kernel/core/native.c \
+	kernel/core/linux.c \
 	kernel/core/tfs.c \
 	kernel/core/clock.c \
 	kernel/platform/uefi/memmap.c \
@@ -207,7 +208,13 @@ $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 .PHONY: native
 native: $(NATIVE_OUT)/.built
 
-$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
+$(BUILD)/linux/.built: user/linux/hello.c user/linux/basics.c scripts/build-linux-user.sh | $(BUILD)
+	sh $(ROOT)/scripts/build-linux-user.sh
+	touch $@
+.PHONY: linux-user
+linux-user: $(BUILD)/linux/.built
+
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(BUILD)/linux/.built scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
@@ -217,7 +224,11 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
 		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
-		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
+		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
+		"3:/TweakOS/System/linux-hello=$(BUILD)/linux/hello" \
+		"3:/TweakOS/System/linux-basics=$(BUILD)/linux/basics" \
+		"3:/TweakOS/System/linux-busybox=$(BUILD)/linux/busybox" \
+		"3:/TweakOS/System/linux-msg.txt=$(BUILD)/linux/msg.txt"
 
 # M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
 $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(NATIVE_OUT)/.built $(PE_IMAGES) \
@@ -268,7 +279,7 @@ test: test-m3
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c kernel/core/linux.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -299,7 +310,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c kernel/core/linux.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -319,7 +330,7 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c kernel/core/linux.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -375,6 +386,13 @@ test-tfs: $(BUILD)/tfs-host-tests $(BUILD)/tfs-test.img
 test-m9: $(BUILD)/m9-host-tests $(BUILD)/data.img
 	$(BUILD)/m9-host-tests $(BUILD)/data.img
 test: test-tfs test-m9
+
+$(BUILD)/linux-host-tests: tests/test_linux.c kernel/core/elfexe.c kernel/core/string.c $(wildcard include/tweak/*.h) | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ tests/test_linux.c kernel/core/elfexe.c kernel/core/string.c
+.PHONY: test-linux
+test-linux: $(BUILD)/linux-host-tests $(BUILD)/linux/.built $(NATIVE_OUT)/.built
+	$(BUILD)/linux-host-tests $(BUILD)/linux/hello $(BUILD)/linux/busybox $(NATIVE_OUT)/hello
+test: test-linux
 test-sanitize: test-sanitize-m9
 .PHONY: test-sanitize-m9
 test-sanitize-m9: $(BUILD)/user_blobs.c $(BUILD)/data.img $(BUILD)/tfs-test.img

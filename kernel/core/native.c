@@ -1,4 +1,5 @@
 #include "tweak/native.h"
+#include "tweak/linux.h"
 
 #include "tweak/console.h"
 #include "tweak/io.h"
@@ -48,6 +49,7 @@ static int try_volume(u32 v) {
     }
     klog("native: starting init pid=%u from volume %u (%s)\n", (unsigned)p->pid, v,
          volume_get(v)->kind == VOL_TFS ? "tweakfs" : "fat");
+    linux_launch_demos();
     return 0;
 }
 

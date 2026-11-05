@@ -245,7 +245,11 @@ for needle in \
     "tsh| mouse: moved -7,+9  wheel +0  clicks: left 0 right 0 middle 1" \
     "usb: port 8 first keyboard report" \
     "usb: port 6.2 disconnected" \
-    "usb: port 6 disconnected"
+    "usb: port 6 disconnected" \
+    "LINUX_HELLO_OK" \
+    "LINUX_BASICS_OK" \
+    "LINUX_BUSYBOX_OK" \
+    "LINUX_CAT_OK"
 do
     if ! grep -qF "$needle" "$LOG"; then
         echo "missing serial marker: $needle" >&2

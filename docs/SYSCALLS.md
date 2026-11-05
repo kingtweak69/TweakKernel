@@ -1,7 +1,10 @@
 # Tweak syscall ABI (M2)
 
 This is the Tweak-native entry from ring 3. It is not a Linux syscall table
-and not POSIX. Numbers 0 through 5 are the frozen M1 set. M2 appends 6
+and not POSIX. A Linux process is a separate personality on the same
+`SYSCALL` instruction; its numbers and errors are documented in
+[LINUX-RUNTIME.md](LINUX-RUNTIME.md) and never change the table below.
+Numbers 0 through 5 are the frozen M1 set. M2 appends 6
 through 15 and does not renumber the earlier calls.
 
 `TWEAK_SYS_ABI` returns `TWEAK_ABI_VERSION` (2). A negative `rax` is always

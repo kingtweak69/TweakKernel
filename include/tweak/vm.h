@@ -83,6 +83,14 @@ int vm_reserve(VmSpace *vm, u64 base, u64 size, u32 prot, u32 flags, u64 *out);
 int vm_commit(VmSpace *vm, u64 addr, u64 size, u32 prot);
 int vm_decommit(VmSpace *vm, u64 addr, u64 size);
 int vm_release(VmSpace *vm, u64 base);
+/* Drops VR_FIXED reservations that overlap [base, base+size) so a Linux
+ * ET_EXEC can be placed at its link address (inside the legacy image
+ * window). Non-fixed overlaps are refused. */
+int vm_release_fixed(VmSpace *vm, u64 base, u64 size);
+/* Unmaps [addr, addr+size) of private committed pages, splitting regions.
+ * Both arguments are page-aligned. A non-private overlap is refused and
+ * nothing is changed. Holes are success. */
+int vm_unmap_span(VmSpace *vm, u64 addr, u64 size);
 /* Returns the previous protection of the first page. */
 int vm_protect(VmSpace *vm, u64 addr, u64 size, u32 prot, u32 *old);
 int vm_query(VmSpace *vm, u64 addr, void *info48);

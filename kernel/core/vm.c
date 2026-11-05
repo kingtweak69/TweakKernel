@@ -293,6 +293,94 @@ int vm_release(VmSpace *vm, u64 base) {
     return 0;
 }
 
+int vm_release_fixed(VmSpace *vm, u64 base, u64 size) {
+    if (size == 0 || base + size < base) {
+        return -TWEAK_ERR_INVAL;
+    }
+    for (;;) {
+        int hit = -1;
+        for (u32 i = 0; i < vm->count; i++) {
+            const VmRegion *r = &vm->r[i];
+            if (base < r->base + r->size && r->base < base + size) {
+                hit = (int)i;
+                break;
+            }
+        }
+        if (hit < 0) {
+            return 0;
+        }
+        VmRegion r = vm->r[hit];
+        if (r.kind != VR_FIXED) {
+            return -TWEAK_ERR_STATE;
+        }
+        u64 o0 = base > r.base ? base : r.base;
+        u64 o1 = base + size < r.base + r.size ? base + size : r.base + r.size;
+        remove_at(vm, hit);
+        if (r.base < o0) {
+            VmRegion left = {r.base, o0 - r.base, VR_FIXED, 0, 0, 0};
+            if (insert(vm, &left) < 0) {
+                return -TWEAK_ERR_NOMEM;
+            }
+        }
+        if (o1 < r.base + r.size) {
+            VmRegion right = {o1, r.base + r.size - o1, VR_FIXED, 0, 0, 0};
+            if (insert(vm, &right) < 0) {
+                return -TWEAK_ERR_NOMEM;
+            }
+        }
+    }
+}
+
+int vm_unmap_span(VmSpace *vm, u64 addr, u64 size) {
+    if ((addr | size) & (PAGE - 1) || size == 0 || addr + size < addr || addr < TWEAK_VM_MIN ||
+        size > TWEAK_VM_LIMIT - addr) {
+        return -TWEAK_ERR_INVAL;
+    }
+    for (u32 i = 0; i < vm->count; i++) {
+        const VmRegion *r = &vm->r[i];
+        if (addr < r->base + r->size && r->base < addr + size && r->kind != VR_PRIVATE) {
+            return -TWEAK_ERR_INVAL;
+        }
+    }
+    for (;;) {
+        int hit = -1;
+        for (u32 i = 0; i < vm->count; i++) {
+            const VmRegion *r = &vm->r[i];
+            if (r->kind == VR_PRIVATE && addr < r->base + r->size && r->base < addr + size) {
+                hit = (int)i;
+                break;
+            }
+        }
+        if (hit < 0) {
+            return 0;
+        }
+        VmRegion *r = &vm->r[hit];
+        u64 b = r->base;
+        u64 e = r->base + r->size;
+        u64 o0 = addr > b ? addr : b;
+        u64 o1 = addr + size < e ? addr + size : e;
+        u32 prot = r->prot;
+        decommit_range(vm, o0, o1 - o0);
+        if (o0 == b && o1 == e) {
+            remove_at(vm, hit);
+        } else if (o0 == b) {
+            r->base = o1;
+            r->size = e - o1;
+        } else if (o1 == e) {
+            r->size = o0 - b;
+        } else {
+            if (vm->count >= VM_REGION_MAX) {
+                return -TWEAK_ERR_NOMEM;
+            }
+            r->size = o0 - b;
+            VmRegion right = {o1, e - o1, VR_PRIVATE, prot, 0, 0};
+            if (insert(vm, &right) < 0) {
+                return -TWEAK_ERR_NOMEM;
+            }
+        }
+    }
+}
+
 int vm_protect(VmSpace *vm, u64 addr, u64 size, u32 prot, u32 *old) {
     u64 flags;
     if (prot_flags(prot, &flags) || range_ok(addr, &size, TWEAK_VM_RESERVE_MAX)) {

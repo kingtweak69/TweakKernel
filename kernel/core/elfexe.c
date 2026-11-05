@@ -14,7 +14,11 @@
 #define PT_LOAD 1u
 #define PT_DYNAMIC 2u
 #define PT_INTERP 3u
+#define PT_NOTE 4u
 #define PT_TLS 7u
+#define NT_GNU_ABI_TAG 1u
+#define ELF_NOTE_OS_LINUX 0u
+#define ELFOSABI_LINUX 3u
 #define PF_X 1u
 #define PF_W 2u
 #define PF_R 4u
@@ -49,6 +53,34 @@ static int fail(ElfExe *e, int err, const char *why) {
     return err;
 }
 
+/* NT_GNU_ABI_TAG with OS = Linux. namesz includes the trailing NUL ("GNU"). */
+static int notes_say_linux(const u8 *buf, u64 len) {
+    u64 o = 0;
+    while (o + 12 <= len) {
+        u32 namesz = rd32(buf + o);
+        u32 descsz = rd32(buf + o + 4);
+        u32 type = rd32(buf + o + 8);
+        u64 name = o + 12;
+        if (namesz > len || name > len - namesz) {
+            return 0;
+        }
+        u64 desc = (name + namesz + 3) & ~3ULL;
+        if (desc > len || descsz > len - desc) {
+            return 0;
+        }
+        if (type == NT_GNU_ABI_TAG && namesz == 4 && descsz >= 4 && buf[name] == 'G' && buf[name + 1] == 'N' &&
+            buf[name + 2] == 'U' && buf[name + 3] == 0 && rd32(buf + desc) == ELF_NOTE_OS_LINUX) {
+            return 1;
+        }
+        u64 next = (desc + descsz + 3) & ~3ULL;
+        if (next <= o) {
+            return 0;
+        }
+        o = next;
+    }
+    return 0;
+}
+
 int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
     tweak_memset(e, 0, sizeof(*e));
     if (!h || hdr_len < 64 || hdr_len > file_size || h[0] != 0x7F || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') {
@@ -66,6 +98,12 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
     u64 phoff = rd64(h + 32);
     u16 phentsize = rd16(h + 54);
     u16 phnum = rd16(h + 56);
+    e->phoff = phoff;
+    e->phentsize = phentsize;
+    e->phnum = phnum;
+    if (h[7] == ELFOSABI_LINUX) {
+        e->linux_abi = 1;
+    }
     if (phentsize != 56 || phnum == 0 || phnum > 64 || phoff > hdr_len || (u64)phnum * 56 > hdr_len - phoff) {
         return fail(e, ELFEXE_E_FORMAT, "bad program headers");
     }
@@ -81,7 +119,12 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
         u64 va = rd64(ph + 16);
         u64 filesz = rd64(ph + 32);
         u64 memsz = rd64(ph + 40);
+        if (pt == PT_NOTE && off < hdr_len && filesz <= hdr_len - off && notes_say_linux(h + off, filesz)) {
+            e->linux_abi = 1;
+        }
         if (pt == PT_INTERP) {
+            e->has_interp = 1;
+            e->linux_abi = 1;
             return fail(e, ELFEXE_E_DYNAMIC, "needs an interpreter");
         }
         if (pt == PT_TLS && memsz) {
@@ -174,6 +217,14 @@ int elfexe_parse(const u8 *h, u64 hdr_len, u64 file_size, ElfExe *e) {
     }
     if (!entry_ok) {
         return fail(e, ELFEXE_E_FORMAT, "entry point not in an executable segment");
+    }
+    /* musl-gcc -static and busybox emit ET_EXEC, OSABI System V, and no GNU
+     * ABI note. Tweak-native disk executables are PIE (ET_DYN). An ET_EXEC
+     * that reached here has no PT_DYNAMIC, so it is a Linux static binary.
+     * Embedded acceptance images are ET_EXEC too, but they are loaded by
+     * userelf, not this parser's process path. */
+    if (!e->linux_abi && type == ET_EXEC) {
+        e->linux_abi = 1;
     }
     if (e->dyn_vaddr && (e->dyn_vaddr < e->lo || e->dyn_vaddr >= e->hi || e->dyn_size > e->hi - e->dyn_vaddr ||
                          e->dyn_size % 16)) {
