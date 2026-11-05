@@ -58,6 +58,12 @@ SCRIPT = [
       "tsh| Linux fstat mmap ABI2 ok",
       "tsh| [exit 0]"]),
 
+    ("run tlrun-tk.tk 2:/TweakOS/System/dyn-hello-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| Linux ET_DYN interpreter handoff ok",
+      "tsh| Linux PT_INTERP main entry ok",
+      "tsh| [exit 0]"]),
+
     ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
