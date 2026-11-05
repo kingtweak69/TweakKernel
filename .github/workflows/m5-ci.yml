@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make clang lld llvm
+          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make clang lld llvm busybox-static
       - name: Build kernel and run all host tests
         run: make test
 
@@ -33,7 +33,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make clang lld llvm
+          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make clang lld llvm busybox-static
       - name: Run sanitized host suites
         run: make test-sanitize
 
@@ -48,7 +48,7 @@ jobs:
       - name: Install UEFI/QEMU dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make qemu-system-x86 ovmf clang lld llvm
+          sudo apt-get install -y --no-install-recommends build-essential binutils python3 make qemu-system-x86 ovmf clang lld llvm busybox-static
       - name: Build bootable image and check serial acceptance
         run: make qemu
       - name: Upload boot logs
