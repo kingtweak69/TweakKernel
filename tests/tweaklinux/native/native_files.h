@@ -6,6 +6,7 @@
 #define TL_LINUX_OPEN   2ull
 #define TL_LINUX_CLOSE  3ull
 #define TL_LINUX_LSEEK  8ull
+#define TL_LINUX_FSTAT  5ull
 #define TL_LINUX_OPENAT 257ull
 #define TL_GUEST_FD_COUNT 32u
 #define TL_AT_FDCWD (-100)
@@ -14,6 +15,8 @@ struct tl_guest_file {
     int64_t handle;        /* Native TweakKernel handle (never exposed to guest). */
     uint64_t offset;       /* Linux file description's byte offset. */
     uint64_t size;         /* Size as reported by TweakKernel FILE_QUERY. */
+    uint64_t id;           /* FS_STAT stable file id, if available. */
+    uint64_t mtime;        /* FS_STAT mtime in seconds, if available. */
     int active;
 };
 static struct tl_guest_file tl_guest_files[TL_GUEST_FD_COUNT];
@@ -83,9 +86,16 @@ static int64_t tl_linux_openat(int64_t dirfd, const char *pathname, uint64_t fla
         (void)tk3(TWEAK_SYS_CLOSE, (uint64_t)h, 0, 0);
         return tl_linux_error(qr);
     }
+    TweakStat metadata = {0};
+    /* FILE_QUERY is authoritative for the size; FS_STAT supplies optional
+     * metadata to emulate the Linux stat structure. */
+    int64_t sr = tk6(TWEAK_SYS_FS_STAT, tl_root_volume, (uint64_t)pathname,
+                     length, (uint64_t)&metadata, sizeof(metadata), 0);
     tl_guest_files[slot].handle = h;
     tl_guest_files[slot].offset = 0;
     tl_guest_files[slot].size = info.size;
+    tl_guest_files[slot].id = sr == 0 ? metadata.id : 0;
+    tl_guest_files[slot].mtime = sr == 0 ? metadata.mtime : 0;
     tl_guest_files[slot].active = 1;
     return (int64_t)slot;
 }
@@ -130,6 +140,44 @@ static int64_t tl_linux_lseek(uint64_t fd, int64_t delta, uint64_t whence) {
         return -22;
     f->offset = (uint64_t)result;
     return result;
+}
+
+/* Linux x86-64 struct stat, syscall ABI (144 bytes), not a native
+ * TweakKernel structure. Hard-coded metadata are explicitly synthetic:
+ * these files currently expose a read-only regular-file personality. */
+struct tl_linux_timespec {
+    int64_t tv_sec;
+    int64_t tv_nsec;
+};
+struct tl_linux_stat {
+    uint64_t st_dev, st_ino, st_nlink;
+    uint32_t st_mode, st_uid, st_gid, __pad0;
+    uint64_t st_rdev;
+    int64_t st_size, st_blksize, st_blocks;
+    struct tl_linux_timespec st_atim, st_mtim, st_ctim;
+    int64_t __unused[3];
+};
+_Static_assert(sizeof(struct tl_linux_stat) == 144, "Linux x86_64 stat ABI");
+_Static_assert(offsetof(struct tl_linux_stat, st_size) == 48, "Linux stat size offset");
+
+static int64_t tl_linux_fstat(uint64_t fd, uint64_t output) {
+    if (fd < 3 || fd >= TL_GUEST_FD_COUNT || !tl_guest_files[fd].active)
+        return -9; /* EBADF */
+    if (!output) return -14; /* EFAULT */
+    struct tl_guest_file *f = &tl_guest_files[fd];
+    if (f->size > INT64_MAX) return -75; /* EOVERFLOW */
+    struct tl_linux_stat *st = (struct tl_linux_stat *)(uintptr_t)output;
+    zero_bytes((uint8_t *)st, sizeof(*st));
+    st->st_dev = tl_root_volume;
+    st->st_ino = f->id;
+    st->st_nlink = 1;
+    st->st_mode = 0100444u; /* S_IFREG | read permissions */
+    st->st_size = (int64_t)f->size;
+    st->st_blksize = 4096;
+    st->st_blocks = (int64_t)((f->size + 511ull) / 512ull);
+    st->st_mtim.tv_sec = (int64_t)f->mtime;
+    st->st_ctim.tv_sec = (int64_t)f->mtime;
+    return 0;
 }
 
 #endif
