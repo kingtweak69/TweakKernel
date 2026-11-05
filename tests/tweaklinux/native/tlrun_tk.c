@@ -112,6 +112,18 @@ static void println(const char *s) {
     printn(s,str_len(s));
     printn("\n",1);
 }
+static void trace_vm_hex(const char *label, uint64_t value) {
+    char out[18];
+    out[0] = '0'; out[1] = 'x';
+    for (uint32_t i = 0; i < 16; ++i) {
+        uint32_t shift = (15u-i)*4u;
+        uint32_t d = (uint32_t)((value >> shift) & 15u);
+        out[2+i] = (char)(d < 10u ? '0'+d : 'a'+d-10u);
+    }
+    printn(label,str_len(label));
+    printn(out,sizeof(out));
+    printn("\n",1);
+}
 __attribute__((noreturn)) static void fail(const char *why) {
     printn("TweakLinux native: ",19);
     println(why);
@@ -371,8 +383,12 @@ static void load_guest(const TweakStartup *startup, const char *name,
         if (!lo || hi<lo) fail("bad guest load address");
         int64_t mapped = tk6(TWEAK_SYS_VM_RESERVE,lo,hi-lo,
                              TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
-        if (mapped<0 || (uint64_t)mapped!=lo)
+        if (mapped<0 || (uint64_t)mapped!=lo) {
+            trace_vm_hex("TweakLinux: ELF PT_LOAD start ",lo);
+            trace_vm_hex("TweakLinux: ELF PT_LOAD length ",hi-lo);
+            trace_vm_hex("TweakLinux: kernel VM result ",(uint64_t)mapped);
             fail("guest segment conflicts with native loader or kernel VM");
+        }
         copy_bytes((uint8_t *)(uintptr_t)va,file_data+ph.offset,(size_t)ph.filesz);
         zero_bytes((uint8_t *)(uintptr_t)(va+ph.filesz),(size_t)(ph.memsz-ph.filesz));
         if (ph.flags & TL_PF_X) {
