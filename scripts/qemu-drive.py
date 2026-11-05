@@ -64,6 +64,12 @@ SCRIPT = [
       "tsh| Linux PT_INTERP main entry ok",
       "tsh| [exit 0]"]),
 
+    # Real-world Linux app, not a hand-written test ELF: Ubuntu busybox-static.
+    ("run tlrun-tk.tk 2:/TweakOS/System/busybox-real echo busybox-native-ok",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| busybox-native-ok",
+      "tsh| [exit 0]"]),
+
     ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
