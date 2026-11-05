@@ -147,7 +147,7 @@ static void test_syscalls(void) {
     TweakDirEntry de;
     memcpy(g_path, "TweakOS/System", 14);
     while (sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 14, n, (u64)(uptr)out, sizeof(de)) == 1) n++;
-    CHECK(n == 5); /* init tsh hello tkldr.dll version.txt */
+    CHECK(n == 7); /* 5 native files plus TweakLinux loader and Linux ELF fixture */
     memcpy(&de, out, sizeof(de));
     memcpy(g_path, "TweakOS/System/init", 19);
     CHECK(sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 19, 0, (u64)(uptr)out, sizeof(de)) == -TWEAK_ERR_INVAL);
