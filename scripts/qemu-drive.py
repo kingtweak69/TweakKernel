@@ -52,6 +52,12 @@ SCRIPT = [
       "tsh| TweakLinux native file I/O OK",
       "tsh| [exit 0]"]),
 
+    ("run tlrun-tk.tk 2:/TweakOS/System/mmap-stat-linux.elf",
+     ["TweakLinux native: entering Linux ELF on TweakKernel",
+      "tsh| TweakLinux native file I/O OK",
+      "tsh| Linux fstat mmap ABI2 ok",
+      "tsh| [exit 0]"]),
+
     ("cd 0:/games/tweakt~1", None),
     ("pwd", "tsh| 0:/games/tweakt~1"),
     ('run "Hello World.exe"', "tsh| [exit 119]"),
