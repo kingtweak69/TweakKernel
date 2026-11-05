@@ -183,51 +183,9 @@ static void decommit_range(VmSpace *vm, u64 addr, u64 size) {
     }
 }
 
-/* TweakLinux personality: reserve an unused slice of the legacy
- * native-image VA window without mapping over an existing native image.
- * The usual VM_RESERVE contract still rejects this VR_FIXED region.
- * No process-wide privilege is granted: the check inspects THIS process's
- * actual page tables and excludes its native user stack. */
-#define VM_GUEST_IMAGE_TAG 0x544c494e55584d50ULL
-
-static void restore_guest_image_guard(VmSpace *vm, u64 base, u64 size) {
-    VmRegion guard = {base, size, VR_FIXED, 0, 0, 0};
-    if (insert(vm, &guard) < 0) {
-        panic("guest image guard restore failed");
-    }
-}
-
-static int carve_guest_image(VmSpace *vm, u64 base, u64 size) {
-    const u64 end = TWEAK_USER_STACK_TOP -
-                    (u64)TWEAK_USER_STACK_PAGES * PAGE;
-    if (base < TWEAK_USER_IMAGE || base >= end || size > end - base)
-        return -TWEAK_ERR_INVAL;
-    int i = find(vm, base);
-    if (i < 0 || vm->r[i].kind != VR_FIXED ||
-        size > vm->r[i].size - (base - vm->r[i].base))
-        return -TWEAK_ERR_STATE;
-    /* Never overwrite mapped instructions, data, or native stack pages. */
-    for (u64 va = base; va < base + size; va += PAGE) {
-        if (arch_user_probe(vm->root, va, 0, 0) == 0)
-            return -TWEAK_ERR_STATE;
-    }
-    /* Worst case two fixed fragments and a new private mapping. */
-    if (vm->count + 2 > VM_REGION_MAX)
-        return -TWEAK_ERR_NOMEM;
-    VmRegion original = vm->r[i];
-    remove_at(vm, i);
-    if (base > original.base)
-        restore_guest_image_guard(vm, original.base, base - original.base);
-    u64 after = base + size;
-    if (after < original.base + original.size)
-        restore_guest_image_guard(vm, after, original.base + original.size - after);
-    return 0;
-}
-
 int vm_reserve(VmSpace *vm, u64 base, u64 size, u32 prot, u32 flags, u64 *out) {
     u64 pte;
-    if ((flags & ~(TWEAK_VM_COMMIT | TWEAK_VM_GUEST_IMAGE)) ||
-        prot_flags(prot, &pte)) {
+    if ((flags & ~TWEAK_VM_COMMIT) || prot_flags(prot, &pte)) {
         return -TWEAK_ERR_INVAL;
     }
     if (base == 0) {
@@ -241,31 +199,19 @@ int vm_reserve(VmSpace *vm, u64 base, u64 size, u32 prot, u32 flags, u64 *out) {
     if ((flags & TWEAK_VM_COMMIT) && size > TWEAK_VM_COMMIT_MAX) {
         return -TWEAK_ERR_INVAL;
     }
-    int claimed = (flags & TWEAK_VM_GUEST_IMAGE) != 0;
-    if (claimed) {
-        if (base == 0)
-            return -TWEAK_ERR_INVAL;
-        int rc = carve_guest_image(vm, base, size);
-        if (rc)
-            return rc;
-    }
     u64 at = 0;
     int rc = place(vm, base, size, &at);
     if (rc) {
-        if (claimed) restore_guest_image_guard(vm, base, size);
         return rc;
     }
-    VmRegion nr = {at, size, VR_PRIVATE, prot, 0,
-                   claimed ? VM_GUEST_IMAGE_TAG : 0};
+    VmRegion nr = {at, size, VR_PRIVATE, prot, 0, 0};
     if (insert(vm, &nr) < 0) {
-        if (claimed) restore_guest_image_guard(vm, base, size);
         return -TWEAK_ERR_NOMEM;
     }
     if (flags & TWEAK_VM_COMMIT) {
         rc = vm_commit(vm, at, size, prot);
         if (rc) {
             remove_at(vm, find(vm, at));
-            if (claimed) restore_guest_image_guard(vm, base, size);
             return rc;
         }
     }
@@ -342,11 +288,8 @@ int vm_release(VmSpace *vm, u64 base) {
     if (vm->r[i].kind != VR_PRIVATE) {
         return -TWEAK_ERR_INVAL;
     }
-    VmRegion released = vm->r[i];
-    decommit_range(vm, released.base, released.size);
+    decommit_range(vm, vm->r[i].base, vm->r[i].size);
     remove_at(vm, i);
-    if (released.offset == VM_GUEST_IMAGE_TAG)
-        restore_guest_image_guard(vm, released.base, released.size);
     return 0;
 }
 
