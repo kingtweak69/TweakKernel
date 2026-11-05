@@ -192,14 +192,6 @@ $(PE_DIR)/old32.exe: $(PE_DIR)/old32.obj
 
 PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_DIR)/old32.exe
 
-# Temporary cross-repository QEMU proof for TweakLinux on real ABI 2.
-# This lives on an isolated validation branch; do not vendor into main.
-TL_PROOF_ROOT := $(ROOT)/tests/tweaklinux
-TL_PROOF_OUT := $(TL_PROOF_ROOT)/build/native
-$(TL_PROOF_OUT)/.built: $(wildcard $(TL_PROOF_ROOT)/native/* $(TL_PROOF_ROOT)/src/decode.c)
-	$(MAKE) -C $(TL_PROOF_ROOT) -f native/Makefile native-check TWEAKKERNEL=$(ROOT)
-	touch $@
-
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
@@ -215,7 +207,7 @@ $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
 .PHONY: native
 native: $(NATIVE_OUT)/.built
 
-$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
+$(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkdata.py $@ \
 		"1:/Games/Tweak Test/Hello World.exe=$(PE_DIR)/hello.exe" \
 		"1:/Games/Tweak Test/imports.exe=$(PE_DIR)/imports.exe" \
@@ -225,13 +217,6 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built $(TL_PROOF_OUT)/.built scri
 		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
 		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
-		"3:/TweakOS/System/tlrun-tk.tk=$(TL_PROOF_OUT)/tlrun-tk.tk" \
-		"3:/TweakOS/System/hello-linux.elf=$(TL_PROOF_OUT)/hello-linux.elf" \
-		"3:/TweakOS/System/read-file-linux.elf=$(TL_PROOF_OUT)/read-file-linux.elf" \
-		"3:/TweakOS/System/mmap-stat-linux.elf=$(TL_PROOF_OUT)/mmap-stat-linux.elf" \
-		"3:/TweakOS/System/dyn-hello-linux.elf=$(TL_PROOF_OUT)/dyn-hello-linux.elf" \
-		"3:/TweakOS/System/ld-tweaklinux.so=$(TL_PROOF_OUT)/ld-tweaklinux.so" \
-		"3:/TweakOS/System/linux-io.txt=$(TL_PROOF_ROOT)/native/file_fixture.txt" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
 # M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
