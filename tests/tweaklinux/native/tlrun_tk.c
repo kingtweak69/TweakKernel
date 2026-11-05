@@ -260,8 +260,12 @@ static void load_guest(const TweakStartup *startup, const char *name,
         fail("guest ELF size not supported");
     uint64_t off=0;
     while (off<info.size) {
+        /* TweakKernel FILE_READ has a 1 MiB per-call limit. Read an
+         * authentic Linux application in small, bounded chunks. */
+        uint64_t count = info.size - off;
+        if (count > 256u * 1024u) count = 256u * 1024u;
         int64_t n=tk6(TWEAK_SYS_FILE_READ,(uint64_t)fd,(uint64_t)(file_data+off),
-                      info.size-off,off,0,0);
+                      count,off,0,0);
         if (n<=0) fail("guest ELF read failed");
         off+=(uint64_t)n;
     }
