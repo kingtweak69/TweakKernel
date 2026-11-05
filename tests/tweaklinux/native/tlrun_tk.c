@@ -14,6 +14,14 @@
 #define TL_PAGE 4096ull
 #define TL_STACK (1024ull * 1024ull)
 #define TL_ET_EXEC 2u
+#define TL_ET_DYN 3u
+#define TL_INTERP_BASE 0x30000000ull
+#define TL_AUX_PHDR 3u
+#define TL_AUX_PHENT 4u
+#define TL_AUX_PHNUM 5u
+#define TL_AUX_PAGESZ 6u
+#define TL_AUX_BASE 7u
+#define TL_AUX_ENTRY 9u
 #define TL_EM_X86_64 62u
 #define TL_PT_LOAD 1u
 #define TL_PT_DYNAMIC 2u
@@ -50,6 +58,9 @@ typedef struct {
     uint8_t length;
 } Patch;
 static uint8_t file_data[TL_FILE_MAX];
+static struct elf_phdr main_phdrs[TL_SEG_MAX];
+static char interp_path[260];
+static uint64_t linux_entry, linux_phdr, linux_phent, linux_phnum, linux_interp_base;
 static Patch patches[TL_PATCH_MAX];
 static uint32_t npatches;
 static uint64_t guest_pid;
@@ -208,18 +219,24 @@ static uint32_t volume_from(const TweakStartup *st) {
     }
     return 0;
 }
-static void load_guest(const TweakStartup *startup, const char *name, uint64_t *entry) {
+/* M4a: two-stage loading of a main ET_EXEC and a position-independent
+ * ET_DYN interpreter. Both are TRUSTED ELF guests inside this address space.
+ * The runtime does not currently perform DT_NEEDED lookup or relocation.
+ * PT_INTERP path is interpreted relative to the selected TweakFS volume. */
+static void load_guest(const TweakStartup *startup, const char *name,
+                       uint64_t *entry, int interpreter) {
     uint32_t vol = volume_from(startup);
     const char *path = name;
     if (path[0]>='0' && path[0]<='9' && path[1]==':') {
         vol = (uint32_t)(path[0]-'0');
         path+=2;
     }
-    while (*path=='/' || *path=='\\') ++path;
+    while (*path=='/' || *path=='\\\\') ++path;
     size_t plen = str_len(path);
     if (!plen || plen>=260) fail("invalid guest volume/path");
     int64_t fd = tk6(TWEAK_SYS_FS_OPEN,vol,(uint64_t)path,plen,0,0,0);
-    if (fd<0) fail("cannot open guest file on TweakFS");
+    if (fd<0) fail(interpreter ? "cannot open Linux interpreter" :
+                               "cannot open guest file on TweakFS");
     TweakFileInfo info = {0};
     if (tk3(TWEAK_SYS_FILE_QUERY,(uint64_t)fd,(uint64_t)&info,0)<0 ||
         info.size<sizeof(struct elf_ehdr) || info.size>TL_FILE_MAX)
@@ -235,36 +252,59 @@ static void load_guest(const TweakStartup *startup, const char *name, uint64_t *
     struct elf_ehdr eh;
     copy_bytes((uint8_t *)&eh,file_data,sizeof eh);
     if (eh.ident[0]!=127 || eh.ident[1]!='E' || eh.ident[2]!='L' || eh.ident[3]!='F' ||
-        eh.ident[4]!=2 || eh.ident[5]!=1 || eh.type!=TL_ET_EXEC ||
+        eh.ident[4]!=2 || eh.ident[5]!=1 ||
+        eh.type != (interpreter ? TL_ET_DYN : TL_ET_EXEC) ||
         eh.machine!=TL_EM_X86_64 || eh.phentsize!=sizeof(struct elf_phdr) ||
         !eh.phnum || eh.phnum>TL_SEG_MAX ||
         eh.phoff>info.size || (uint64_t)eh.phnum*sizeof(struct elf_phdr)>info.size-eh.phoff)
-        fail("requires static x86-64 ELF ET_EXEC");
+        fail(interpreter ? "interpreter requires x86-64 ET_DYN" :
+                           "main guest requires x86-64 ELF ET_EXEC");
+    if (!interpreter) {
+        linux_phnum = eh.phnum;
+        linux_phent = eh.phentsize;
+        for (uint32_t i=0;i<eh.phnum;++i)
+            copy_bytes((uint8_t *)&main_phdrs[i],
+                       file_data+eh.phoff+(uint64_t)i*sizeof(struct elf_phdr),
+                       sizeof(struct elf_phdr));
+        /* Copies are intentionally immutable while the interpreter loads. */
+        linux_phdr = (uint64_t)(uintptr_t)main_phdrs;
+        linux_entry = eh.entry;
+    }
+    const uint64_t base = interpreter ? TL_INTERP_BASE : 0;
     uint32_t loads=0;
     int entry_is_exec=0;
     for (uint32_t i=0;i<eh.phnum;++i) {
         struct elf_phdr ph;
         copy_bytes((uint8_t *)&ph,file_data+eh.phoff+(uint64_t)i*sizeof ph,sizeof ph);
-        if (ph.type==TL_PT_INTERP || ph.type==TL_PT_DYNAMIC)
-            fail("dynamic Linux guests require later native milestone");
+        if (ph.type==TL_PT_INTERP) {
+            if (interpreter || interp_path[0] || !ph.filesz ||
+                ph.filesz>=sizeof(interp_path) ||
+                ph.offset>info.size || ph.filesz>info.size-ph.offset ||
+                file_data[ph.offset+ph.filesz-1]!=0)
+                fail("bad or nested PT_INTERP");
+            copy_bytes((uint8_t *)interp_path,file_data+ph.offset,(size_t)ph.filesz);
+            if (!interp_path[0]) fail("empty PT_INTERP");
+            continue;
+        }
         if (ph.type!=TL_PT_LOAD) continue;
         if (!ph.memsz || ph.filesz>ph.memsz ||
             ph.offset>info.size || ph.filesz>info.size-ph.offset ||
             (ph.flags & (TL_PF_W|TL_PF_X)) == (TL_PF_W|TL_PF_X) ||
             ph.memsz>16ull*1024*1024 ||
-            ph.vaddr+ph.memsz<ph.vaddr || ph.vaddr+ph.memsz>0x00007fffffff0000ull)
+            ph.vaddr>0x00007fffffff0000ull-base ||
+            ph.memsz>0x00007fffffff0000ull-base-ph.vaddr)
             fail("unsupported or unsafe ELF load segment");
-        uint64_t lo = page_down(ph.vaddr);
-        uint64_t hi = page_up(ph.vaddr+ph.memsz);
+        uint64_t va=base+ph.vaddr;
+        uint64_t lo=page_down(va),hi=page_up(va+ph.memsz);
         if (!lo || hi<lo) fail("bad guest load address");
         int64_t mapped = tk6(TWEAK_SYS_VM_RESERVE,lo,hi-lo,
                              TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
         if (mapped<0 || (uint64_t)mapped!=lo)
             fail("guest segment conflicts with native loader or kernel VM");
-        copy_bytes((uint8_t *)(uintptr_t)ph.vaddr,file_data+ph.offset,(size_t)ph.filesz);
-        zero_bytes((uint8_t *)(uintptr_t)(ph.vaddr+ph.filesz),(size_t)(ph.memsz-ph.filesz));
+        copy_bytes((uint8_t *)(uintptr_t)va,file_data+ph.offset,(size_t)ph.filesz);
+        zero_bytes((uint8_t *)(uintptr_t)(va+ph.filesz),(size_t)(ph.memsz-ph.filesz));
         if (ph.flags & TL_PF_X) {
-            patch_text((uint8_t *)(uintptr_t)ph.vaddr,ph.vaddr,ph.filesz);
+            patch_text((uint8_t *)(uintptr_t)va,va,ph.filesz);
             if (eh.entry>=ph.vaddr && eh.entry<ph.vaddr+ph.memsz) entry_is_exec=1;
         }
         uint64_t prot = (ph.flags & TL_PF_R ? TWEAK_PROT_READ : 0) |
@@ -275,20 +315,26 @@ static void load_guest(const TweakStartup *startup, const char *name, uint64_t *
         ++loads;
     }
     if (!loads || !entry_is_exec) fail("ELF entry not executable");
-    *entry=eh.entry;
+    *entry=base+eh.entry;
 }
 static uint64_t guest_stack(const char *path) {
     int64_t addr=tk6(TWEAK_SYS_VM_RESERVE,0,TL_STACK,
                      TWEAK_PROT_READ|TWEAK_PROT_WRITE,TWEAK_VM_COMMIT,0,0);
     if (addr<0) fail("cannot allocate guest stack");
     uint64_t *sp=(uint64_t *)(uintptr_t)(((uint64_t)addr+TL_STACK-8)&~15ull);
-    /* Linux initial stack: argc, argv[0], null, envp null, AT_NULL/0.
-     * Guest points into live loader memory. Not yet an isolated address space. */
-    *--sp=0; *--sp=0;
-    *--sp=0;
-    *--sp=0;
-    *--sp=(uint64_t)path;
-    *--sp=1;
+    /* Linux x86-64 initial stack: argc, argv, envp and auxv pairs.
+     * The PHDR copy and argv string are stable runtime memory (NOT isolated).
+     * AT_BASE gives the interpreter's ET_DYN load bias. */
+    *--sp=0; *--sp=0;                     /* AT_NULL */
+    *--sp=linux_entry; *--sp=TL_AUX_ENTRY;
+    *--sp=linux_interp_base; *--sp=TL_AUX_BASE;
+    *--sp=TL_PAGE; *--sp=TL_AUX_PAGESZ;
+    *--sp=linux_phnum; *--sp=TL_AUX_PHNUM;
+    *--sp=linux_phent; *--sp=TL_AUX_PHENT;
+    *--sp=linux_phdr; *--sp=TL_AUX_PHDR;
+    *--sp=0;                              /* envp[0] */
+    *--sp=0;                              /* argv[argc] */
+    *--sp=(uint64_t)path; *--sp=1;        /* argv[0], argc */
     return (uint64_t)sp;
 }
 __attribute__((noreturn)) void _start(const TweakStartup *startup) {
@@ -303,7 +349,11 @@ __attribute__((noreturn)) void _start(const TweakStartup *startup) {
     tl_stdin_handle=(startup->nhandles>0) ? startup->handles[0] : 0;
     stdout_handle=(startup->nhandles>1) ? startup->handles[1] : 0;
     uint64_t entry=0;
-    load_guest(startup,argv[1],&entry);
+    load_guest(startup,argv[1],&entry,0);
+    if (interp_path[0]) {
+        linux_interp_base=TL_INTERP_BASE;
+        load_guest(startup,interp_path,&entry,1);
+    }
     if (tk3(TWEAK_SYS_EXC_HANDLER,(uint64_t)exc_handler,0,0)<0)
         fail("cannot register TweakKernel #UD handler");
     println("TweakLinux native: entering Linux ELF on TweakKernel");
