@@ -1,13 +1,12 @@
 /* TweakLinux native M0: Linux x86-64 guest -> TweakKernel ABI 2.
  * Freestanding and single-threaded. First bring-up for static ET_EXEC:
- * Linux write, getpid and exit; unrecognized Linux calls return ENOSYS.
+ * Linux read-only file I/O, write, getpid and exit; others return ENOSYS.
  * NOT a sandbox. The guest shares the runtime's process address space.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include "tweak/syscall.h"
 #include "decode_native.h"
-#include "fileio.h"
 
 #define TL_FILE_MAX (1024u * 1024u)
 #define TL_SEG_MAX 16u
@@ -24,13 +23,7 @@
 #define TL_PF_R 4u
 
 /* Linux numbers for guests ONLY; TweakKernel uses TWEAK_SYS_* values. */
-#define LINUX_READ 0ull
 #define LINUX_WRITE 1ull
-#define LINUX_OPEN 2ull
-#define LINUX_CLOSE 3ull
-#define LINUX_LSEEK 8ull
-#define LINUX_PREAD64 17ull
-#define LINUX_OPENAT 257ull
 #define LINUX_GETPID 39ull
 #define LINUX_EXIT 60ull
 #define LINUX_EXIT_GROUP 231ull
@@ -142,6 +135,8 @@ static void patch_text(uint8_t *text, uint64_t va, uint64_t n) {
         pos += (uint64_t)ins.len;
     }
 }
+#include "native_files.h"
+
 static int64_t linux_write(uint64_t fd, uint64_t ptr, uint64_t count) {
     if (fd != 1 && fd != 2) return -9; /* EBADF */
     if (count > (1ull<<20)) return -22; /* EINVAL */
@@ -172,13 +167,14 @@ __attribute__((noreturn)) static void exc_handler(TweakExceptionRecord *r) {
     uint64_t n = r->rax;
     int64_t result;
     switch (n) {
-    case LINUX_READ: result = tl_fs_read(r->rdi,r->rsi,r->rdx); break;
+    case TL_LINUX_READ: result = tl_linux_read(r->rdi,r->rsi,r->rdx); break;
     case LINUX_WRITE: result = linux_write(r->rdi,r->rsi,r->rdx); break;
-    case LINUX_OPEN: result = tl_fs_openat(-100,(uint64_t)r->rdi,r->rsi); break;
-    case LINUX_OPENAT: result = tl_fs_openat((int64_t)r->rdi,r->rsi,r->rdx); break;
-    case LINUX_CLOSE: result = tl_fs_close(r->rdi); break;
-    case LINUX_LSEEK: result = tl_fs_lseek(r->rdi,(int64_t)r->rsi,r->rdx); break;
-    case LINUX_PREAD64: result = tl_fs_pread(r->rdi,r->rsi,r->rdx,(int64_t)r->r10); break;
+    case TL_LINUX_OPEN:
+        result = tl_linux_openat(TL_AT_FDCWD,(const char *)(uintptr_t)r->rdi,r->rsi); break;
+    case TL_LINUX_OPENAT:
+        result = tl_linux_openat((int32_t)r->rdi,(const char *)(uintptr_t)r->rsi,r->rdx); break;
+    case TL_LINUX_CLOSE: result = tl_linux_close(r->rdi); break;
+    case TL_LINUX_LSEEK: result = tl_linux_lseek(r->rdi,(int64_t)r->rsi,r->rdx); break;
     case LINUX_GETPID: result = (int64_t)guest_pid; break;
     case LINUX_EXIT:
     case LINUX_EXIT_GROUP: die((uint32_t)r->rdi);
@@ -297,7 +293,8 @@ __attribute__((noreturn)) void _start(const TweakStartup *startup) {
         fail("TweakKernel ABI mismatch");
     const char *const *argv=(const char *const *)(uintptr_t)startup->argv;
     guest_pid=startup->pid;
-    tl_fs_init(volume_from(startup));
+    tl_root_volume=volume_from(startup);
+    tl_stdin_handle=(startup->nhandles>0) ? startup->handles[0] : 0;
     stdout_handle=(startup->nhandles>1) ? startup->handles[1] : 0;
     uint64_t entry=0;
     load_guest(startup,argv[1],&entry);
