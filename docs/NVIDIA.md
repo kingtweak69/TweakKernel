@@ -92,6 +92,20 @@ to its log buffers proves it runs.
   arguments address. Fixed. Every structure's offsets are now checked
   against gcc's layout of nouveau's r570 definitions.
 
+- **0.18.1 with the fix, second run:**
+  - the FSP accepted the chain of trust;
+  - mailbox0 read 0 and the lockdown was released ("GSP-FMC booted");
+  - RISC-V CPUCTL read 0x180 (active);
+  - **GSP-RM ran.** Over ten seconds LOGINIT grew from 5,439 to 6,999
+    and LOGRM from 181 to 300, while LOGINTR stayed at 0. The status
+    queue's write pointer was already at 62.
+
+  So stage 2a is done.
+
+The same laptop's network controllers (`log net`):
+- Realtek RTL8111/8168 gigabit Ethernet, 10ec:8168, subsystem 1462:1499;
+- MediaTek MT7922 Wi-Fi 6E, 14c3:0616, subsystem 14c3:e616.
+
 ## Stage 2b: GSP-RM init (next)
 
 Before boot, nouveau queues two RPCs in the command queue:
