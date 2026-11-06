@@ -45,7 +45,7 @@ mastering on).
 | RM arguments | `GSP_ARGUMENTS_CACHED` (r570): the queues, cold boot, `bDmemStack` 1 | `r570_gsp_set_rmargs` |
 | libos arguments | four `LibosMemoryRegionInitArgument` (32 bytes): the logs and RMARGS | `r535_gsp_libos_init` |
 | WPR meta | `GspFwWprMeta` (256 bytes, r570): sysmem addresses and sizes above; nonWprHeapSize 0x220000; gspFwHeapSize 170 MiB; frtsSize 1 MiB; vgaWorkspaceSize 128 KiB; pmuReservedSize 0x1820000 | `gh100_gsp_wpr_meta_init`, rm/r570/rm.c `r570_wpr_libos3_gb20x` |
-| FMC parameters | `GSP_FMC_BOOT_PARAMS` (88 bytes): GSP-RM descriptor = the WPR meta (coherent sysmem), boot arguments = the libos page (non-coherent) | `gh100_gsp_init` |
+| FMC parameters | `GSP_FMC_BOOT_PARAMS` (80 bytes: bootGspRmParams at 8, 32 bytes; gspRmParams at 40; gspSpdmParams at 56): GSP-RM descriptor = the WPR meta (coherent sysmem), boot arguments = the libos page (non-coherent) | `gh100_gsp_init` |
 
 The heap is `max(22 MiB + 14 MiB + ⌈96 KiB × GiB of VRAM⌉ + 96 MiB, 170 MiB)`
 (`tu102_gsp_wpr_heap_size`). The reserved size is `align(0x220000 + 0x1820000,
@@ -78,6 +78,19 @@ appVersion to GSP register 0x080, and the RISC-V core should be active
 
 `gpu nvidia boot` then watches GSP-RM for ten seconds. GSP-RM writing
 to its log buffers proves it runs.
+
+## Results on the laptop
+
+- **0.18.1, first run:**
+  - the FSP accepted the chain of trust, so it read the FMC image from
+    system memory over DMA and verified it;
+  - GSP-FMC then stopped with mailbox0 = 0x1c, an ACR error code.
+
+  The FMC parameters were wrong: `gspRmParams` was at offset 48 instead
+  of 40, because the 32-byte `GSP_ACR_BOOT_GSP_RM_PARAMS` had been taken
+  as 40 bytes. So GSP-FMC read a "local FB" target and a bogus boot
+  arguments address. Fixed. Every structure's offsets are now checked
+  against gcc's layout of nouveau's r570 definitions.
 
 ## Stage 2b: GSP-RM init (next)
 

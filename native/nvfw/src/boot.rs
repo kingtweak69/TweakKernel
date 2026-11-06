@@ -93,9 +93,9 @@ impl WprMeta {
 
 pub const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 pub const DMA_TARGET_NONCOHERENT_SYSTEM: u32 = 2;
-pub const FMC_PARAMS_SIZE: usize = 88;
+pub const FMC_PARAMS_SIZE: usize = 80;
 
-/// GSP_FMC_BOOT_PARAMS (88 bytes): GSP-RM's descriptor (the WPR meta) and
+/// GSP_FMC_BOOT_PARAMS (80 bytes; offsets as gcc lays out r570's struct): GSP-RM's descriptor (the WPR meta) and
 /// boot arguments (the libos argument page), both in system memory.
 pub fn fmc_params(wpr_meta_addr: u64, libos_addr: u64) -> [u8; FMC_PARAMS_SIZE] {
     let mut b = [0u8; FMC_PARAMS_SIZE];
@@ -104,10 +104,10 @@ pub fn fmc_params(wpr_meta_addr: u64, libos_addr: u64) -> [u8; FMC_PARAMS_SIZE] 
     put32(&mut b, 12, WPR_META_SIZE as u32); // gspRmDescSize
     put64(&mut b, 16, wpr_meta_addr); // gspRmDescOffset
     // 24 wprCarveoutOffset, 32 wprCarveoutSize: 0
-    b[36] = 1; // bIsGspRmBoot
-    put32(&mut b, 48, DMA_TARGET_NONCOHERENT_SYSTEM); // gspRmParams.target
-    put64(&mut b, 56, libos_addr); // gspRmParams.bootArgsOffset
-    // 64.. gspSpdmParams: 0
+    b[36] = 1; // bIsGspRmBoot (offset 28 in the 32-byte GSP_ACR_BOOT_GSP_RM_PARAMS)
+    put32(&mut b, 40, DMA_TARGET_NONCOHERENT_SYSTEM); // gspRmParams.target
+    put64(&mut b, 48, libos_addr); // gspRmParams.bootArgsOffset
+    // 56.. gspSpdmParams: 0
     b
 }
 
@@ -324,8 +324,14 @@ mod tests {
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 256);
         assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()), 0xAAAA_0000);
-        assert_eq!((p[36], u32::from_le_bytes(p[48..52].try_into().unwrap())), (1, 2));
-        assert_eq!(u64::from_le_bytes(p[56..64].try_into().unwrap()), 0xBBBB_0000);
+        // Offsets from gcc on nouveau's r570 definitions (offsetof):
+        // bootGspRmParams 8 (gspRmDescOffset +8, bIsGspRmBoot +28, size 32),
+        // gspRmParams 40 (bootArgsOffset +8), gspSpdmParams 56, size 80.
+        // (0.18.1 put gspRmParams at 48: GSP-FMC answered 0x1c.)
+        assert_eq!(FMC_PARAMS_SIZE, 80);
+        assert_eq!((p[36], u32::from_le_bytes(p[40..44].try_into().unwrap())), (1, 2));
+        assert_eq!(u64::from_le_bytes(p[48..56].try_into().unwrap()), 0xBBBB_0000);
+        assert!(p[56..].iter().all(|&b| b == 0));
         let pages: Vec<u64> = (0..15_000u64).map(|i| 0x1_0000_0000 + i * 4096).collect();
         let l2: Vec<u64> = (0..30u64).map(|i| 0x9000_0000 + i * 4096).collect();
         let (l1, t2) = radix3(&pages, &l2).unwrap();
