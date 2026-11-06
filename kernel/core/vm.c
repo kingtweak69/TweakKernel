@@ -663,6 +663,43 @@ static int map_device(VmSpace *vm, u64 phys, u64 size, u64 *out, int uncached) {
     return 0;
 }
 
+/* RAM frames in chunks, mapped back to back as one device region (0.18.1,
+ * DMA memory): read-write, no-execute, cached. The frames are not the VM's
+ * (pcidev frees them). */
+int vm_map_frames(VmSpace *vm, const u64 *base, const u64 *pages, u32 nchunks, u64 *out) {
+    u64 total = 0;
+    for (u32 c = 0; c < nchunks; c++) {
+        total += pages[c];
+    }
+    if (total == 0 || vm->count >= VM_REGION_MAX) {
+        return -TWEAK_ERR_INVAL;
+    }
+    u64 at = 0;
+    if (image_fit(vm, total * PAGE, &at)) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    u64 done = 0;
+    for (u32 c = 0; c < nchunks; c++) {
+        for (u64 k = 0; k < pages[c]; k++, done++) {
+            arch_user_charge(vm->pages);
+            int bad = arch_user_map_device4k(vm->root, at + done * PAGE, base[c] + k * PAGE,
+                                             TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX);
+            arch_user_charge(0);
+            if (bad) {
+                unmap_view(vm, at, (u32)done);
+                return -TWEAK_ERR_NOMEM;
+            }
+        }
+    }
+    VmRegion nr = {at, total * PAGE, VR_DEVICE, TWEAK_PROT_READ | TWEAK_PROT_WRITE, 0, 0};
+    if (insert(vm, &nr) < 0) {
+        unmap_view(vm, at, (u32)total);
+        return -TWEAK_ERR_NOMEM;
+    }
+    *out = at;
+    return 0;
+}
+
 int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
     return map_device(vm, phys, size, out, 0);
 }

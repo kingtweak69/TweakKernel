@@ -2443,6 +2443,32 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         }
         break;
     }
+    case TWEAK_SYS_DMA_ALLOC: {
+        u64 at = 0;
+        ret = a1 > 0xFFFFFFFFull ? -TWEAK_ERR_INVAL : pcidev_dma_alloc(p, a0, (u32)a1, &at);
+        if (ret == 0) {
+            ret = (i64)at;
+        }
+        break;
+    }
+    case TWEAK_SYS_DMA_PHYS: {
+        const u64 pages = pcidev_dma_pages(p, a0);
+        if (!pages) {
+            ret = -TWEAK_ERR_NOENT;
+            break;
+        }
+        const u64 n = a2 < pages ? a2 : pages;
+        ret = (i64)pages;
+        for (u64 i = 0; i < n; i++) {
+            u64 ph = 0;
+            pcidev_dma_phys(p, a0, i, &ph);
+            if (copy_to_user(p->cr3, a1 + i * 8, &ph, 8)) {
+                ret = -TWEAK_ERR_FAULT;
+                break;
+            }
+        }
+        break;
+    }
     case TWEAK_SYS_CLOCK_WALL: {
         u64 ns = clock_now_ns();
         ret = ns ? (i64)ns : -TWEAK_ERR_STATE;

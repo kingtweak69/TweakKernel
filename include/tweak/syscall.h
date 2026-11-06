@@ -129,7 +129,9 @@
 #define TWEAK_SYS_PCI_CLAIM 101u   /* index -> 0 */
 #define TWEAK_SYS_PCI_COMMAND 102u /* index, memory/master bits -> the command register */
 #define TWEAK_SYS_PCI_MAP_BAR 103u /* index, bar, offset, size -> user address (uncached) */
-#define TWEAK_SYS_COUNT 104u
+#define TWEAK_SYS_DMA_ALLOC 104u   /* 0.18.1: size, flags (1 contiguous) -> user address */
+#define TWEAK_SYS_DMA_PHYS 105u    /* address, u64* out, max pages -> pages in the region */
+#define TWEAK_SYS_COUNT 106u
 
 #define TWEAK_ABI_VERSION 2u
 

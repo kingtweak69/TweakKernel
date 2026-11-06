@@ -1296,8 +1296,35 @@ static void test_pcidev(void) {
     i64 vram = SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 1, 0, 4096);
     CHECK(vram > 0 && arch_user_probe(p->cr3, (u64)vram, &leaf, 0) == 0 &&
           (leaf & 0x000FFFFFFFFFF000ull) == 0x7C00000000ull);
-    /* Another process: info says claimed, claiming fails. */
+    /* 0.18.1: DMA memory. Zeroed, physically contiguous on request, chunks
+     * of 2 MiB otherwise, physical addresses readable, freed at exit. */
+    long dma_before = sim_live;
+    CHECK(SYS2(TWEAK_SYS_DMA_ALLOC, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_DMA_ALLOC, 100, 0) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_DMA_ALLOC, 4096, 2) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_DMA_ALLOC, 257ull << 20, 0) == -TWEAK_ERR_NOMEM);
+    i64 dma = SYS2(TWEAK_SYS_DMA_ALLOC, 3 * 4096, TWEAK_DMA_CONTIGUOUS);
+    CHECK(dma > 0);
+    u64 *phys = (u64 *)ubuf(p, 4096);
+    CHECK(SYS3(TWEAK_SYS_DMA_PHYS, dma, phys, 8) == 3);
+    CHECK(phys[0] && phys[1] == phys[0] + 4096 && phys[2] == phys[0] + 8192);
+    CHECK(dma > 0 && *upage(p, (u64)dma) == 0 && *upage(p, (u64)dma + 3 * 4096 - 1) == 0); /* zeroed, not 0xCD */
+    CHECK(dma > 0 && upage(p, (u64)dma + 4096) == arch_page_pointer(phys[1], 1));
+    CHECK(SYS3(TWEAK_SYS_DMA_PHYS, dma + 4096, phys, 8) == -TWEAK_ERR_NOENT);
+    CHECK(SYS3(TWEAK_SYS_DMA_PHYS, dma, 0x10, 8) == -TWEAK_ERR_FAULT);
+    CHECK(SYS3(TWEAK_SYS_DMA_PHYS, dma, phys, 1) == 3); /* returns the size, copies only 1 */
+    i64 big = SYS2(TWEAK_SYS_DMA_ALLOC, (2u << 20) + 4096, 0);
+    CHECK(big > 0);
+    u64 *bphys = (u64 *)ubuf(p, 8192);
+    CHECK(SYS3(TWEAK_SYS_DMA_PHYS, big, bphys, 1024) == 513);
+    int chunked = 1;
+    for (int i = 1; i < 512; i++) chunked &= bphys[i] == bphys[0] + (u64)i * 4096;
+    CHECK(chunked);
+    CHECK(sim_live >= dma_before + 3 + 513);
+    /* Another process: info says claimed, claiming fails, no DMA without a device. */
     Process *q = proc_create("m18-other", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    u64 qva = 0;
+    CHECK(q && pcidev_dma_alloc(q, 4096, 0, &qva) == -TWEAK_ERR_PERM);
     CHECK(q && pcidev_claim(q, 1) == -TWEAK_ERR_STATE);
     TweakPciDevice qi;
     CHECK(pcidev_info(q, 1, &qi) == 0 && qi.flags == (TWEAK_PCIDEV_CLAIMABLE | TWEAK_PCIDEV_CLAIMED));
@@ -1305,7 +1332,7 @@ static void test_pcidev(void) {
      * the device frames are not handed to the PMM. */
     long frames = sim_live;
     process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
-    CHECK(n->cfg[1] == 0 && sim_live <= frames);
+    CHECK(n->cfg[1] == 0 && sim_live <= frames - 516); /* the DMA frames went back */
     CHECK(pcidev_claim(q, 1) == 0);
     process_kill(q, 0, TWEAK_EXIT_KILLED, 0);
     CHECK(n->cfg[1] == 0);

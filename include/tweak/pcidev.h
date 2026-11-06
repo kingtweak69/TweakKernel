@@ -62,3 +62,22 @@ int pcidev_command(struct Process *p, u32 index, u32 bits, u32 *out);
 int pcidev_map_bar(struct Process *p, u32 index, u32 bar, u64 offset, u64 size, u64 *out);
 /* The process exits: its devices go back as the firmware left them. */
 void pcidev_release(struct Process *p);
+
+/* DMA memory for a device owner (0.18.1): zeroed RAM below 4 GiB, mapped
+ * read-write, whose physical addresses the owner can read (to hand to the
+ * device). It is made of physically contiguous chunks of up to 2 MiB;
+ * TWEAK_DMA_CONTIGUOUS asks for one chunk (up to 64 MiB). At most 256 MiB
+ * per process. Freed only after the process's devices have stopped
+ * mastering the bus and its mappings are gone (pcidev_release_dma). */
+#define TWEAK_DMA_CONTIGUOUS 1u
+#define PCIDEV_DMA_CHUNK (2ull << 20)
+#define PCIDEV_DMA_CHUNKS 64
+#define PCIDEV_DMA_MAX 32
+#define PCIDEV_DMA_LIMIT (256ull << 20)
+int pcidev_dma_alloc(struct Process *p, u64 size, u32 flags, u64 *va);
+/* The physical address of page `page` of the DMA region at `va`; -NOENT
+ * when `va` is not one, -INVAL past its end. */
+int pcidev_dma_phys(const struct Process *p, u64 va, u64 page, u64 *phys);
+/* Pages in the DMA region at `va`, or 0. */
+u64 pcidev_dma_pages(const struct Process *p, u64 va);
+void pcidev_release_dma(struct Process *p);

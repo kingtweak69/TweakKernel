@@ -97,6 +97,26 @@ u64 pmm_alloc(void) {
     return 0;
 }
 
+/* `n` physically contiguous pages (0.18.1, for device DMA), or 0. */
+u64 pmm_alloc_contig(u64 n) {
+    if (!g_ready || n == 0 || g_free_pages < n) {
+        return 0;
+    }
+    u64 run = 0;
+    for (u64 page = 256; page < PMM_PAGES; page++) { /* above 1 MiB */
+        run = bit_test(page) ? 0 : run + 1;
+        if (run == n) {
+            const u64 first = page + 1 - n;
+            for (u64 i = first; i <= page; i++) {
+                bit_set(i);
+            }
+            g_free_pages -= n;
+            return first * TWEAK_PAGE_SIZE;
+        }
+    }
+    return 0;
+}
+
 void pmm_free(u64 phys) {
     if ((phys & (TWEAK_PAGE_SIZE - 1)) != 0 || phys == 0 || phys >= TWEAK_PMM_MAX_PHYS) {
         panic("pmm_free: bad address");

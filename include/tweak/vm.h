@@ -117,5 +117,6 @@ u8 *vm_frame_page(void *ctx, u64 index); /* PePageFn over a VmFrames */
 int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out);
 /* The same, uncached: device registers (0.18.0). */
 int vm_map_mmio(VmSpace *vm, u64 phys, u64 size, u64 *out);
+int vm_map_frames(VmSpace *vm, const u64 *base, const u64 *pages, u32 nchunks, u64 *out);
 u32 section_live_count(void);
 u64 section_live_pages(void);

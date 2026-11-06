@@ -1,6 +1,8 @@
 #include "tweak/pcidev.h"
 
+#include "tweak/arch.h"
 #include "tweak/kproc.h"
+#include "tweak/pmm.h"
 #include "tweak/string.h"
 #include "tweak/syscall.h"
 #include "tweak/vm.h"
@@ -214,6 +216,143 @@ void pcidev_release(Process *p) {
              * firmware did not turn on. (Its mappings go with its VM.) */
             wr(&g_dev[i], 0x04, g_dev[i].boot_command);
             g_dev[i].owner = 0;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ DMA */
+
+typedef struct {
+    u64 pid; /* 0 = free record */
+    u64 va, pages;
+    u32 nchunks;
+    u64 chunk[PCIDEV_DMA_CHUNKS]; /* physical base of each chunk */
+    u64 chunk_pages[PCIDEV_DMA_CHUNKS];
+} Dma;
+
+static Dma g_dma[PCIDEV_DMA_MAX];
+
+static int owns_device(const Process *p) {
+    for (u32 i = 0; i < g_count; i++) {
+        if (g_dev[i].owner && g_dev[i].owner == p->pid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static u64 dma_total(const Process *p) {
+    u64 t = 0;
+    for (int i = 0; i < PCIDEV_DMA_MAX; i++) {
+        if (g_dma[i].pid == p->pid) {
+            t += g_dma[i].pages * TWEAK_PAGE_SIZE;
+        }
+    }
+    return t;
+}
+
+static void dma_free_frames(Dma *d) {
+    for (u32 c = 0; c < d->nchunks; c++) {
+        for (u64 k = 0; k < d->chunk_pages[c]; k++) {
+            pmm_free(d->chunk[c] + k * TWEAK_PAGE_SIZE);
+        }
+    }
+    tweak_memset(d, 0, sizeof(*d));
+}
+
+int pcidev_dma_alloc(Process *p, u64 size, u32 flags, u64 *va) {
+    if (!owns_device(p)) {
+        return -TWEAK_ERR_PERM;
+    }
+    if (size == 0 || (size & (TWEAK_PAGE_SIZE - 1)) || (flags & ~TWEAK_DMA_CONTIGUOUS)) {
+        return -TWEAK_ERR_INVAL;
+    }
+    const int contiguous = (flags & TWEAK_DMA_CONTIGUOUS) != 0;
+    if (size > PCIDEV_DMA_LIMIT || (contiguous && size > (64ull << 20)) ||
+        (!contiguous && size > PCIDEV_DMA_CHUNK * PCIDEV_DMA_CHUNKS) || dma_total(p) + size > PCIDEV_DMA_LIMIT) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    Dma *d = 0;
+    for (int i = 0; i < PCIDEV_DMA_MAX && !d; i++) {
+        if (!g_dma[i].pid) {
+            d = &g_dma[i];
+        }
+    }
+    if (!d) {
+        return -TWEAK_ERR_NOMEM;
+    }
+    tweak_memset(d, 0, sizeof(*d));
+    const u64 pages = size / TWEAK_PAGE_SIZE;
+    const u64 per = contiguous ? pages : PCIDEV_DMA_CHUNK / TWEAK_PAGE_SIZE;
+    for (u64 done = 0; done < pages;) {
+        const u64 n = pages - done < per ? pages - done : per;
+        const u64 base = pmm_alloc_contig(n);
+        if (!base) {
+            dma_free_frames(d);
+            return -TWEAK_ERR_NOMEM;
+        }
+        for (u64 k = 0; k < n; k++) {
+            tweak_memset(arch_page_pointer(base + k * TWEAK_PAGE_SIZE, 1), 0, TWEAK_PAGE_SIZE);
+        }
+        d->chunk[d->nchunks] = base;
+        d->chunk_pages[d->nchunks] = n;
+        d->nchunks++;
+        done += n;
+    }
+    /* One device-kind region per chunk would use up the VM table; map the
+     * chunks back to back into one region instead. */
+    u64 at = 0;
+    int rc = vm_map_frames(&p->vm, d->chunk, d->chunk_pages, d->nchunks, &at);
+    if (rc) {
+        dma_free_frames(d);
+        return rc;
+    }
+    d->pid = p->pid;
+    d->va = at;
+    d->pages = pages;
+    *va = at;
+    return 0;
+}
+
+static const Dma *dma_find(const Process *p, u64 va) {
+    for (int i = 0; i < PCIDEV_DMA_MAX; i++) {
+        if (g_dma[i].pid && g_dma[i].pid == p->pid && g_dma[i].va == va) {
+            return &g_dma[i];
+        }
+    }
+    return 0;
+}
+
+u64 pcidev_dma_pages(const Process *p, u64 va) {
+    const Dma *d = dma_find(p, va);
+    return d ? d->pages : 0;
+}
+
+int pcidev_dma_phys(const Process *p, u64 va, u64 page, u64 *phys) {
+    const Dma *d = dma_find(p, va);
+    if (!d) {
+        return -TWEAK_ERR_NOENT;
+    }
+    if (page >= d->pages) {
+        return -TWEAK_ERR_INVAL;
+    }
+    for (u32 c = 0; c < d->nchunks; c++) {
+        if (page < d->chunk_pages[c]) {
+            *phys = d->chunk[c] + page * TWEAK_PAGE_SIZE;
+            return 0;
+        }
+        page -= d->chunk_pages[c];
+    }
+    return -TWEAK_ERR_INVAL;
+}
+
+void pcidev_release_dma(Process *p) {
+    if (!p) {
+        return;
+    }
+    for (int i = 0; i < PCIDEV_DMA_MAX; i++) {
+        if (g_dma[i].pid && g_dma[i].pid == p->pid) {
+            dma_free_frames(&g_dma[i]);
         }
     }
 }

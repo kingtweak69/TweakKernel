@@ -99,3 +99,56 @@ impl Mmio {
         unsafe { core::ptr::write_volatile(self.base.add(off) as *mut u32, v) }
     }
 }
+
+/// DMA memory for a device the program owns (TweakKernel 0.18.1): zeroed
+/// RAM below 4 GiB, mapped read-write, with its physical page addresses.
+/// Made of physically contiguous chunks of up to 2 MiB, or one chunk with
+/// [`Dma::contiguous`]. Freed when the program exits, after its devices
+/// have stopped mastering the bus.
+pub struct Dma {
+    va: *mut u8,
+    size: usize,
+    phys: alloc::vec::Vec<u64>,
+}
+
+impl Dma {
+    fn alloc(size: usize, flags: u64) -> Result<Dma> {
+        let size = (size + 0xFFF) & !0xFFF;
+        let va = check(unsafe { sys::call(sys::DMA_ALLOC, size as u64, flags, 0) })?;
+        let pages = size / 4096;
+        let mut phys = alloc::vec![0u64; pages];
+        check(unsafe { sys::call(sys::DMA_PHYS, va as u64, phys.as_mut_ptr() as u64, pages as u64) })?;
+        Ok(Dma { va: va as *mut u8, size, phys })
+    }
+
+    /// Pages in chunks of up to 2 MiB.
+    pub fn new(size: usize) -> Result<Dma> {
+        Dma::alloc(size, 0)
+    }
+
+    /// One physically contiguous run.
+    pub fn contiguous(size: usize) -> Result<Dma> {
+        Dma::alloc(size, 1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// The physical address of byte `off`.
+    pub fn phys(&self, off: usize) -> u64 {
+        self.phys[off / 4096] + (off % 4096) as u64
+    }
+
+    pub fn pages(&self) -> &[u64] {
+        &self.phys
+    }
+
+    pub fn bytes(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.va, self.size) }
+    }
+}

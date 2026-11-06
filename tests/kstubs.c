@@ -49,6 +49,30 @@ u64 pmm_alloc(void) {
     return 0;
 }
 
+u64 pmm_alloc_contig(u64 n) {
+    if (sim_budget == 0 || n == 0) {
+        return 0;
+    }
+    if (!g_ram) {
+        g_ram = aligned_alloc(4096, (size_t)SIM_PAGES * 4096);
+        if (!g_ram) abort();
+    }
+    u64 run = 0;
+    for (u64 i = 1; i < SIM_PAGES; i++) {
+        run = g_used[i] ? 0 : run + 1;
+        if (run == n) {
+            for (u64 k = i + 1 - n; k <= i; k++) {
+                g_used[k] = 1;
+                sim_live++;
+                memset(g_ram[k], 0xCD, 4096);
+            }
+            if (sim_budget > 0) sim_budget = sim_budget > (long)n ? sim_budget - (long)n : 0;
+            return (i + 1 - n) * 4096;
+        }
+    }
+    return 0;
+}
+
 void pmm_free(u64 phys) {
     if (!phys || phys % 4096 || phys / 4096 >= SIM_PAGES || !g_used[phys / 4096]) {
         fprintf(stderr, "sim: bad or double pmm_free %llx\n", (unsigned long long)phys);
