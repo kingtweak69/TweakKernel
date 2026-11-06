@@ -235,7 +235,24 @@ static int screen_owner(const Found *found, u64 fb) {
 
 static const PciOps g_pci_ops = {pci_read32, pci_write32};
 
+/* Network controllers (class 02), so the boot log says what a network
+ * driver would have to drive (0.18.2). */
+static int log_net(const PciFunc *f, void *ctx) {
+    (void)ctx;
+    if (f->class_code != 0x02) {
+        return 0;
+    }
+    const char *kind = f->subclass == 0x00 ? "ethernet" : f->subclass == 0x80 ? "other (often wi-fi)" : "network";
+    const char *vendor = f->vendor == 0x10EC ? "Realtek" : f->vendor == 0x8086 ? "Intel" : f->vendor == 0x14C3 ? "MediaTek"
+                         : f->vendor == 0x168C || f->vendor == 0x17CB ? "Qualcomm" : f->vendor == 0x14E4 ? "Broadcom" : "other";
+    const u32 sub = pci_read32(f->bus, f->dev, f->fn, 0x2C);
+    klog("net: %x:%x.%u %s %04x:%04x class 02%02x %s subsystem %04x:%04x\n", (u64)f->bus, (u64)f->dev, (u64)f->fn,
+         vendor, (u64)f->vendor, (u64)f->device, (u64)f->subclass, kind, (u64)(sub & 0xFFFF), (u64)(sub >> 16));
+    return 0;
+}
+
 u32 gpu_survey(u64 fb_phys) {
+    pci_scan(log_net, 0);
     Found found = {0};
     pci_scan(collect, &found);
     if (found.n == 0) {
