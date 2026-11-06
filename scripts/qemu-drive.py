@@ -37,8 +37,9 @@ SCRIPT = [
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.
     ("mouse", "tsh| move the mouse and click"),
-    ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0", None),
-    ("q", "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0"),
+    # 0.17.1: the mouse is read in report protocol, so the wheel arrives too.
+    ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0;mouse_move 0 0 -2", None),
+    ("q", ["tsh| mouse: moved +35,-7  wheel ", "clicks: left 1 right 1 middle 0"]),
     ('ls "0:/games/tweak test"', "Hello World.exe"),
     ('cat "0:/Games/Tweak Test/Data/readme.txt"', "tsh| TweakKernel M7 data volume."),
     ("hello one two", "tsh| [exit 3]"),

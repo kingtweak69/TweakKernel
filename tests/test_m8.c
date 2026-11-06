@@ -1059,6 +1059,78 @@ static void test_hid(void) {
     CHECK(pe[0].dx == 10 && pe[0].dy == -20 && pe[0].buttons == 0 && pe[1].buttons == TWEAK_BUTTON_LEFT &&
           pe[2].dx == -128 && pe[2].dy == 127 && pe[2].buttons == 0 && pe[3].buttons == TWEAK_BUTTON_MIDDLE &&
           pe[3].wheel == -1);
+
+    /* 0.17.1: report-protocol mice, from their report descriptors. */
+    HidMouseLayout ml;
+    /* QEMU's usb-mouse: 3 buttons + 5 padding bits, X Y Wheel 8-bit relative. */
+    static const u8 qemu_mouse[] = {
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+        0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
+        0x81, 0x06, 0xC0, 0xC0};
+    CHECK(hid_parse_mouse_layout(qemu_mouse, sizeof(qemu_mouse), &ml) == 0);
+    CHECK(ml.report_id == 0 && ml.buttons == 3 && ml.buttons_bit == 0 && ml.x_bit == 8 && ml.x_size == 8 &&
+          ml.y_bit == 16 && ml.wheel_bit == 24 && ml.wheel_size == 8 && ml.bytes == 4);
+    /* A gaming mouse: report ID 1, 5 buttons, 16-bit X/Y, 8-bit wheel, then
+     * a consumer-control report (ID 2) that must not confuse it. */
+    static const u8 gaming[] = {
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01,
+        0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03,
+        0x81, 0x01, 0x05, 0x01, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x09, 0x30,
+        0x09, 0x31, 0x81, 0x06, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06,
+        0xC0, 0xC0,
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, 0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26,
+        0x3C, 0x02, 0x95, 0x01, 0x75, 0x10, 0x81, 0x00, 0xC0};
+    CHECK(hid_parse_mouse_layout(gaming, sizeof(gaming), &ml) == 0);
+    CHECK(ml.report_id == 1 && ml.buttons == 5 && ml.buttons_bit == 0 && ml.x_bit == 8 && ml.x_size == 16 &&
+          ml.y_bit == 24 && ml.y_size == 16 && ml.wheel_bit == 40 && ml.wheel_size == 8 && ml.bytes == 6);
+    u8 g1[7] = {1, 0x01, 0x2C, 0x01, 0x18, 0xFC, 0x01}; /* left, dx 300, dy -1000, wheel up */
+    u8 g2[7] = {2, 0x01, 0x2C, 0x01, 0x18, 0xFC, 0x01}; /* another report ID: ignored */
+    u8 g3[4] = {1, 0x02, 0x05, 0x00};                    /* too short: ignored */
+    hid_mouse_report_layout(&ml, g1, 7);
+    hid_mouse_report_layout(&ml, g2, 7);
+    hid_mouse_report_layout(&ml, g3, 4);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 1);
+    CHECK(pe[0].dx == 300 && pe[0].dy == -1000 && pe[0].wheel == 1 && pe[0].buttons == TWEAK_BUTTON_LEFT);
+    /* QEMU layout decode: right button, dx -5, dy 7, wheel -1. */
+    CHECK(hid_parse_mouse_layout(qemu_mouse, sizeof(qemu_mouse), &ml) == 0);
+    u8 q1[4] = {0x02, (u8)-5, 7, 0xFF};
+    hid_mouse_report_layout(&ml, q1, 4);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 1);
+    CHECK(pe[0].dx == -5 && pe[0].dy == 7 && pe[0].wheel == -1 && pe[0].buttons == TWEAK_BUTTON_RIGHT);
+    /* A keyboard descriptor (no X/Y), truncated and empty descriptors. */
+    static const u8 kbd_desc[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
+                                  0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xC0};
+    CHECK(hid_parse_mouse_layout(kbd_desc, sizeof(kbd_desc), &ml) == -1);
+    CHECK(hid_parse_mouse_layout(qemu_mouse, 33, &ml) == -1);
+    CHECK(hid_parse_mouse_layout(gaming, 37, &ml) == -1);
+    CHECK(hid_parse_mouse_layout(qemu_mouse, 0, &ml) == -1);
+    /* Fuzz: mutated descriptors never crash, and any layout they give
+     * stays inside the report it describes. */
+    srand(12);
+    for (int round = 0; round < 20000; round++) {
+        u8 d[sizeof(gaming)];
+        memcpy(d, gaming, sizeof(d));
+        for (int k2 = rand() % 6; k2 >= 0; k2--) d[rand() % sizeof(d)] = (u8)rand();
+        u32 dl = (u32)(rand() % (int)sizeof(d) + 1);
+        if (hid_parse_mouse_layout(d, dl, &ml) == 0) {
+            CHECK((u32)ml.x_bit + ml.x_size <= (u32)ml.bytes * 8 && (u32)ml.y_bit + ml.y_size <= (u32)ml.bytes * 8);
+            u8 rep[64];
+            memset(rep, 0x5A, sizeof(rep));
+            rep[0] = ml.report_id;
+            hid_mouse_report_layout(&ml, rep, (u32)(rand() % 64));
+        }
+    }
+    while (SYS3(TWEAK_SYS_INPUT_READ, m, pe, 64) > 0) {
+    }
+    /* The HID descriptor in a configuration gives the report length. */
+    static const u8 cfg[] = {9, 2, 34, 0, 1, 1, 0, 0xA0, 50,
+                             9, 4, 0, 0, 1, 3, 1, 2, 0,
+                             9, 0x21, 0x11, 0x01, 0, 1, 0x22, 52, 0,
+                             7, 5, 0x81, 3, 4, 0, 10};
+    HidIface hi[2];
+    CHECK(hid_parse_config(cfg, sizeof(cfg), hi, 2) == 1 && hi[0].protocol == HID_PROTO_MOUSE &&
+          hi[0].report_len == 52 && hi[0].ep == 0x81);
     CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0 && SYS1(TWEAK_SYS_CLOSE, m) == 0);
     reset_world("hid");
 }

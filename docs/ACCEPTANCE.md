@@ -479,6 +479,17 @@ nested). Boot 6 throttles the stick to 4
 operations a second (`throttling.iops-total=4`), so every wait is long and the
 typing overlaps it; 0.16.8 fails that boot, 0.16.9 passes.
 
+**0.17.1: mouse wheels.** Boot-protocol reports often leave the wheel
+out, so a mouse whose HID report descriptor makes sense is now read in
+report protocol (`hid_parse_mouse_layout`): buttons, X and Y (8 or 16
+bits), the wheel, report IDs. Anything else stays in boot protocol. Boot 1
+turns QEMU's mouse wheel and checks that the shell's `mouse` command sees
+it. The M8 host tests parse QEMU's mouse descriptor and a gaming mouse's
+(report ID 1, 16-bit motion, a second consumer-control report). They also
+check keyboard, truncated and empty descriptors and 20,000 mutated
+descriptors, and that the configuration's HID descriptor gives the report
+length.
+
 **0.17.0: GPU survey and kernel log.** Boot 1 checks the survey's lines for
 QEMU's standard VGA (`gpu: 0:1.0 QEMU 1234:1111 class 0300`) and that the
 firmware's framebuffer is found in its BAR 0. Its shell script runs

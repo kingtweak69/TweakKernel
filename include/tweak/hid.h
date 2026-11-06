@@ -21,6 +21,7 @@ typedef struct {
     u8 ep;          /* interrupt IN endpoint address (bit 7 set) */
     u16 max_packet; /* wMaxPacketSize, 11 bits */
     u8 interval;    /* bInterval as the device reports it */
+    u16 report_len; /* its HID report descriptor's length (0.17.1), 0 if none */
 } HidIface;
 
 /* Finds boot keyboards and mice (class 3, subclass 1, protocol 1 or 2) and
@@ -62,3 +63,24 @@ void hid_keyboard_release(HidKeyboard *k);
 /* Decodes a boot mouse report (buttons, dx, dy, optional wheel) into
  * input_pointer. */
 void hid_mouse_report(const u8 *r, u32 len);
+
+/* Where a mouse's report-protocol reports keep each field (0.17.1), read
+ * from its HID report descriptor. Boot reports often leave the wheel out,
+ * and gaming mice move by 16-bit steps, so mice are read this way when
+ * their descriptor makes sense. Bit offsets count from the first byte
+ * after the report ID, if the device uses IDs. */
+typedef struct {
+    u8 report_id;      /* 0: the device sends no report IDs */
+    u8 buttons;        /* how many button bits (at most 8 are used) */
+    u8 x_size, y_size, wheel_size; /* bits; wheel_size 0 = no wheel */
+    u16 buttons_bit, x_bit, y_bit, wheel_bit;
+    u16 bytes;         /* the report's length after the ID */
+} HidMouseLayout;
+
+/* Finds the report with X and Y (Generic Desktop) in a report descriptor,
+ * and its buttons and wheel. 0, or -1 when there is no such report or the
+ * descriptor is malformed. */
+int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out);
+/* Decodes one report with a layout into input_pointer; reports with
+ * another ID or too short are ignored. */
+void hid_mouse_report_layout(const HidMouseLayout *l, const u8 *r, u32 len);

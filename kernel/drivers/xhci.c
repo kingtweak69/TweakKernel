@@ -166,6 +166,8 @@ typedef struct {
     u8 *buf;
     u64 buf_phys;
     HidKeyboard kbd;
+    int report_mode;      /* mouse: report protocol, decoded with `mouse` (0.17.1) */
+    HidMouseLayout mouse;
 } Endpoint;
 
 #define MAX_DISKS 2
@@ -235,6 +237,8 @@ typedef struct {
     HidIface ifs[HID_MAX_IFACES];
     UsbHub hub;
     UsbStorageIface stor;
+    int report_mode;  /* the mouse being set up uses report protocol */
+    HidMouseLayout ml;
 } JobState;
 
 typedef struct {
@@ -1339,7 +1343,27 @@ enumerate:
             continue;
         }
         /* ---- a boot keyboard or mouse ---- */
-        AWAIT(wait_xfer(&g_x.devs[J.d], 0x21, 0x0B, 0, J.ifs[J.i].iface, 0)); /* SET_PROTOCOL(boot) */
+        /* 0.17.1: a mouse whose report descriptor makes sense is read in report
+         * protocol, which has the wheel (often missing from boot reports) and
+         * the full motion range; otherwise boot protocol, as before. */
+        J.report_mode = 0;
+        if (J.ifs[J.i].protocol == HID_PROTO_MOUSE && J.ifs[J.i].report_len >= 8 && J.ifs[J.i].report_len <= 1024) {
+            AWAIT(wait_xfer(&g_x.devs[J.d], 0x81, 6, 0x2200, J.ifs[J.i].iface, J.ifs[J.i].report_len));
+            if (J.cc == (int)CC_STALL) {
+                AWAIT(wait_cmd(0, (TRB_RESET_EP << 10) | (1u << 16) | ((u32)g_x.devs[J.d].slot << 24)));
+                AWAIT(wait_cmd((g_x.devs[J.d].ep0.phys + (u64)g_x.devs[J.d].ep0.enq * sizeof(Trb)) |
+                                   g_x.devs[J.d].ep0.cycle,
+                               (TRB_SET_DEQ << 10) | (1u << 16) | ((u32)g_x.devs[J.d].slot << 24)));
+                if (!ok()) {
+                    goto fail;
+                }
+            } else if (ok() && hid_parse_mouse_layout(g_x.xfer, J.ifs[J.i].report_len, &J.ml) == 0 &&
+                       (u32)J.ml.bytes + (J.ml.report_id ? 1u : 0u) <= J.ifs[J.i].max_packet) {
+                J.report_mode = 1;
+            }
+        }
+        /* SET_PROTOCOL: 1 report, 0 boot */
+        AWAIT(wait_xfer(&g_x.devs[J.d], 0x21, 0x0B, J.report_mode ? 1 : 0, J.ifs[J.i].iface, 0));
         if (J.cc == (int)CC_STALL) {
             goto unstall;
         }
@@ -1367,11 +1391,18 @@ enumerate:
             ep_close(&g_x.eps[J.k]);
             continue;
         }
+        g_x.eps[J.k].report_mode = J.report_mode;
+        g_x.eps[J.k].mouse = J.ml;
         start_reads(&g_x.eps[J.k]);
         where(&g_x.devs[J.d], loc, sizeof(loc));
         klog("usb: port %s %s-speed %04x:%04x %s ep %x mps %u interval %u\n", loc, speed_name(g_x.devs[J.d].speed),
              J.vid, J.pid, J.ifs[J.i].protocol == HID_PROTO_KEYBOARD ? "keyboard" : "mouse", J.ifs[J.i].ep,
              J.ifs[J.i].max_packet, J.ifs[J.i].interval);
+        if (J.ifs[J.i].protocol == HID_PROTO_MOUSE) {
+            klog("usb: port %s mouse: %s protocol, %u buttons, x %u bits, wheel %s\n", loc,
+                 J.report_mode ? "report" : "boot", J.report_mode ? (u32)J.ml.buttons : 3u,
+                 J.report_mode ? (u32)J.ml.x_size : 8u, J.report_mode ? (J.ml.wheel_size ? "yes" : "no") : "if sent");
+        }
     }
     return 1;
 
@@ -1462,7 +1493,11 @@ static void report(Endpoint *ep, const Trb *e) {
     if (ep->protocol == HID_PROTO_KEYBOARD) {
         hid_keyboard_report(&ep->kbd, r, len);
     } else if (ep->protocol == HID_PROTO_MOUSE) {
-        hid_mouse_report(r, len);
+        if (ep->report_mode) {
+            hid_mouse_report_layout(&ep->mouse, r, len);
+        } else {
+            hid_mouse_report(r, len);
+        }
     } else {
         /* hub status change bitmap: bit n = port n */
         u32 ports = g_x.devs[ep->dev].hub_ports;
