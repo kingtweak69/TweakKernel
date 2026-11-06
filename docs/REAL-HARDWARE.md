@@ -176,6 +176,24 @@ licence. So it goes only into stick images you build for yourself
 (TweakDesktop's `usb.sh` with `TWEAKOS_NVIDIA_FIRMWARE`), never into
 published ones.
 
+## NVIDIA bring-up, stage 2a (0.18.1)
+
+`gpu nvidia boot` (after the stage 1 report) asks the GPU's FSP to boot
+NVIDIA's GSP firmware. It loads about 65 MiB of firmware and tables into
+memory the GPU reads, sends the chain-of-trust message, and reports, step
+by step:
+- the FSP's reply;
+- the GSP unlocking (mailbox values);
+- for ten seconds, whether GSP-RM writes to its log buffers and status
+  queue.
+
+docs/NVIDIA.md has the details.
+
+This writes to the GPU. The worst expected outcome is a GPU that stops
+answering until power-off. Afterwards, **power the laptop off completely**
+(not restart) before Windows uses the GPU again, so it starts from a clean
+reset. Send a photo of the whole output.
+
 ## Limits of the stick
 
 - **Root size.** It is 192 MiB, whatever the stick's size.

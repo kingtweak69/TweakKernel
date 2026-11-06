@@ -40,6 +40,8 @@ SCRIPT = [
     # gpu exited: the device is free again.
     ("gpu", ["1002:5046", "(free)"]),
     ("gpu nvidia", ["tsh| gpu: no NVIDIA GPU", "fmc-570.144.bin: missing"]),
+    # 0.18.1: DMA memory for the claimed device.
+    ("gpu dmatest 1", ["tsh| gpu: dma 16 pages", "tsh| gpu: dma ok"]),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.

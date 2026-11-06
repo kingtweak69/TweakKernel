@@ -3,6 +3,7 @@
 //!   gpu [list]                   the display controllers the kernel recorded
 //!   gpu peek <dev> <bar> <off>   one 32-bit register (claims the device)
 //!   gpu nvidia                   stage 1 of NVIDIA bring-up: a read-only report
+//!   gpu nvidia boot              stage 2a: boot GSP-FMC through the FSP (nvboot.rs)
 //!
 //! Stage 1 changes nothing on the GPU except turning its memory decoding on
 //! while it runs (the kernel turns it back off when gpu exits). It reads
@@ -16,6 +17,8 @@
 #![no_main]
 
 extern crate alloc;
+
+mod nvboot;
 
 use alloc::vec::Vec;
 use tweak_rt::pci::{self, Mmio};
@@ -95,6 +98,44 @@ fn peek(args: &[&str]) -> i32 {
     }
 }
 
+/// DMA memory for device `dev`: one contiguous run and one in chunks,
+/// written and read back, their physical pages checked.
+fn dmatest(args: &[&str]) -> i32 {
+    let Some(dev) = args.first().and_then(|a| parse_num(a)) else {
+        println!("usage: gpu dmatest <device>");
+        return 2;
+    };
+    if let Err(e) = open(dev as u32) {
+        println!("gpu: cannot claim device {}: {:?}", dev, e);
+        return 1;
+    }
+    let (mut c, mut n) = match (pci::Dma::contiguous(64 << 10), pci::Dma::new((3 << 20) + 4096)) {
+        (Ok(c), Ok(n)) => (c, n),
+        (a, b) => {
+            println!("gpu: DMA allocation failed: {:?} {:?}", a.err(), b.err());
+            return 1;
+        }
+    };
+    let contiguous = c.pages().windows(2).all(|w| w[1] == w[0] + 4096);
+    let chunked = n.pages()[..512].windows(2).all(|w| w[1] == w[0] + 4096);
+    let below4g = c.pages().iter().chain(n.pages()).all(|&p| p < 1 << 32 && p != 0);
+    let zero = c.bytes().iter().all(|&b| b == 0) && n.bytes().iter().all(|&b| b == 0);
+    for (i, b) in n.bytes().iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let kept = n.bytes().iter().enumerate().all(|(i, &b)| b == i as u8);
+    println!(
+        "gpu: dma {} pages at 0x{:x} contiguous {}, {} pages chunked {}, below 4 GiB {}, zeroed {}, kept {}",
+        c.pages().len(), c.phys(0), contiguous, n.pages().len(), chunked, below4g, zero, kept
+    );
+    if contiguous && chunked && below4g && zero && kept {
+        println!("gpu: dma ok");
+        0
+    } else {
+        1
+    }
+}
+
 /// One register of BAR 0 (each read maps its page; there are few).
 struct Bar0 {
     dev: u32,
@@ -161,7 +202,7 @@ fn check_firmware() {
     }
 }
 
-fn nvidia() -> i32 {
+fn nvidia(boot: bool) -> i32 {
     let devs = pci::list().unwrap_or_default();
     let Some((idx, d)) = devs.iter().find(|(_, d)| d.vendor == 0x10DE) else {
         println!("gpu: no NVIDIA GPU");
@@ -240,6 +281,14 @@ fn nvidia() -> i32 {
         println!("gpu:   GSP RISC-V: {}", if c & (1 << 4) != 0 { "halted (not started yet)" } else { "running" });
     }
     check_firmware();
+    if boot {
+        let vram = vram.filter(|&v| v > 0 && v < 1 << 20).unwrap_or(0);
+        if vram == 0 {
+            println!("gpu: no VRAM size; not booting");
+            return 1;
+        }
+        return nvboot::run(*idx, vram);
+    }
     println!("gpu: stage 1 done; nothing was written to the GPU (decoding goes back off on exit)");
     0
 }
@@ -249,9 +298,10 @@ fn main() -> i32 {
     match args.get(1).copied() {
         None | Some("list") => list(),
         Some("peek") => peek(&args[2..]),
-        Some("nvidia") => nvidia(),
+        Some("dmatest") => dmatest(&args[2..]),
+        Some("nvidia") => nvidia(args.get(2) == Some(&"boot")),
         Some(_) => {
-            println!("usage: gpu [list | peek <dev> <bar> <off> | nvidia]");
+            println!("usage: gpu [list | peek <dev> <bar> <off> | dmatest <dev> | nvidia [boot]]");
             2
         }
     }

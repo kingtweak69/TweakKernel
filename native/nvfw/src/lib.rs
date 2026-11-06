@@ -10,6 +10,10 @@
 
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
+pub mod boot;
+
 /// CRC-32 (IEEE 802.3), as `sh_info` holds it.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;

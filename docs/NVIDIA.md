@@ -1,0 +1,89 @@
+# NVIDIA GPUs on TweakOS Native
+
+Bringing up NVIDIA's Blackwell laptop GPUs (GB20x, RTX 50 series), first
+the GB207 in an MSI laptop (RTX 5050 Laptop, 10de:2d98). The driver is a
+program, `gpu` (`native/gpu`), using the kernel's device calls (PCI_*,
+DMA_*; SYSCALLS.md 0.18.0 and 0.18.1). The structures it hands to the GPU
+are built by the pure `nvfw` crate (`native/nvfw`), host-tested.
+
+The reference is Linux's nouveau driver (MIT). The paths below are under
+`drivers/gpu/drm/nouveau/nvkm/` in Linux. The firmware is NVIDIA's
+(linux-firmware, `scripts/fetch-nvidia-firmware.sh`; see the licence note
+in REAL-HARDWARE.md).
+
+## Stage 1: read-only report (`gpu nvidia`)
+
+| What | Register | On the GB207 laptop |
+|---|---|---|
+| chip id | `PMC_BOOT_42` 0xa00, bits 28:20 | 0x1b7 |
+| VRAM, MiB | 0x1183a4 | 8151 |
+| FSP secure boot done | 0xad00bc = 0xff | 0xff |
+| FSP command queue 0 head/tail | 0x8f2c00 / 0x8f2c04 | 0 / 0 |
+| FSP message queue 0 head/tail | 0x8f2c80 / 0x8f2c84 | 0 / 0 |
+| GSP mailbox0/1, HWCFG2 | 0x110040, 0x110044, 0x1100f4 | 0xbadf4100 (locked) |
+| GSP RISC-V CPUCTL | 0x111388 (bit 7 active, 4 halted) | locked |
+
+BAR0 is 64 MiB of registers; BAR1 maps all 8 GiB of VRAM.
+
+## Stage 2a: GSP-FMC boot (`gpu nvidia boot`)
+
+On Hopper and Blackwell the FSP (the GPU's security processor) boots
+GSP-FMC after checking its signature. GSP-FMC lays out the WPR in VRAM,
+loads the RISC-V bootloader and GSP-RM from system memory, and unlocks the
+GSP. Everything below lives in DMA memory (system RAM below 4 GiB, bus
+mastering on).
+
+| Buffer | Contents | Source |
+|---|---|---|
+| FMC image | the `image` section of `fmc-570.144.bin` (195 KiB, contiguous) | gsp/gh100.c `gh100_gsp_oneinit` |
+| GSP-RM image | `.fwimage` of `gsp-570.144.bin` (60 MiB, pages) | gsp/rm/r535/gsp.c `r535_gsp_oneinit` |
+| radix3 | level 0: one pointer to level 1; level 1: the level-2 pages; level 2: the image's pages | `nvkm_gsp_radix3_sg` |
+| signature | `.fwsignature_gb20x` (4 KiB) | `gb202_gsp.sig_section` |
+| bootloader | `bootloader-570.144.bin`: `nvfw_bin_hdr` (magic 0x10de), data at +108, 200,704 bytes; `RM_RISCV_UCODE_DESC` v5: code +45,568, data +2,560, manifest +0, appVersion 0 | `r535_gsp_rm_boot_ctor` |
+| log buffers | LOGINIT, LOGINTR, LOGRM, 64 KiB each: u64 put pointer, then each page's address | `r535_gsp_libos_init` |
+| queues | one page of 129 PTEs, command queue (256 KiB), status queue (256 KiB); `msgqTxHeader` msgSize 4 KiB, 63 entries, rxHdrOff 32, entryOff 4 KiB | `r535_gsp_shared_init` |
+| RM arguments | `GSP_ARGUMENTS_CACHED` (r570): the queues, cold boot, `bDmemStack` 1 | `r570_gsp_set_rmargs` |
+| libos arguments | four `LibosMemoryRegionInitArgument` (32 bytes): the logs and RMARGS | `r535_gsp_libos_init` |
+| WPR meta | `GspFwWprMeta` (256 bytes, r570): sysmem addresses and sizes above; nonWprHeapSize 0x220000; gspFwHeapSize 170 MiB; frtsSize 1 MiB; vgaWorkspaceSize 128 KiB; pmuReservedSize 0x1820000 | `gh100_gsp_wpr_meta_init`, rm/r570/rm.c `r570_wpr_libos3_gb20x` |
+| FMC parameters | `GSP_FMC_BOOT_PARAMS` (88 bytes): GSP-RM descriptor = the WPR meta (coherent sysmem), boot arguments = the libos page (non-coherent) | `gh100_gsp_init` |
+
+The heap is `max(22 MiB + 14 MiB + ⌈96 KiB × GiB of VRAM⌉ + 96 MiB, 170 MiB)`
+(`tu102_gsp_wpr_heap_size`). The reserved size is `align(0x220000 + 0x1820000,
+2 MiB)` = 0x1c00000, which is where the FRTS region (1 MiB) starts, counted
+from the end of VRAM.
+
+The **chain-of-trust message** (`fsp/gh100.c`) is 868 bytes:
+- an MCTP header (SOM and EOM set);
+- an NVDM header (vendor PCI 0x7e, vendor 0x10de, type 0x14 COT);
+- `NVDM_PAYLOAD_COT` version 2: the FMC image address, the FRTS VRAM
+  offset and size, and the hash (48 bytes), public key (97 bytes) and
+  signature (96 bytes) from the FMC file, then the FMC parameters'
+  address.
+
+It is written to the FSP's EMEM through port 0 (`0x8f2ac0` = bit 24 |
+offset, then dwords to `0x8f2ac4`). Command queue tail = length − 4, then
+head = 0. The reply comes back the same way (bit 25 to read), at message
+queue head/tail. It is an NVDM type 0x15 response naming command 0x14,
+error code 0.
+
+The GSP then unlocks (`gh100_gsp_lockdown_released`):
+- mailbox0 stops reading 0xbadf41xx;
+- while FMC runs, mailbox0/1 may hold the FMC parameters' address, and
+  any other non-zero value is an error;
+- HWCFG2 bit 13 (RISC-V boot-ROM lockdown) clears.
+
+After the unlock, mailbox0 must be 0. The driver writes the bootloader's
+appVersion to GSP register 0x080, and the RISC-V core should be active
+(CPUCTL bit 7).
+
+`gpu nvidia boot` then watches GSP-RM for ten seconds. GSP-RM writing
+to its log buffers proves it runs.
+
+## Stage 2b: GSP-RM init (next)
+
+Before boot, nouveau queues two RPCs in the command queue:
+`SET_SYSTEM_INFO` (`r570_gsp_set_system_info`) and `SET_REGISTRY`. After
+the unlock it polls the status queue for the `GSP_INIT_DONE` event
+(`r535_gsp_rpc_poll`). Stage 2b adds the queue element and RPC header
+formats (`rm/r535/rpc.c`), those two RPCs, and the wait for
+`GSP_INIT_DONE`.
