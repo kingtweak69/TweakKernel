@@ -140,6 +140,13 @@ A photo of `log gpu` is what the GPU driver work starts from.
 
 ## NVIDIA bring-up, stage 1 (0.18.0)
 
+First result, an MSI laptop's RTX 5050 Laptop GPU (10de:2d98):
+- `PMC_BOOT_42` 0x1b7a1000: chip 0x1b7, GB207;
+- 8151 MiB VRAM, all of it visible through BAR1 (8 GiB);
+- BAR0 is 64 MiB;
+- FSP secure boot complete, and its queues are empty;
+- the GSP's registers are locked (`0xbadf4100`), as expected.
+
 `gpu nvidia` claims the NVIDIA GPU, which must not be showing the screen,
 as on a hybrid laptop, and prints a read-only report:
 
@@ -150,7 +157,9 @@ as on a hybrid laptop, and prints a read-only report:
 - the FSP's command and message queues (all zero before a driver talks to
   it);
 - the GSP's mailboxes, its RISC-V core's boot-ROM lockdown and whether the
-  core is halted. GSP-RM, NVIDIA's GPU firmware, will run on that core;
+  core is halted. GSP-RM, NVIDIA's GPU firmware, will run on that core.
+  Before the FSP has booted GSP-FMC these registers read `0xbadf41xx`, a
+  refused access, which is normal;
 - the firmware files on the stick, checked as Linux's nouveau checks
   them:
   - the GSP-FMC image (ELF container, CRCs, GB20x key and signature

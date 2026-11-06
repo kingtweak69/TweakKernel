@@ -225,12 +225,18 @@ fn nvidia() -> i32 {
     show("GSP falcon mailbox1", r.rd(0x110044));
     let hw2 = r.rd(0x1100F4);
     show("GSP falcon HWCFG2", hw2);
-    if let Some(h) = hw2 {
+    // 0xbadf41xx: the GPU refused the read. The GSP's registers stay locked
+    // to the CPU until the FSP has booted GSP-FMC (nouveau checks mailbox0
+    // for exactly this before the boot is done).
+    let locked = |v: Option<u32>| matches!(v, Some(x) if x & 0xFFFF_FF00 == 0xBADF_4100);
+    if locked(mb0) || locked(hw2) {
+        println!("gpu:   GSP registers: locked (0xbadf41xx): normal before the FSP boots GSP-FMC");
+    } else if let Some(h) = hw2 {
         println!("gpu:   GSP RISC-V BR lockdown: {}", if h & (1 << 13) != 0 { "locked" } else { "released" });
     }
     let cpuctl = r.rd(0x111388);
     show("GSP RISC-V CPUCTL", cpuctl);
-    if let Some(c) = cpuctl {
+    if let Some(c) = cpuctl.filter(|&c| !locked(Some(c))) {
         println!("gpu:   GSP RISC-V: {}", if c & (1 << 4) != 0 { "halted (not started yet)" } else { "running" });
     }
     check_firmware();
