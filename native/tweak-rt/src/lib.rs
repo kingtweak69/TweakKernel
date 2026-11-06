@@ -16,6 +16,7 @@ pub mod handle;
 pub mod heap;
 pub mod input;
 pub mod io;
+pub mod pci;
 pub mod pipe;
 pub mod process;
 pub mod start;

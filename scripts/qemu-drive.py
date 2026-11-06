@@ -33,6 +33,13 @@ SCRIPT = [
     ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
     # 0.17.0: the kernel log, filtered: QEMU's standard VGA from the GPU survey.
     ("log gpu", ["tsh| gpu: 0:1.0 QEMU 1234:1111 class 0300", "tsh| gpu: the screen"]),
+    # 0.18.0: the ATI card is free for a driver; the screen's VGA is not.
+    ("gpu", ["(the screen)", "1002:5046", "(free)"]),
+    # Claimed, decoding on, its MMIO BAR mapped uncached: CONFIG_MEMSIZE.
+    ("gpu peek 1 2 0xf8", ["tsh| gpu: device 1 claimed", "tsh| gpu: bar2 +0xf8 = 0x01000000"]),
+    # gpu exited: the device is free again.
+    ("gpu", ["1002:5046", "(free)"]),
+    ("gpu nvidia", ["tsh| gpu: no NVIDIA GPU", "fmc-570.144.bin: missing"]),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.

@@ -103,7 +103,9 @@ boot() {
     set -e
 }
 
-USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0"
+# 0.18.0: a second display controller the firmware has no driver for (QEMU's
+# ATI Rage 128 Pro), for the gpu tool to claim.
+USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0 -device ati-vga"
 boot "$LOG" session
 USB_INPUT=""
 if [ ! -f "$LOG" ]; then

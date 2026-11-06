@@ -3,6 +3,7 @@
 #include "tweak/accept.h"
 #include "tweak/arch.h"
 #include "tweak/console.h"
+#include "tweak/pcidev.h"
 #include "tweak/display.h"
 #include "tweak/elfexe.h"
 #include "tweak/heap.h"
@@ -615,6 +616,7 @@ void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
         panic("process teardown left a live thread");
     }
     display_release(p);
+    pcidev_release(p); /* 0.18.0: owned devices go back as the firmware left them */
     vm_teardown(&p->vm);
     u32 freed = 0;
     if (p->cr3) {

@@ -2,6 +2,7 @@
 #include "tweak/arch.h"
 #include "tweak/clock.h"
 #include "tweak/console.h"
+#include "tweak/pcidev.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
@@ -2409,6 +2410,37 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = (na && copy_to_user(p->cr3, a0, sa, na)) || (nb && copy_to_user(p->cr3, a0 + na, sb, nb))
                   ? -TWEAK_ERR_FAULT
                   : (i64)(na + nb);
+        break;
+    }
+    case TWEAK_SYS_PCI_INFO: {
+        TweakPciDevice info;
+        if (a2 < sizeof(info)) {
+            ret = -TWEAK_ERR_INVAL;
+            break;
+        }
+        ret = pcidev_info(p, (u32)a0, &info);
+        if (ret == 0 && copy_to_user(p->cr3, a1, &info, sizeof(info))) {
+            ret = -TWEAK_ERR_FAULT;
+        }
+        break;
+    }
+    case TWEAK_SYS_PCI_CLAIM:
+        ret = a0 > 0xFFFFFFFFull ? -TWEAK_ERR_NOENT : pcidev_claim(p, (u32)a0);
+        break;
+    case TWEAK_SYS_PCI_COMMAND: {
+        u32 cmd = 0;
+        ret = a0 > 0xFFFFFFFFull || a1 > 0xFFFFFFFFull ? -TWEAK_ERR_INVAL : pcidev_command(p, (u32)a0, (u32)a1, &cmd);
+        if (ret == 0) {
+            ret = cmd;
+        }
+        break;
+    }
+    case TWEAK_SYS_PCI_MAP_BAR: {
+        u64 at = 0;
+        ret = a0 > 0xFFFFFFFFull || a1 > 5 ? -TWEAK_ERR_INVAL : pcidev_map_bar(p, (u32)a0, (u32)a1, a2, a3, &at);
+        if (ret == 0) {
+            ret = (i64)at;
+        }
         break;
     }
     case TWEAK_SYS_CLOCK_WALL: {

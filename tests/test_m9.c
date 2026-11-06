@@ -316,7 +316,7 @@ static void test_syscalls(void) {
     sim_ticks += 250;
     CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL + 2500000000ULL));
     CHECK(clock_now() == 1761436802ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 100);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 104);
     /* INPUT_INFO: the input drivers' counters (none in the simulation). */
     TweakInputInfo ii;
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);

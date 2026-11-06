@@ -138,6 +138,35 @@ the shell (or TweakDesktop's Terminal), `log gpu` shows the lines:
 
 A photo of `log gpu` is what the GPU driver work starts from.
 
+## NVIDIA bring-up, stage 1 (0.18.0)
+
+`gpu nvidia` claims the NVIDIA GPU, which must not be showing the screen,
+as on a hybrid laptop, and prints a read-only report:
+
+- `PMC_BOOT_0` and `PMC_BOOT_42`: the chip id (`0x1b7` is GB207) and family;
+- the VRAM size (register `0x1183a4`, MiB);
+- `FSP secure boot: complete` (`0xad00bc` = 0xFF). The FSP is the GPU's own
+  security processor. It must have finished before anything can be loaded;
+- the FSP's command and message queues (all zero before a driver talks to
+  it);
+- the GSP's mailboxes, its RISC-V core's boot-ROM lockdown and whether the
+  core is halted. GSP-RM, NVIDIA's GPU firmware, will run on that core;
+- the firmware files on the stick, checked as Linux's nouveau checks
+  them:
+  - the GSP-FMC image (ELF container, CRCs, GB20x key and signature
+    sizes);
+  - the bootloader;
+  - the GSP-RM ELF (its `.fwimage`, and its `.fwsignature_gb20x`).
+
+Nothing is written to the GPU except turning its memory decoding on, and
+the kernel turns that back off when `gpu` exits. The firmware is NVIDIA's
+(`scripts/fetch-nvidia-firmware.sh`, licence in `LICENCE.nvidia`). Its
+licence allows using it on your own machines. It allows redistributing it
+only with operating systems distributed under an OSI-approved open-source
+licence. So it goes only into stick images you build for yourself
+(TweakDesktop's `usb.sh` with `TWEAKOS_NVIDIA_FIRMWARE`), never into
+published ones.
+
 ## Limits of the stick
 
 - **Root size.** It is 192 MiB, whatever the stick's size.

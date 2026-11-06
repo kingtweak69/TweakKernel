@@ -124,7 +124,12 @@
 #define TWEAK_SYS_CLOCK_WALL 97u /* M15: wall-clock nanoseconds since the Unix epoch */
 #define TWEAK_SYS_INPUT_INFO 98u /* 0.16.5: what the input drivers have seen (TweakInputInfo) */
 #define TWEAK_SYS_KLOG_READ 99u  /* 0.17.0: buffer, capacity -> the newest kernel log bytes */
-#define TWEAK_SYS_COUNT 100u
+/* 0.18.0: PCI devices a driver program can own (tweak/pcidev.h). */
+#define TWEAK_SYS_PCI_INFO 100u    /* index, TweakPciDevice*, size (>= 128) -> 0 */
+#define TWEAK_SYS_PCI_CLAIM 101u   /* index -> 0 */
+#define TWEAK_SYS_PCI_COMMAND 102u /* index, memory/master bits -> the command register */
+#define TWEAK_SYS_PCI_MAP_BAR 103u /* index, bar, offset, size -> user address (uncached) */
+#define TWEAK_SYS_COUNT 104u
 
 #define TWEAK_ABI_VERSION 2u
 

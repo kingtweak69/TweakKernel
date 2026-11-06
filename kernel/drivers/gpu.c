@@ -3,6 +3,7 @@
 #include "kernel/platform/pc/pci.h"
 #include "tweak/amdip.h"
 #include "tweak/console.h"
+#include "tweak/pcidev.h"
 
 #define MAX_GPUS 4
 
@@ -202,7 +203,7 @@ static void nvidia_survey(const PciFunc *f, int pstate) {
 
 /* Which GPU's memory BAR holds the firmware's framebuffer: the BAR with
  * the highest base at or below it. */
-static void screen_owner(const Found *found, u64 fb) {
+static int screen_owner(const Found *found, u64 fb) {
     const PciFunc *best = 0;
     u32 best_bar = 0;
     u64 best_base = 0;
@@ -226,10 +227,13 @@ static void screen_owner(const Found *found, u64 fb) {
     if (best && fb - best_base < (64ull << 30)) {
         klog("gpu: the screen (framebuffer 0x%x) is on %x:%x.%u (%04x:%04x) bar%u\n", fb, (u64)best->bus,
              (u64)best->dev, (u64)best->fn, (u64)best->vendor, (u64)best->device, (u64)best_bar);
-    } else {
-        klog("gpu: the screen (framebuffer 0x%x) is not in a GPU BAR\n", fb);
+        return (int)(best - found->f);
     }
+    klog("gpu: the screen (framebuffer 0x%x) is not in a GPU BAR\n", fb);
+    return -1;
 }
+
+static const PciOps g_pci_ops = {pci_read32, pci_write32};
 
 u32 gpu_survey(u64 fb_phys) {
     Found found = {0};
@@ -267,8 +271,25 @@ u32 gpu_survey(u64 fb_phys) {
             nvidia_survey(f, pstate);
         }
     }
+    int screen = -1;
     if (found.n && fb_phys) {
-        screen_owner(&found, fb_phys);
+        screen = screen_owner(&found, fb_phys);
+    }
+    /* 0.18.0: the others can be owned by a driver program. */
+    pcidev_set_ops(&g_pci_ops);
+    for (u32 i = 0; i < found.n; i++) {
+        const int idx = pcidev_add(found.f[i].bus, found.f[i].dev, found.f[i].fn, (int)i != screen);
+        if (idx >= 0 && (int)i != screen) {
+            TweakPciDevice info;
+            pcidev_info(0, (u32)idx, &info);
+            klog("gpu: device %d (%x:%x.%u) can be claimed by a driver\n", idx, (u64)info.bus, (u64)info.dev,
+                 (u64)info.fn);
+            for (int b = 0; b < 6; b++) {
+                if (info.bar_size[b]) {
+                    klog("gpu:   bar%d 0x%x size %u KiB\n", b, info.bar_base[b], info.bar_size[b] >> 10);
+                }
+            }
+        }
     }
     return found.n;
 }

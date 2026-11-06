@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "gpu"
+version = "0.1.0"
+dependencies = [
+ "nvfw",
+ "tweak-rt",
+]
+
+[[package]]
 name = "hello"
 version = "0.1.0"
 dependencies = [
@@ -15,6 +23,10 @@ version = "0.1.0"
 dependencies = [
  "tweak-rt",
 ]
+
+[[package]]
+name = "nvfw"
+version = "0.1.0"
 
 [[package]]
 name = "tsh"

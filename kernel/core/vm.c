@@ -633,7 +633,7 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
     return 0;
 }
 
-int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
+static int map_device(VmSpace *vm, u64 phys, u64 size, u64 *out, int uncached) {
     size = (size + PAGE - 1) & ~(PAGE - 1);
     if (size == 0 || (phys & (PAGE - 1)) || vm->count >= VM_REGION_MAX) {
         return -TWEAK_ERR_INVAL;
@@ -645,8 +645,9 @@ int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
     u64 n = size / PAGE;
     for (u64 i = 0; i < n; i++) {
         arch_user_charge(vm->pages);
-        int bad = arch_user_map_device4k(vm->root, at + i * PAGE, phys + i * PAGE,
-                                         TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX);
+        const u64 fl = TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX;
+        int bad = uncached ? arch_user_map_mmio4k(vm->root, at + i * PAGE, phys + i * PAGE, fl)
+                           : arch_user_map_device4k(vm->root, at + i * PAGE, phys + i * PAGE, fl);
         arch_user_charge(0);
         if (bad) {
             unmap_view(vm, at, (u32)i);
@@ -660,6 +661,14 @@ int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
     }
     *out = at;
     return 0;
+}
+
+int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out) {
+    return map_device(vm, phys, size, out, 0);
+}
+
+int vm_map_mmio(VmSpace *vm, u64 phys, u64 size, u64 *out) {
+    return map_device(vm, phys, size, out, 1);
 }
 
 int vm_unmap_image(VmSpace *vm, u64 base) {

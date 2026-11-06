@@ -29,6 +29,7 @@
 #include "tweak/io.h"
 #include "tweak/kproc.h"
 #include "tweak/layout.h"
+#include "tweak/pcidev.h"
 #include "tweak/pipe.h"
 #include "tweak/pmm.h"
 #include "tweak/process.h"
@@ -1202,6 +1203,116 @@ static void test_sys_display(void) {
     reset_world("sys-display");
 }
 
+
+/* 0.18.0: PCI devices a driver program owns. A simulated config space:
+ * device 0 is the screen's GPU, device 1 an idle one with a 16 MiB 32-bit
+ * BAR 0, a 256 MiB 64-bit prefetchable BAR 1, an unimplemented BAR 3 and
+ * an I/O BAR 5. */
+typedef struct {
+    u32 cfg[64];
+    u32 bar_mask[6]; /* the size bits per BAR dword (0: not implemented) */
+} SimPci;
+static SimPci g_sim_pci[2];
+static u32 sim_pci_read(u8 bus, u8 dev, u8 fn, u8 off) {
+    (void)bus, (void)fn;
+    return dev < 2 ? g_sim_pci[dev].cfg[off / 4] : 0xFFFFFFFFu;
+}
+static void sim_pci_write(u8 bus, u8 dev, u8 fn, u8 off, u32 v) {
+    (void)bus, (void)fn;
+    if (dev >= 2) return;
+    SimPci *d = &g_sim_pci[dev];
+    if (off >= 0x10 && off < 0x28) {
+        const u32 b = (off - 0x10) / 4;
+        /* Type bits stay; dword 2 is the upper half of BAR 1 (no type bits). */
+        const u32 low = b == 2 ? 0 : (d->cfg[off / 4] & 0xF);
+        d->cfg[off / 4] = d->bar_mask[b] ? (v & d->bar_mask[b]) | low : 0;
+        return;
+    }
+    d->cfg[off / 4] = v;
+}
+static const PciOps g_sim_pci_ops = {sim_pci_read, sim_pci_write};
+
+static void test_pcidev(void) {
+    memset(g_sim_pci, 0, sizeof(g_sim_pci));
+    for (int i = 0; i < 2; i++) {
+        SimPci *d = &g_sim_pci[i];
+        d->cfg[0] = i == 0 ? 0x19001002u : 0x2D9810DEu;
+        d->cfg[2] = 0x030000A1u;
+        d->cfg[0x2C / 4] = 0x14D01462u;
+        d->cfg[1] = i == 0 ? 0x7u : 0x0u; /* the idle GPU: memory decoding off */
+    }
+    SimPci *n = &g_sim_pci[1];
+    n->cfg[4] = 0xD8000000u;                 /* BAR0 32-bit */
+    n->bar_mask[0] = 0xFF000000u;            /* 16 MiB */
+    n->cfg[5] = 0x0000000Cu;                 /* BAR1 64-bit prefetchable at 0x7c00000000 */
+    n->cfg[6] = 0x7Cu;
+    n->bar_mask[1] = 0xF0000000u;            /* 256 MiB */
+    n->bar_mask[2] = 0xFFFFFFFFu;            /* upper half */
+    n->cfg[9] = 0xF001u;                     /* BAR5 I/O */
+    n->bar_mask[5] = 0xFFFFFF80u;
+    pcidev_reset();
+    pcidev_set_ops(&g_sim_pci_ops);
+    CHECK(pcidev_add(0, 0, 0, 0) == 0 && pcidev_add(0, 1, 0, 1) == 1 && pcidev_add(0, 7, 0, 1) == -1);
+    CHECK(pcidev_count() == 2);
+    /* Sizing left the BARs and the command register as they were. */
+    CHECK(n->cfg[4] == 0xD8000000u && n->cfg[5] == 0x0000000Cu && n->cfg[6] == 0x7Cu && n->cfg[1] == 0);
+
+    Process *p = start("m18-pci");
+    TweakPciDevice *info = (TweakPciDevice *)ubuf(p, 4096);
+    CHECK(SYS3(TWEAK_SYS_PCI_INFO, 1, info, 127) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_PCI_INFO, 2, info, 128) == -TWEAK_ERR_NOENT);
+    CHECK(SYS3(TWEAK_SYS_PCI_INFO, 1, info, 128) == 0);
+    CHECK(info->size == 128 && info->version == 1 && info->dev == 1 && info->vendor == 0x10DE &&
+          info->device == 0x2D98 && info->class_code == 3 && info->flags == TWEAK_PCIDEV_CLAIMABLE &&
+          info->subsystem_vendor == 0x1462 && info->subsystem_device == 0x14D0 && info->revision == 0xA1);
+    CHECK(info->bar_base[0] == 0xD8000000u && info->bar_size[0] == (16u << 20));
+    CHECK(info->bar_base[1] == 0x7C00000000ull && info->bar_size[1] == (256u << 20));
+    CHECK(info->bar_size[2] == 0 && info->bar_size[3] == 0 && info->bar_size[5] == 0);
+    CHECK(SYS3(TWEAK_SYS_PCI_INFO, 0, info, 128) == 0 && info->flags == 0 && info->bar_size[0] == 0);
+    /* The screen's GPU can't be claimed; nothing works before a claim. */
+    CHECK(SYS1(TWEAK_SYS_PCI_CLAIM, 0) == -TWEAK_ERR_PERM);
+    CHECK(SYS2(TWEAK_SYS_PCI_COMMAND, 1, 2) == -TWEAK_ERR_PERM);
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 0, 0, 4096) == -TWEAK_ERR_PERM);
+    CHECK(SYS1(TWEAK_SYS_PCI_CLAIM, 9) == -TWEAK_ERR_NOENT);
+    CHECK(SYS1(TWEAK_SYS_PCI_CLAIM, 1) == 0 && SYS1(TWEAK_SYS_PCI_CLAIM, 1) == 0);
+    CHECK(SYS3(TWEAK_SYS_PCI_INFO, 1, info, 128) == 0 &&
+          info->flags == (TWEAK_PCIDEV_CLAIMABLE | TWEAK_PCIDEV_CLAIMED | TWEAK_PCIDEV_MINE));
+    /* Only the memory and bus-master bits. */
+    CHECK(SYS2(TWEAK_SYS_PCI_COMMAND, 1, 0x1) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_PCI_COMMAND, 1, TWEAK_PCI_CMD_MEMORY | TWEAK_PCI_CMD_MASTER) == 6 && n->cfg[1] == 6);
+    CHECK(SYS2(TWEAK_SYS_PCI_COMMAND, 1, TWEAK_PCI_CMD_MEMORY) == 2);
+    /* Mapping: page-aligned, inside the BAR, uncached. */
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 0, 0, 100) == -TWEAK_ERR_INVAL);
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 0, 0x800, 4096) == -TWEAK_ERR_INVAL);
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 0, (16u << 20) - 4096, 8192) == -TWEAK_ERR_INVAL);
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 3, 0, 4096) == -TWEAK_ERR_NOENT);
+    CHECK(SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 6, 0, 4096) == -TWEAK_ERR_INVAL);
+    i64 regs = SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 0, 0x110000, 0x2000);
+    CHECK(regs > 0);
+    u64 leaf = 0;
+    CHECK(regs > 0 && arch_user_probe(p->cr3, (u64)regs + 4096, &leaf, 0) == 0);
+    CHECK((leaf & 0x000FFFFFFFFFF000ull) == 0xD8111000ull && (leaf & TWEAK_VMM_PCD) && (leaf & TWEAK_VMM_PWT) &&
+          (leaf & TWEAK_VMM_NX) && (leaf & TWEAK_VMM_USER));
+    i64 vram = SYS4(TWEAK_SYS_PCI_MAP_BAR, 1, 1, 0, 4096);
+    CHECK(vram > 0 && arch_user_probe(p->cr3, (u64)vram, &leaf, 0) == 0 &&
+          (leaf & 0x000FFFFFFFFFF000ull) == 0x7C00000000ull);
+    /* Another process: info says claimed, claiming fails. */
+    Process *q = proc_create("m18-other", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    CHECK(q && pcidev_claim(q, 1) == -TWEAK_ERR_STATE);
+    TweakPciDevice qi;
+    CHECK(pcidev_info(q, 1, &qi) == 0 && qi.flags == (TWEAK_PCIDEV_CLAIMABLE | TWEAK_PCIDEV_CLAIMED));
+    /* The owner dies: the command register goes back (decoding off), and
+     * the device frames are not handed to the PMM. */
+    long frames = sim_live;
+    process_kill(p, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(n->cfg[1] == 0 && sim_live <= frames);
+    CHECK(pcidev_claim(q, 1) == 0);
+    process_kill(q, 0, TWEAK_EXIT_KILLED, 0);
+    CHECK(n->cfg[1] == 0);
+    pcidev_reset();
+    reset_world("pcidev");
+}
+
 static void watchdog(int sig) {
     (void)sig;
     static const char msg[] = "FAIL: M8 host harness watchdog (hang)\n";
@@ -1253,6 +1364,7 @@ int main(int argc, char **argv) {
     test_usbstor();
     test_ventoy();
     test_sys_display();
+    test_pcidev();
     printf("M8 host: %d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

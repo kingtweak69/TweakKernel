@@ -50,6 +50,10 @@ pub const FS_BOOT_CONFIRM: u64 = 96;
 pub const CLOCK_WALL: u64 = 97;
 pub const INPUT_INFO: u64 = 98;
 pub const KLOG_READ: u64 = 99;
+pub const PCI_INFO: u64 = 100;
+pub const PCI_CLAIM: u64 = 101;
+pub const PCI_COMMAND: u64 = 102;
+pub const PCI_MAP_BAR: u64 = 103;
 pub const SNAPSHOT_SCHEDULED: u32 = 1;
 pub const SNAPSHOT_TRIAL: u32 = 2;
 

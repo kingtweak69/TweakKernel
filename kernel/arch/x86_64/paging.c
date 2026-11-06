@@ -301,7 +301,9 @@ u64 arch_user_pml4_new(void) {
     return phys;
 }
 
-static int user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_limit) {
+/* `cache`: 0, or TWEAK_VMM_PCD | TWEAK_VMM_PWT for uncached device registers
+ * (added after the flag check, which only takes user-settable bits). */
+static int user_map4k_c(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_limit, u64 cache) {
     if (((virt | phys | pml4_phys) & 0xFFF) != 0 || !g_use_hhdm || !pml4_phys || !phys) {
         return -1;
     }
@@ -326,9 +328,14 @@ static int user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_lim
         return -1;
     }
     if (pt[i1] & TWEAK_VMM_PRESENT) return -1;
-    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT;
+    pt[i1] = (phys & 0x000FFFFFFFFFF000ULL) | (flags & ~TWEAK_VMM_PS) | TWEAK_VMM_PRESENT |
+             (cache & (TWEAK_VMM_PCD | TWEAK_VMM_PWT));
     invlpg(virt);
     return 0;
+}
+
+static int user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_limit) {
+    return user_map4k_c(pml4_phys, virt, phys, flags, phys_limit, 0);
 }
 
 /* RAM the kernel manages (below TWEAK_PMM_MAX_PHYS). */
@@ -340,6 +347,12 @@ int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
  * firmware puts the framebuffer far above 4 GiB. Never freed to the PMM. */
 int arch_user_map_device4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
     return user_map4k(pml4_phys, virt, phys, flags, 1ULL << 52);
+}
+
+/* Device registers (0.18.0): uncached, so every read and write reaches the
+ * device in order. */
+int arch_user_map_mmio4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
+    return user_map4k_c(pml4_phys, virt, phys, flags, 1ULL << 52, TWEAK_VMM_PCD | TWEAK_VMM_PWT);
 }
 
 int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {

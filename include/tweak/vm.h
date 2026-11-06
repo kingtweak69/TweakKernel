@@ -115,5 +115,7 @@ int vm_place_image(VmSpace *vm, u64 pref, u64 size, int relocatable, u64 base, u
 int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot);
 u8 *vm_frame_page(void *ctx, u64 index); /* PePageFn over a VmFrames */
 int vm_map_device(VmSpace *vm, u64 phys, u64 size, u64 *out);
+/* The same, uncached: device registers (0.18.0). */
+int vm_map_mmio(VmSpace *vm, u64 phys, u64 size, u64 *out);
 u32 section_live_count(void);
 u64 section_live_pages(void);

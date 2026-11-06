@@ -60,6 +60,7 @@ KERNEL_SRCS := \
 	kernel/core/ventoy.c \
 	kernel/core/vtoydev.c \
 	kernel/core/display.c \
+	kernel/core/pcidev.c \
 	kernel/core/native.c \
 	kernel/core/tfs.c \
 	kernel/core/clock.c \
@@ -197,7 +198,7 @@ PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
-NATIVE_BINS := init tsh hello
+NATIVE_BINS := init tsh hello gpu
 NATIVE_OUT := $(BUILD)/native
 NATIVE_SRCS := $(ROOT)/native/VERSION $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
 	kernel/font/font8x8_basic.h
@@ -218,6 +219,7 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/init=$(NATIVE_OUT)/init" \
 		"3:/TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
 		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"3:/TweakOS/System/gpu=$(NATIVE_OUT)/gpu" \
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
@@ -228,6 +230,7 @@ $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(NATIVE_OUT)
 		"TweakOS/System/init=$(NATIVE_OUT)/init" \
 		"TweakOS/System/tsh=$(NATIVE_OUT)/tsh" \
 		"TweakOS/System/hello=$(NATIVE_OUT)/hello" \
+		"TweakOS/System/gpu=$(NATIVE_OUT)/gpu" \
 		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
 		"Games/Hello World.exe=$(PE_DIR)/hello.exe"
@@ -270,7 +273,7 @@ test: test-m3
 M4_HOST_SRCS := tests/test_m4.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/pcidev.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -301,7 +304,7 @@ test-sanitize: $(BUILD)/kernel.elf $(BUILD)/user_blobs.c
 M5_HOST_SRCS := tests/test_m5.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/pcidev.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -321,7 +324,7 @@ test-sanitize-m5: $(BUILD)/user_blobs.c
 M7_HOST_SRCS := tests/test_m7.c tests/kstubs.c tests/stubs.c kernel/core/process.c kernel/core/syscall.c \
 	kernel/core/kobject.c kernel/core/namespace.c kernel/core/io.c kernel/core/vm.c kernel/core/accept.c kernel/core/port.c kernel/core/handle.c \
 	kernel/core/pe.c kernel/core/fat.c kernel/core/part.c kernel/core/volume.c kernel/core/image.c kernel/core/elfexe.c \
-	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/native.c \
+	kernel/core/pipe.c kernel/core/input.c kernel/core/hid.c kernel/core/usbstor.c kernel/core/ventoy.c kernel/core/display.c kernel/core/pcidev.c kernel/core/native.c \
 	kernel/core/tfs.c kernel/core/clock.c \
 	kernel/core/heap.c kernel/arch/x86_64/paging.c kernel/core/usercopy.c kernel/core/userva.c \
 	kernel/core/userelf.c kernel/core/sched.c kernel/core/string.c kernel/arch/x86_64/fpustate.c \
@@ -397,3 +400,10 @@ test-sanitize: test-sanitize-gpu
 test-sanitize-gpu:
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-gpu-host $(GPU_HOST_SRCS)
 	$(BUILD)/san-gpu-host
+
+# 0.18.0: NVIDIA firmware parsing (native/nvfw), on the host. Uses NVIDIA's
+# files when scripts/fetch-nvidia-firmware.sh has downloaded them.
+.PHONY: test-nvfw
+test-nvfw:
+	cd $(ROOT)/native && $(CARGO) test --locked -q -p nvfw --target x86_64-unknown-linux-gnu --target-dir $(BUILD)/nvfw-target
+test: test-nvfw

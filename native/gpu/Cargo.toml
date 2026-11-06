@@ -1,0 +1,10 @@
+[package]
+name = "gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tweak-rt.workspace = true
+nvfw = { path = "../nvfw" }

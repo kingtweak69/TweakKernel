@@ -838,3 +838,41 @@ unwritable buffer is `FAULT`. An older kernel answers `NOSYS`.
 
 This is how the shell's `log` command shows the boot messages on a
 machine with no serial port, for example the GPU survey (`log gpu`).
+
+## 0.18.0: PCI devices for driver programs (still ABI 2)
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 100 | `PCI_INFO` | index, `TweakPciDevice*`, size (≥ 128) | 0; `NOENT` past the last device |
+| 101 | `PCI_CLAIM` | index | 0 |
+| 102 | `PCI_COMMAND` | index, bits (`MEMORY` 0x2, `MASTER` 0x4) | the command register |
+| 103 | `PCI_MAP_BAR` | index, BAR (0..5), offset, size | the user address of an uncached mapping |
+
+GPU drivers run as programs, not in the kernel, so a driver bug can't take
+the kernel down. At boot the kernel records the display controllers
+(`tweak/pcidev.h`, at most 4). A controller whose memory holds the
+firmware's framebuffer, the one showing the screen, is listed but never
+claimable. The others are claimable. Their memory BARs are sized at boot,
+with decoding off for the moment it takes.
+
+- **Claiming.** `PCI_CLAIM` makes the calling process the device's only
+  owner. Claiming again is a no-op. A device someone else owns is
+  `STATE`; the screen's device is `PERM`.
+- **Owner-only calls.** `PCI_COMMAND` and `PCI_MAP_BAR` need ownership
+  (`PERM` otherwise).
+- **`PCI_COMMAND`** sets only memory decoding and bus mastering. Other
+  bits are `INVAL`.
+- **`PCI_MAP_BAR`** maps a page-aligned window inside one memory BAR as
+  read-write, no-execute and uncached (PCD and PWT set), so register
+  accesses reach the device in order. The mapping is a device region:
+  it is never freed to the PMM.
+- **When the owner exits** (or is killed), the kernel writes back the
+  command register the firmware left. A crashed driver therefore never
+  leaves a GPU decoding or mastering the bus.
+
+`TweakPciDevice` (128 bytes, version 1) has the address, ids, class,
+subsystem, the current command register, and each memory BAR's base and
+size. `flags` reports `CLAIMABLE` 1, `CLAIMED` 2 and `MINE` 4.
+
+The `gpu` program uses these calls: `gpu`, `gpu peek DEV BAR OFFSET` and
+`gpu nvidia` (see REAL-HARDWARE.md).
