@@ -1131,6 +1131,18 @@ static void test_hid(void) {
     HidIface hi[2];
     CHECK(hid_parse_config(cfg, sizeof(cfg), hi, 2) == 1 && hi[0].protocol == HID_PROTO_MOUSE &&
           hi[0].report_len == 52 && hi[0].ep == 0x81);
+    /* 0.17.1: Num Lock toggles a lock bit (starting off), like Caps Lock. */
+    CHECK(input_locks() == 0);
+    input_key(0x53, 1);
+    input_key(0x53, 0);
+    input_key(0x61, 1); /* keypad 9 */
+    CHECK(input_locks() == TWEAK_MOD_NUM);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, k, ev, 16) == 3 && ev[2].usage == 0x61 && ev[2].mods == TWEAK_MOD_NUM);
+    input_key(0x53, 1);
+    CHECK(input_locks() == 0);
+    while (SYS3(TWEAK_SYS_INPUT_READ, k, ev, 16) > 0) {
+    }
+    input_key(0x61, 0);
     CHECK(SYS1(TWEAK_SYS_CLOSE, k) == 0 && SYS1(TWEAK_SYS_CLOSE, m) == 0);
     reset_world("hid");
 }

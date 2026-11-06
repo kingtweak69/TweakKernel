@@ -493,6 +493,7 @@ _Static_assert(sizeof(TweakStartup) == 176, "TweakStartup v1 is 176 bytes");
 #define TWEAK_MOD_ALT 4u
 #define TWEAK_MOD_GUI 8u
 #define TWEAK_MOD_CAPS 16u
+#define TWEAK_MOD_NUM 32u /* 0.17.1: Num Lock is on (it starts off) */
 typedef struct {
     u16 usage;
     u8 pressed;

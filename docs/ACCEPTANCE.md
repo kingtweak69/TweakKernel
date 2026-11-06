@@ -490,6 +490,15 @@ check keyboard, truncated and empty descriptors and 20,000 mutated
 descriptors, and that the configuration's HID descriptor gives the report
 length.
 
+**0.17.1: Num Lock.** Num Lock (usage 0x53) toggles `TWEAK_MOD_NUM` in the
+key events' mods, as Caps Lock toggles `TWEAK_MOD_CAPS`. It starts off,
+and both locks toggle even when nothing has the keyboard open. The PS/2
+driver sets the keyboard's lights to match (`SET LEDS`, with the bits
+sent when the keyboard ACKs) at start and on every change. Before this,
+Num Lock did nothing and a firmware-lit light never went out. The M8
+host tests check the toggle; TweakDesktop's USB boot test types digits
+after pressing Num Lock in QEMU.
+
 **0.17.0: GPU survey and kernel log.** Boot 1 checks the survey's lines for
 QEMU's standard VGA (`gpu: 0:1.0 QEMU 1234:1111 class 0300`) and that the
 firmware's framebuffer is found in its BAR 0. Its shell script runs

@@ -11,6 +11,7 @@
 
 static int g_present;
 static u32 g_irqs, g_bytes;
+static int g_led_pending = -1; /* the LED byte to send after the keyboard ACKs 0xED */
 
 /* Reads what the controller holds. From IRQ 1, and from every timer tick
  * too: on some laptops the keyboard controller's interrupt never reaches
@@ -22,6 +23,12 @@ static void drain(void) {
         g_bytes++;
         if (st & 0x20) {
             continue; /* auxiliary (mouse) byte */
+        }
+        if (b == 0xFA && g_led_pending >= 0) {
+            /* ACK of SET LEDS: now the light bits. */
+            arch_outb(DATA, (u8)g_led_pending);
+            g_led_pending = -1;
+            continue;
         }
         int pressed = 0;
         u16 usage = ps2_decode(b, &pressed);
@@ -53,6 +60,17 @@ void ps2_counters(u32 *present, u32 *irqs, u32 *bytes) {
     *present = (u32)g_present;
     *irqs = g_irqs;
     *bytes = g_bytes;
+}
+
+/* Keyboard lights: bit 0 scroll, 1 num, 2 caps. Sent as 0xED, then (after
+ * the keyboard's ACK, in drain) the bits. Never blocks: called from key
+ * handling. */
+static void set_leds(u8 locks) {
+    if (!g_present || (arch_inb(STATUS) & 2)) {
+        return;
+    }
+    g_led_pending = ((locks & TWEAK_MOD_NUM) ? 2 : 0) | ((locks & TWEAK_MOD_CAPS) ? 4 : 0);
+    arch_outb(DATA, 0xED);
 }
 
 static int wait_write(void) {
@@ -112,6 +130,8 @@ int ps2_init(void) {
     u8 mask = arch_inb(0x21);
     arch_outb(0x21, (u8)(mask & ~0x02));
     g_present = 1;
+    input_set_led_hook(set_leds);
+    set_leds(input_locks()); /* the firmware may have left Num Lock lit */
     klog("ps2: keyboard on irq1 cfg=%x (also polled)\n", cfg);
     return 0;
 }

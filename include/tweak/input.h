@@ -23,6 +23,10 @@ void input_init(void);
  * anything else. */
 KObject *input_object(u32 device);
 /* Driver side: a key press/release with a HID usage (0 is ignored). */
+/* 0.17.1: called with the lock state (TWEAK_MOD_CAPS | TWEAK_MOD_NUM) when
+ * Caps Lock or Num Lock changes, so a driver can set the keyboard's lights. */
+void input_set_led_hook(void (*fn)(u8 locks));
+u8 input_locks(void);
 void input_key(u16 usage, int pressed);
 /* Polls the keyboards and mice now (what the timer tick does); for long
  * device waits that run with interrupts off. A no-op before input is set up. */

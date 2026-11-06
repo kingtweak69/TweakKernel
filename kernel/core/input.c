@@ -63,6 +63,15 @@ static u8 mod_bit(u16 usage) {
 }
 
 static u32 g_keys;
+static void (*g_led_hook)(u8 locks);
+
+void input_set_led_hook(void (*fn)(u8 locks)) {
+    g_led_hook = fn;
+}
+
+u8 input_locks(void) {
+    return (u8)(g_in.mods & (TWEAK_MOD_CAPS | TWEAK_MOD_NUM));
+}
 
 u32 input_key_count(void) {
     return g_keys;
@@ -70,14 +79,22 @@ u32 input_key_count(void) {
 
 void input_key(u16 usage, int pressed) {
     g_keys++;
-    if (usage == 0 || g_in.obj.refs == 0) {
+    if (usage == 0) {
         return;
     }
     u8 bit = mod_bit(usage);
     if (bit) {
         g_in.mods = pressed ? (u8)(g_in.mods | bit) : (u8)(g_in.mods & ~bit);
-    } else if (usage == 0x39 && pressed) {
-        g_in.mods ^= TWEAK_MOD_CAPS;
+    } else if ((usage == 0x39 || usage == 0x53) && pressed) {
+        /* Caps Lock and Num Lock toggle even with no reader, so the lights
+         * and the state never disagree. */
+        g_in.mods ^= usage == 0x39 ? TWEAK_MOD_CAPS : TWEAK_MOD_NUM;
+        if (g_led_hook) {
+            g_led_hook(input_locks());
+        }
+    }
+    if (g_in.obj.refs == 0) {
+        return;
     }
     if (g_in.count == INPUT_QUEUE) {
         g_in.dropped++; /* full: the newest event is lost, never the oldest */
