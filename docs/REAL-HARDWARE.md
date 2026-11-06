@@ -127,7 +127,10 @@ the shell (or TweakDesktop's Terminal), `log gpu` shows the lines:
   its code paths and firmware files by these versions;
 - **NVIDIA** (for example an RTX 5050): the chip id and family
   (`Blackwell`), or `powered down` when the firmware has switched it off.
-  Its registers are not touched then;
+  Its registers are not touched then. On hybrid laptops the firmware
+  leaves the NVIDIA GPU powered but with its memory decoding off
+  (`memory off`); 0.17.2 turns decoding on just long enough to read the
+  two id registers and then turns it off again;
 - which GPU the screen is on (the firmware's framebuffer is in its memory
   BAR). On a laptop with both GPUs this says whether the panel is driven by
   the integrated GPU (hybrid mode) or by the NVIDIA one (a "discrete only"

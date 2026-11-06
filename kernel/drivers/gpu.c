@@ -249,6 +249,15 @@ u32 gpu_survey(u64 fb_phys) {
              (u64)f->subclass, (u64)(pci_read32(f->bus, f->dev, f->fn, 0x08) & 0xFF), (u64)(sub & 0xFFFF),
              (u64)(sub >> 16), pstate < 0 ? 0 : pstate, (cmd & 2) ? "on" : "off");
         log_bars(f);
+        if (f->vendor == 0x10DE && !(cmd & 2) && pstate == 0) {
+            /* A hybrid laptop's NVIDIA GPU is powered (D0) but the firmware
+             * never turned its memory decoding on. Turn it on just to read
+             * the chip id registers, then put it back as it was (0.17.2). */
+            pci_write32(f->bus, f->dev, f->fn, 0x04, (cmd | 2u) & 0xFFFFu);
+            nvidia_survey(f, pstate);
+            pci_write32(f->bus, f->dev, f->fn, 0x04, cmd & 0xFFFFu);
+            continue;
+        }
         if (!(cmd & 2)) {
             continue; /* memory decoding off: don't touch its registers */
         }
