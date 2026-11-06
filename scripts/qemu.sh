@@ -242,7 +242,8 @@ for needle in \
     "usb: devices=4 keyboards=1 mice=1 hubs=1" \
     "usb: port 6.1 first keyboard report" \
     "usb: port 7 first mouse report" \
-    "tsh| mouse: moved +35,-7  wheel +0  clicks: left 1 right 1 middle 0" \
+    "tsh| mouse: moved +35,-7  wheel -1  clicks: left 1 right 1 middle 0" \
+    "mouse: report protocol, 5 buttons, x 8 bits, wheel yes" \
     "usb: port 7 disconnected" \
     "usb: port 6.2 first mouse report" \
     "tsh| mouse: moved -7,+9  wheel +0  clicks: left 0 right 0 middle 1" \
