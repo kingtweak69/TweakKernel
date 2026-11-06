@@ -7,7 +7,7 @@ struct Process;
 /* PCI devices a driver program can own (0.18.0).
  *
  * At boot the kernel records the display controllers that are not showing
- * the screen (the firmware's framebuffer is not in their BARs) and sizes
+ * the screen, and (0.19.0) the network controllers (the firmware's framebuffer is not in their BARs) and sizes
  * their memory BARs. A process can claim one: it then alone may switch the
  * device's memory decoding and bus mastering, and map its memory BARs into
  * its address space uncached. When the owner exits, the device's command
@@ -17,7 +17,7 @@ struct Process;
  * Pure apart from config-space access, which goes through PciOps so the
  * host tests can simulate devices. */
 
-#define PCIDEV_MAX 4
+#define PCIDEV_MAX 8
 
 #define TWEAK_PCIDEV_CLAIMABLE 1u /* not the screen: a driver may own it */
 #define TWEAK_PCIDEV_CLAIMED 2u   /* a process owns it */

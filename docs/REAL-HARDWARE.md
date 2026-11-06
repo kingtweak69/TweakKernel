@@ -194,6 +194,29 @@ answering until power-off. Afterwards, **power the laptop off completely**
 (not restart) before Windows uses the GPU again, so it starts from a clean
 reset. Send a photo of the whole output.
 
+## Wired networking (0.19.0)
+
+`net` drives a wired network chip as a program: Intel e1000 (QEMU) or
+Realtek RTL8111/8168 (common on laptops and boards). It uses the kernel's
+device calls, polls the chip, and runs the smoltcp TCP/IP stack (0BSD).
+
+- `net` prints:
+  - the chip and its MAC address;
+  - the link (waiting up to 6 s for it);
+  - an address from DHCP: address, gateway, DNS server.
+- `net get HOST [PORT] [PATH]` does the same, then:
+  - looks HOST up by DNS if it is a name;
+  - sends an HTTP GET, and prints the status line and the start of the
+    body.
+
+  For example: `net get example.com` or `net get 10.0.2.2 18080 /x.txt`.
+
+Plug in a cable to a router, or to a computer sharing its connection. On
+Windows that is Internet Connection Sharing; it hands out 192.168.137.x
+addresses. On the Realtek chip, `net` also prints the chip's TxConfig
+version bits; send those if the link or DHCP fails. HTTPS (TLS) is not
+there yet; plain HTTP only.
+
 ## Limits of the stick
 
 - **Root size.** It is 192 MiB, whatever the stick's size.

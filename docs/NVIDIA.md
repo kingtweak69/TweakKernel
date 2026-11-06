@@ -106,6 +106,15 @@ The same laptop's network controllers (`log net`):
 - Realtek RTL8111/8168 gigabit Ethernet, 10ec:8168, subsystem 1462:1499;
 - MediaTek MT7922 Wi-Fi 6E, 14c3:0616, subsystem 14c3:e616.
 
+- **Why the status queue stopped at 62.** It has 63 entries, and GSP-RM
+  posts only while one is free. Our read pointer (the rx header in the
+  command queue) never moved, so the queue filled up and GSP-RM waited.
+  0.19.0's `gpu nvidia boot` reads the queue for 15 s instead of
+  watching. For each `GSP_MSG_QUEUE_ELEMENT` it decodes the RPC header's
+  function and length (events from 0x1000: 0x1001 GSP_INIT_DONE, 0x1002
+  RUN_CPU_SEQUENCER, 0x100c LIBOS_PRINT, ...), then advances the read
+  pointer.
+
 ## Stage 2b: GSP-RM init (next)
 
 Before boot, nouveau queues two RPCs in the command queue:

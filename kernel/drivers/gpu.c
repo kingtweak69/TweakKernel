@@ -251,6 +251,17 @@ static int log_net(const PciFunc *f, void *ctx) {
     return 0;
 }
 
+static int add_net(const PciFunc *f, void *ctx) {
+    (void)ctx;
+    if (f->class_code == 0x02) {
+        const int idx = pcidev_add(f->bus, f->dev, f->fn, 1);
+        if (idx >= 0) {
+            klog("net: device %d (%x:%x.%u) can be claimed by a driver\n", idx, (u64)f->bus, (u64)f->dev, (u64)f->fn);
+        }
+    }
+    return 0;
+}
+
 u32 gpu_survey(u64 fb_phys) {
     pci_scan(log_net, 0);
     Found found = {0};
@@ -308,5 +319,7 @@ u32 gpu_survey(u64 fb_phys) {
             }
         }
     }
+    /* 0.19.0: network controllers too, for a network driver program. */
+    pci_scan(add_net, 0);
     return found.n;
 }

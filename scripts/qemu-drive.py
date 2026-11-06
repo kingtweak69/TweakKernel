@@ -42,6 +42,9 @@ SCRIPT = [
     ("gpu nvidia", ["tsh| gpu: no NVIDIA GPU", "fmc-570.144.bin: missing"]),
     # 0.18.1: DMA memory for the claimed device.
     ("gpu dmatest 1", ["tsh| gpu: dma 16 pages", "tsh| gpu: dma ok"]),
+    # 0.19.0: the e1000, DHCP from QEMU's user network, then HTTP from the host.
+    ("net", ["tsh| net: Intel e1000 mac 52:54:00:12:34:56", "tsh| net: link up", "tsh| net: DHCP address 10.0.2.15/24"]),
+    ("net get 10.0.2.2 18080 /tweakos.txt", ["tsh| net: HTTP/1.0 200 OK", "tsh| net| hello from the QEMU host"]),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.

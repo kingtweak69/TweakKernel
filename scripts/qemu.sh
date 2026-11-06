@@ -104,9 +104,17 @@ boot() {
 }
 
 # 0.18.0: a second display controller the firmware has no driver for (QEMU's
-# ATI Rage 128 Pro), for the gpu tool to claim.
-USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0 -device ati-vga"
+# ATI Rage 128 Pro), for the gpu tool to claim. 0.19.0: an Intel e1000 on
+# QEMU's user network, whose host side (10.0.2.2) reaches a web server here.
+WWW="$BUILD/www"
+mkdir -p "$WWW"
+echo "hello from the QEMU host" >"$WWW/tweakos.txt"
+WWW_PORT=18080
+(cd "$WWW" && exec python3 -m http.server "$WWW_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+WWW_PID=$!
+USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0 -device ati-vga -netdev user,id=n0 -device e1000,netdev=n0"
 boot "$LOG" session
+kill "$WWW_PID" 2>/dev/null || true
 USB_INPUT=""
 if [ ! -f "$LOG" ]; then
     echo "QEMU produced no serial log (status $QEMU_RC)" >&2
@@ -116,7 +124,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.18.1-m16" \
+    "TweakKernel 0.19.0-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -444,7 +452,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.18.1-m16" \
+    "TweakKernel 0.19.0-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -574,7 +582,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.18.1-m16 is running on this machine." \
+    "TweakKernel 0.19.0-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."

@@ -272,31 +272,96 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     let cpuctl = r.rd(GSP_RISCV_CPUCTL);
     println!("gpu:   GSP RISC-V CPUCTL 0x{:08x} ({})", cpuctl, if cpuctl & (1 << 7) != 0 { "active" } else { "not active" });
 
-    // ---- what GSP-RM does ----
-    let stat_wptr_off = nb::SHM_PTE_BYTES + nb::QUEUE_SIZE + 16;
-    let mut last_log = [0u64; 3];
-    for second in 1..=10 {
-        time::sleep_ticks(100);
-        let mut line = format!("gpu:   +{}s logs", second);
-        for (i, (name, b)) in logs.iter_mut().enumerate() {
-            let pp = u64::from_le_bytes(b.bytes()[..8].try_into().unwrap());
-            line.push_str(&format!(" {} {}", name, pp));
-            last_log[i] = pp;
+    // ---- what GSP-RM does: read its status queue ----
+    // Status queue entries (msgSize 4 KiB from entryOff) are GSP_MSG_QUEUE_ELEMENTs:
+    // checkSum +32, seqNum +36, elemCount +40, then the RPC header at +48
+    // (length +56, function +60, rpc_result +64). Our read pointer for it is
+    // the rx header in the command queue (+32); GSP-RM stops posting when the
+    // queue is full, so it has to move.
+    let statq = nb::SHM_PTE_BYTES + nb::QUEUE_SIZE;
+    let cmdq_rx = nb::SHM_PTE_BYTES + 32;
+    let rd = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let mut rptr: u32 = 0;
+    let mut seen = 0u32;
+    let mut counts: Vec<(u32, u32)> = Vec::new();
+    let mut init_done = false;
+    let end = time::ticks() + 1500;
+    let mut shown = 0;
+    while time::ticks() < end {
+        let q = shm.bytes();
+        let count = rd(q, statq + 12).max(1);
+        let entry0 = rd(q, statq + 28) as usize;
+        let size = rd(q, statq + 8) as usize;
+        let wptr = rd(q, statq + 16);
+        if entry0 == 0 || size == 0 || wptr == rptr {
+            time::sleep_ticks(1);
+            continue;
         }
-        let wptr = u32::from_le_bytes(shm.bytes()[stat_wptr_off..stat_wptr_off + 4].try_into().unwrap());
-        line.push_str(&format!(", status queue {} message(s), mailbox0 0x{:08x}", wptr, r.rd(GSP_MAILBOX0)));
-        println!("{}", line);
+        let at = statq + entry0 + rptr as usize * size;
+        let elems = rd(q, at + 40).max(1);
+        let (len, func, result) = (rd(q, at + 56), rd(q, at + 60), rd(q, at + 64));
+        seen += 1;
+        match counts.iter_mut().find(|(f, _)| *f == func) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((func, 1)),
+        }
+        if func == 0x1001 {
+            init_done = true;
+        }
+        if shown < 12 || func == 0x1001 || func == 0x1006 {
+            shown += 1;
+            let text = if func == 0x100C || func == 0x1006 {
+                let body = &q[at + 80..(at + 80 + (len as usize).min(160)).min(q.len())];
+                let t: String = body.iter().take_while(|&&c| c != 0).map(|&c| if (32..127).contains(&c) { c as char } else { '.' }).collect();
+                format!(" \"{}\"", t)
+            } else {
+                String::new()
+            };
+            println!("gpu:   msg {}: {} (0x{:x}) len {} result 0x{:x} elems {}{}", seen, gsp_event(func), func, len, result, elems, text);
+        }
+        rptr = (rptr + elems) % count;
+        let q = shm.bytes();
+        q[cmdq_rx..cmdq_rx + 4].copy_from_slice(&rptr.to_le_bytes());
     }
-    if last_log.iter().any(|&p| p > 0) {
-        println!("gpu: GSP-RM is running: it wrote to its log buffers");
+    let mut summary = String::new();
+    for (f, n) in &counts {
+        summary.push_str(&format!(" {}x{}", gsp_event(*f), n));
+    }
+    println!("gpu:   {} message(s) from GSP-RM:{}", seen, summary);
+    let mut line = String::from("gpu:   logs");
+    for (name, b) in logs.iter_mut() {
+        let pp = u64::from_le_bytes(b.bytes()[..8].try_into().unwrap());
+        line.push_str(&format!(" {} {}", name, pp));
+    }
+    println!("{}, mailbox0 0x{:08x}", line, r.rd(GSP_MAILBOX0));
+    if init_done {
+        println!("gpu: GSP-RM finished initialising (GSP_INIT_DONE)");
     } else {
-        println!("gpu: GSP-RM wrote no logs");
+        println!("gpu: GSP-RM is running but has not finished initialising (stage 2b sends it system info and the registry)");
     }
     println!("gpu: power the laptop off (not restart) before using the NVIDIA GPU again");
     // Keep the DMA memory alive until the report is printed; the kernel
     // stops bus mastering and frees it when gpu exits.
     drop((fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params));
     Ok(())
+}
+
+/// The GSP-RM event names (r570 msgfn.h); RPC replies are numbers.
+fn gsp_event(f: u32) -> String {
+    let name = match f {
+        0x1001 => "GSP_INIT_DONE",
+        0x1002 => "RUN_CPU_SEQUENCER",
+        0x1003 => "POST_EVENT",
+        0x1004 => "RC_TRIGGERED",
+        0x1005 => "MMU_FAULT_QUEUED",
+        0x1006 => "OS_ERROR_LOG",
+        0x100C => "LIBOS_PRINT",
+        0x100F => "PERF_BRIDGELESS_INFO",
+        0x101C => "GSP_LOCKDOWN_NOTICE",
+        0x1020 => "POST_NOCAT_RECORD",
+        _ => "",
+    };
+    if name.is_empty() { format!("rpc{}", f) } else { name.into() }
 }
 
 pub fn run(idx: u32, vram_mib: u32) -> i32 {
