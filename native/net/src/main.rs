@@ -1,11 +1,16 @@
-//! net: TweakOS's network driver and first network tool (TweakKernel
-//! 0.19.0 device access). A wired network chip, polled, with the smoltcp
-//! TCP/IP stack (0BSD) on top.
+//! net: TweakOS's network driver and network tool (TweakKernel 0.19.0
+//! device access). A wired network chip, polled, with the smoltcp TCP/IP
+//! stack (0BSD) on top, and rustls for HTTPS.
 //!
-//!   net                          the chip, the link, and an address by DHCP
-//!   net get HOST [PORT] [PATH]   DHCP, DNS when HOST is a name, then an HTTP
-//!                                GET; prints the status line and the start
-//!                                of the body
+//!   net                         the chip, the link, and an address by DHCP
+//!   net dns NAME [--dns IP]     look a name up
+//!   net get URL [-o FILE] [--ca FILE] [--dns IP]
+//!                               download http:// or https:// URL (redirects
+//!                               followed); prints the start of the body, or
+//!                               saves all of it to FILE
+//!
+//! `--dns IP` asks that server instead of DHCP's; `--ca FILE` trusts the PEM
+//! certificates in FILE as well as the built-in roots (Mozilla's).
 //!
 //! Chips: Intel e1000 (QEMU) and Realtek RTL8111/8168.
 
@@ -14,19 +19,22 @@
 
 extern crate alloc;
 
+mod entropy;
+mod http;
 mod nic;
+mod tls;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::format;
-use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, dns, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
-use tweak_rt::{println, time};
+use tweak_rt::{fs, println, time};
 
 fn now() -> Instant {
     Instant::from_millis((time::ticks() * 10) as i64)
@@ -189,73 +197,292 @@ impl Net {
         }
     }
 
-    fn http_get(&mut self, host: &str, port: u16, path: &str) -> Result<(), String> {
-        let addr = self.resolve(host)?;
-        let sock = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 65536]), tcp::SocketBuffer::new(vec![0; 4096]));
+    /// A TCP connection (up to 15 s to connect).
+    fn connect(&mut self, addr: Ipv4Address, port: u16) -> Result<Tcp<'_>, String> {
+        let sock = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 256 * 1024]), tcp::SocketBuffer::new(vec![0; 64 * 1024]));
         let h = self.sockets.add(sock);
+        let mut r = [0u8; 2];
+        let _ = getrandom::getrandom(&mut r);
+        let local = 49152 + (u16::from_le_bytes(r) ^ time::ticks() as u16) % 16384;
         {
             let (s, cx) = (self.sockets.get_mut::<tcp::Socket>(h), self.iface.context());
-            s.connect(cx, IpEndpoint::new(IpAddress::Ipv4(addr), port), 49152 + (time::ticks() % 10000) as u16)
-                .map_err(|e| format!("connect: {:?}", e))?;
+            s.connect(cx, IpEndpoint::new(IpAddress::Ipv4(addr), port), local).map_err(|e| format!("connect: {:?}", e))?;
         }
-        let request = format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: TweakOS-net\r\nConnection: close\r\n\r\n", path, host);
-        let mut sent = false;
-        let mut got: Vec<u8> = Vec::new();
+        let t = Tcp { net: self, h };
         let end = time::ticks() + 1500;
         loop {
-            self.poll();
-            let s = self.sockets.get_mut::<tcp::Socket>(h);
-            if !sent && s.can_send() {
-                s.send_slice(request.as_bytes()).map_err(|e| format!("send: {:?}", e))?;
-                sent = true;
-                println!("net: connected to {}:{}, request sent", addr, port);
-            }
-            if s.can_recv() {
-                let _ = s.recv(|b| {
-                    got.extend_from_slice(b);
-                    (b.len(), ())
-                });
-            }
-            if sent && !s.is_open() || got.len() > 32768 {
-                break;
-            }
-            if s.state() == tcp::State::Closed && !sent {
-                return Err("connection refused or reset".into());
+            t.net.poll();
+            let s = t.net.sockets.get_mut::<tcp::Socket>(h);
+            match s.state() {
+                tcp::State::Established => return Ok(t),
+                tcp::State::Closed => return Err(format!("{}:{}: connection refused", addr, port)),
+                _ => {}
             }
             if time::ticks() >= end {
-                if got.is_empty() {
-                    return Err("no answer in 15 s".into());
+                return Err(format!("{}:{}: no answer in 15 s", addr, port));
+            }
+            time::sleep_ticks(1);
+        }
+    }
+}
+
+/// A byte stream: TCP, or TLS over TCP.
+pub trait Stream {
+    fn send_all(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Some bytes, or 0 when the peer has closed.
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+}
+
+/// Seconds without progress before a transfer gives up.
+const IDLE_TICKS: u64 = 30 * time::HZ;
+
+struct Tcp<'a> {
+    net: &'a mut Net,
+    h: SocketHandle,
+}
+
+impl Stream for Tcp<'_> {
+    fn send_all(&mut self, mut data: &[u8]) -> Result<(), String> {
+        let mut idle_end = time::ticks() + IDLE_TICKS;
+        while !data.is_empty() {
+            self.net.poll();
+            let s = self.net.sockets.get_mut::<tcp::Socket>(self.h);
+            if !s.may_send() {
+                return Err("the connection closed while sending".into());
+            }
+            let n = if s.can_send() { s.send_slice(data).map_err(|e| format!("send: {:?}", e))? } else { 0 };
+            data = &data[n..];
+            if n > 0 {
+                idle_end = time::ticks() + IDLE_TICKS;
+            } else if time::ticks() >= idle_end {
+                return Err("send: no progress in 30 s".into());
+            } else {
+                time::sleep_ticks(1);
+            }
+        }
+        self.net.poll();
+        Ok(())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        let end = time::ticks() + IDLE_TICKS;
+        loop {
+            self.net.poll();
+            let s = self.net.sockets.get_mut::<tcp::Socket>(self.h);
+            if s.can_recv() {
+                let n = s.recv_slice(buf).map_err(|e| format!("recv: {:?}", e))?;
+                if n > 0 {
+                    return Ok(n);
                 }
+            }
+            if !s.may_recv() {
+                return Ok(0);
+            }
+            if time::ticks() >= end {
+                return Err("no data in 30 s".into());
+            }
+            time::sleep_ticks(1);
+        }
+    }
+}
+
+impl Drop for Tcp<'_> {
+    fn drop(&mut self) {
+        self.net.sockets.get_mut::<tcp::Socket>(self.h).close();
+        for _ in 0..20 {
+            self.net.poll();
+            if self.net.sockets.get::<tcp::Socket>(self.h).state() == tcp::State::Closed {
                 break;
             }
             time::sleep_ticks(1);
         }
-        let text = String::from_utf8_lossy(&got);
-        let mut lines = text.split("\r\n");
-        println!("net: {}", lines.next().unwrap_or("(empty reply)"));
-        if let Some(i) = text.find("\r\n\r\n") {
-            for l in text[i + 4..].lines().take(6) {
-                println!("net| {}", l);
+        self.net.sockets.get_mut::<tcp::Socket>(self.h).abort();
+        self.net.poll();
+        self.net.sockets.remove(self.h);
+    }
+}
+
+/// Where a download's body goes.
+enum Sink {
+    /// The screen: the first lines of a text body.
+    Screen { shown: Vec<u8> },
+    File { file: fs::File, path: String },
+}
+
+impl Sink {
+    fn write(&mut self, data: &[u8], total: u64) -> Result<(), String> {
+        match self {
+            Sink::Screen { shown } => {
+                let room = 2048usize.saturating_sub(shown.len());
+                shown.extend_from_slice(&data[..room.min(data.len())]);
+                Ok(())
+            }
+            Sink::File { file, path } => {
+                file.append(data).map_err(|e| format!("{}: {}", path, e.as_str()))?;
+                let mib = 1 << 20;
+                if total / mib != (total - data.len() as u64) / mib {
+                    println!("net: {} MiB", total / mib);
+                }
+                Ok(())
             }
         }
-        println!("net: {} bytes received", got.len());
-        Ok(())
     }
+}
+
+/// One request on a stream: returns the response head; the body goes to
+/// `sink` unless it is a redirect.
+fn exchange(stream: &mut dyn Stream, url: &http::Url, sink: &mut Sink) -> Result<(http::Head, u64), String> {
+    stream.send_all(&url.request())?;
+    let mut resp = http::Response::new();
+    let mut buf = vec![0u8; 16384];
+    let mut early: Vec<u8> = Vec::new();
+    let mut keep = true;
+    loop {
+        let n = stream.recv(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if resp.head.is_none() {
+            resp.feed(&buf[..n], &mut |b| {
+                early.extend_from_slice(b);
+                Ok(())
+            })?;
+            if let Some(h) = &resp.head {
+                println!("net: {}", h.status_line);
+                keep = !is_redirect(h);
+                if keep && !early.is_empty() {
+                    sink.write(&early, early.len() as u64)?;
+                }
+            }
+        } else {
+            let before = resp.body_bytes;
+            resp.feed(&buf[..n], &mut |b| if keep { sink.write(b, before + b.len() as u64) } else { Ok(()) })?;
+        }
+        if resp.complete() {
+            break;
+        }
+    }
+    let complete = resp.complete();
+    let head = resp.head.take().ok_or("the server closed the connection without a response")?;
+    let got = resp.body_bytes;
+    if let Some(len) = head.content_length {
+        if got < len && keep {
+            return Err(format!("the connection closed after {} of {} bytes", got, len));
+        }
+    }
+    if head.chunked && !complete && keep {
+        return Err(format!("the connection closed after {} bytes, before the last chunk", got));
+    }
+    Ok((head, got))
+}
+
+fn is_redirect(h: &http::Head) -> bool {
+    matches!(h.status, 301 | 302 | 303 | 307 | 308) && h.location.is_some()
+}
+
+struct GetOptions {
+    out: Option<String>,
+    ca: Option<String>,
+}
+
+fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
+    let mut url = http::Url::parse(url)?;
+    let mut sink = match &opts.out {
+        Some(path) => {
+            let file = fs::File::create(path).map_err(|e| format!("{}: {}", path, e.as_str()))?;
+            Sink::File { file, path: path.clone() }
+        }
+        None => Sink::Screen { shown: Vec::new() },
+    };
+    let mut tls_config = None;
+    for _ in 0..6 {
+        let addr = net.resolve(&url.host)?;
+        let tcp = net.connect(addr, url.port)?;
+        println!("net: connected to {}:{}{}", addr, url.port, if url.https { " (TLS)" } else { "" });
+        let (head, bytes) = if url.https {
+            if tls_config.is_none() {
+                let ca = match &opts.ca {
+                    Some(p) => Some(fs::File::open(p).and_then(|f| f.read_all()).map_err(|e| format!("{}: {}", p, e.as_str()))?),
+                    None => None,
+                };
+                tls_config = Some(tls::config(ca.as_deref())?);
+            }
+            let config = tls_config.clone().unwrap();
+            let mut t = tls::Tls::connect(config, &url.host, tcp)?;
+            println!("net: TLS handshake done, certificate valid for {}", url.host);
+            exchange(&mut t, &url, &mut sink)?
+        } else {
+            let mut tcp = tcp;
+            exchange(&mut tcp, &url, &mut sink)?
+        };
+        if is_redirect(&head) {
+            let loc = head.location.as_deref().unwrap_or("");
+            url = url.join(loc)?;
+            println!("net: redirected to {}://{}:{}{}", if url.https { "https" } else { "http" }, url.host, url.port, url.path);
+            continue;
+        }
+        match &sink {
+            Sink::Screen { shown } => {
+                let text = String::from_utf8_lossy(shown);
+                for l in text.lines().take(12) {
+                    println!("net| {}", l);
+                }
+                println!("net: {} bytes received", bytes);
+            }
+            Sink::File { path, .. } => println!("net: saved {} bytes to {}", bytes, path),
+        }
+        return if head.status < 400 { Ok(()) } else { Err(format!("the server answered {}", head.status)) };
+    }
+    Err("too many redirects".into())
 }
 
 fn main() -> i32 {
     let args: Vec<&str> = tweak_rt::start::args().collect();
-    let result = match args.get(1).copied() {
-        None => Net::up().map(|_| ()),
-        Some("get") => match args.get(2) {
-            Some(host) => {
-                let port = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(80);
-                let path = args.get(4).copied().unwrap_or("/");
-                Net::up().and_then(|mut n| n.http_get(host, port, path))
+    let mut pos: Vec<&str> = Vec::new();
+    let mut opts = GetOptions { out: None, ca: None };
+    let mut dns: Option<Ipv4Address> = None;
+    let usage = "usage: net | net dns NAME [--dns IP] | net get URL [-o FILE] [--ca FILE] [--dns IP]";
+    let mut i = 1;
+    while i < args.len() {
+        let value = args.get(i + 1).copied();
+        match args[i] {
+            "-o" | "--ca" | "--dns" => {
+                let Some(v) = value else {
+                    println!("net: {} needs a value", args[i]);
+                    return 2;
+                };
+                match args[i] {
+                    "-o" => opts.out = Some(v.into()),
+                    "--ca" => opts.ca = Some(v.into()),
+                    _ => match v.parse() {
+                        Ok(a) => dns = Some(a),
+                        Err(_) => {
+                            println!("net: --dns needs an IPv4 address");
+                            return 2;
+                        }
+                    },
+                }
+                i += 2;
             }
-            None => Err("usage: net get HOST [PORT] [PATH]".into()),
-        },
-        Some(_) => Err("usage: net | net get HOST [PORT] [PATH]".into()),
+            a => {
+                pos.push(a);
+                i += 1;
+            }
+        }
+    }
+    let up = || {
+        Net::up().map(|mut n| {
+            if let Some(d) = dns {
+                n.dns_servers = vec![d];
+            }
+            n
+        })
+    };
+    let result = match (pos.first().copied(), pos.get(1).copied()) {
+        (None, _) => up().map(|_| ()),
+        (Some("dns"), Some(name)) => up().and_then(|mut n| n.resolve(name).map(|_| ())),
+        (Some("get"), Some(url)) => up().and_then(|mut n| get(&mut n, url, &opts)),
+        _ => Err(usage.into()),
     };
     match result {
         Ok(()) => 0,

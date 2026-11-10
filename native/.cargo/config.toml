@@ -1,2 +1,7 @@
 [build]
 target = "x86_64-unknown-none"
+
+# C code built for TweakOS programs (ring's, under rustls): no stack
+# protector, whose canary lives at %fs:0x28 (the programs have no TLS block).
+[env]
+CFLAGS_x86_64_unknown_none = "-fno-stack-protector"

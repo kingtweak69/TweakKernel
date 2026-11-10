@@ -77,7 +77,7 @@ boot() {
         -machine q35 \
         -m 512M \
         -smp 1 \
-        -cpu qemu64 \
+        -cpu qemu64,+rdrand \
         -no-reboot \
         -no-shutdown \
         -display none \
@@ -105,13 +105,24 @@ boot() {
 
 # 0.18.0: a second display controller the firmware has no driver for (QEMU's
 # ATI Rage 128 Pro), for the gpu tool to claim. 0.19.0: an Intel e1000 on
-# QEMU's user network, whose host side (10.0.2.2) reaches a web server here.
+# QEMU's user network, whose host side (10.0.2.2) reaches the servers of
+# qemu-netserve.py here: HTTP, HTTPS with a test CA, and DNS.
 WWW="$BUILD/www"
 mkdir -p "$WWW"
 echo "hello from the QEMU host" >"$WWW/tweakos.txt"
-WWW_PORT=18080
-(cd "$WWW" && exec python3 -m http.server "$WWW_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+python3 -c 'import sys; sys.stdout.buffer.write(bytes((i * 13 + (i >> 11)) & 0xFF for i in range(2 << 20)))' >"$WWW/big.bin"
+python3 "$ROOT/scripts/qemu-netserve.py" "$WWW" 18080 18443 >"$BUILD/netserve.log" 2>&1 &
 WWW_PID=$!
+for _ in $(seq 100); do
+    grep -q ready "$BUILD/netserve.log" 2>/dev/null && break
+    sleep 0.1
+done
+if grep -q "ready dns" "$BUILD/netserve.log"; then
+    export TWEAKOS_QEMU_DNS=1
+else
+    echo "qemu.sh: cannot bind UDP port 53 here, so the guest's DNS steps are skipped" >&2
+    export TWEAKOS_QEMU_DNS=0
+fi
 USB_INPUT="-device usb-hub,bus=xhci.0,port=2,id=hub -device usb-kbd,bus=xhci.0,port=2.1,id=kbd0 -device usb-mouse,bus=xhci.0,port=3,id=mouse0 -device ati-vga -netdev user,id=n0 -device e1000,netdev=n0"
 boot "$LOG" session
 kill "$WWW_PID" 2>/dev/null || true

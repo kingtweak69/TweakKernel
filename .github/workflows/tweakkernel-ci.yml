@@ -42,6 +42,9 @@ jobs:
       - name: Run sanitizer tests
         run: make test-sanitize
 
+      - name: Let the test DNS responder bind port 53
+        run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
+
       - name: Boot in QEMU and require acceptance markers
         env:
           QEMU_TIMEOUT: "180"

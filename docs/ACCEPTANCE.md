@@ -509,6 +509,26 @@ laid out like a Radeon 780M's in binary header versions 1 and 2, discovery
 tables v1, v3 and v4 (with 64-bit bases), one to three dies, corrupt
 signatures, checksums and sizes, and 20,000 mutated tables.
 
+**0.19.0: networking.** Boot 1 has an Intel e1000 on QEMU's user network.
+`scripts/qemu-netserve.py` runs on the host side (10.0.2.2): HTTP on port
+18080, HTTPS on 18443 with a certificate from a test CA it makes at start
+(for `tweakos.test` and 10.0.2.2), and a DNS responder on port 53 that
+knows only `tweakos.test`. The shell script runs `net` (link, DHCP), then
+`net get` for:
+- a redirect;
+- a chunked reply;
+- a 2 MiB file saved with `-o`, whose CRC-32 `sum` checks;
+- HTTPS without the test CA, which must fail with `UnknownIssuer`;
+- the CA itself, then HTTPS with `--ca`, which must pass.
+
+With the DNS responder, it also runs:
+- `net dns` for a known and an unknown name;
+- HTTPS by name, through `--dns 10.0.2.2`.
+
+Binding port 53 needs root or `net.ipv4.ip_unprivileged_port_start` <= 53
+(CI sets it); without it the DNS steps are skipped. QEMU's CPU gets
+`+rdrand`, which TLS needs.
+
 The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
 with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and
 malformed descriptors), CBW/CSW encoding and checking, READ/WRITE(10/16),

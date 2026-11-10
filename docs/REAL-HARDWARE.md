@@ -204,18 +204,31 @@ device calls, polls the chip, and runs the smoltcp TCP/IP stack (0BSD).
   - the chip and its MAC address;
   - the link (waiting up to 6 s for it);
   - an address from DHCP: address, gateway, DNS server.
-- `net get HOST [PORT] [PATH]` does the same, then:
-  - looks HOST up by DNS if it is a name;
-  - sends an HTTP GET, and prints the status line and the start of the
-    body.
+- `net dns NAME` does the same, then looks NAME up.
+- `net get URL` does the same, then downloads URL:
+  - `http://` or `https://`; a bare `host[:port]/path` means http;
+  - redirects are followed (up to 5);
+  - the status line and the first lines of the body are printed;
+  - with `-o FILE`, the whole body is saved to FILE instead (progress
+    every MiB).
 
-  For example: `net get example.com` or `net get 10.0.2.2 18080 /x.txt`.
+  For example: `net get https://example.com/`, or
+  `net get https://example.com/file.zip -o /Users/me/file.zip`.
+
+  More options:
+  - `--dns IP` asks that DNS server instead of DHCP's;
+  - `--ca FILE` also trusts the PEM certificates in FILE.
+
+HTTPS is rustls (Apache-2.0/MIT/ISC) with ring's cryptography. Certificates
+are checked against Mozilla's root list (webpki-roots, CDLA-Permissive-2.0)
+and the kernel's wall clock (the RTC read at boot). So a wrong clock in the
+firmware setup shows up as an expired or not-yet-valid certificate. TLS
+needs RDRAND or RDSEED (every recent Intel and AMD CPU has them).
 
 Plug in a cable to a router, or to a computer sharing its connection. On
 Windows that is Internet Connection Sharing; it hands out 192.168.137.x
 addresses. On the Realtek chip, `net` also prints the chip's TxConfig
-version bits; send those if the link or DHCP fails. HTTPS (TLS) is not
-there yet; plain HTTP only.
+version bits; send those if the link or DHCP fails.
 
 ## Limits of the stick
 

@@ -16,6 +16,7 @@ self-test cannot start the session shell.
 Exit status 0 when every step passed.
 """
 
+import os
 import socket
 import struct
 import sys
@@ -25,9 +26,12 @@ import zlib
 # (command typed, text that must then appear in the serial log)
 BIG = bytes((i * 7 + (i >> 9)) & 0xFF for i in range(300 * 1024 + 123))  # mkdata.py's big.bin
 BIG_CRC = f"{zlib.crc32(BIG) & 0xFFFFFFFF:08x}"
+NET_BIG = bytes((i * 13 + (i >> 11)) & 0xFF for i in range(2 << 20))  # qemu.sh's www/big.bin
+NET_BIG_CRC = f"{zlib.crc32(NET_BIG) & 0xFFFFFFFF:08x}"
 
 # (command typed, text(s) that must then appear in the serial log, in order)
-# A command starting with "!" is a list of monitor commands (";"-separated)
+# A command starting with "?dns " runs only when TWEAKOS_QEMU_DNS=1 (qemu.sh's
+# DNS responder is up). A command starting with "!" is a list of monitor commands (";"-separated)
 # instead of typed keys.
 SCRIPT = [
     ("vols", ["tsh| 0:  fat32  TWEAKGAMES", "tsh| 2:  tweakfs  TWEAKOS", "rw  (root)"]),
@@ -44,7 +48,24 @@ SCRIPT = [
     ("gpu dmatest 1", ["tsh| gpu: dma 16 pages", "tsh| gpu: dma ok"]),
     # 0.19.0: the e1000, DHCP from QEMU's user network, then HTTP from the host.
     ("net", ["tsh| net: Intel e1000 mac 52:54:00:12:34:56", "tsh| net: link up", "tsh| net: DHCP address 10.0.2.15/24"]),
-    ("net get 10.0.2.2 18080 /tweakos.txt", ["tsh| net: HTTP/1.0 200 OK", "tsh| net| hello from the QEMU host"]),
+    ("net get 10.0.2.2:18080/redirect", ["tsh| net: HTTP/1.1 302 Found", "tsh| net: redirected to http://10.0.2.2:18080/tweakos.txt",
+                                          "tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
+    ("net get http://10.0.2.2:18080/chunked", "tsh| net| chunked hello from the QEMU host"),
+    ("net get http://10.0.2.2:18080/big.bin -o /Users/big.bin", ["tsh| net: 2 MiB", f"tsh| net: saved {len(NET_BIG)} bytes to /Users/big.bin"]),
+    ("sum /Users/big.bin", f"tsh| {NET_BIG_CRC}  /Users/big.bin"),
+    ("rm /Users/big.bin", None),
+    # HTTPS: the host's certificate is from a test CA, so it fails until the
+    # CA is trusted with --ca.
+    ("net get https://10.0.2.2:18443/tweakos.txt", "tsh| net: TLS: invalid peer certificate: UnknownIssuer"),
+    ("net get 10.0.2.2:18080/test-ca.pem -o /Users/test-ca.pem", "tsh| net: saved"),
+    ("net get https://10.0.2.2:18443/tweakos.txt --ca /Users/test-ca.pem",
+     ["tsh| net: TLS handshake done, certificate valid for 10.0.2.2", "tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
+    # DNS from the host's responder (when it could bind port 53).
+    ("?dns net dns tweakos.test --dns 10.0.2.2", "tsh| net: tweakos.test is 10.0.2.2"),
+    ("?dns net get https://tweakos.test:18443/chunked --ca /Users/test-ca.pem --dns 10.0.2.2",
+     ["tsh| net: TLS handshake done, certificate valid for tweakos.test", "tsh| net| chunked hello from the QEMU host"]),
+    ("?dns net dns nosuch.test --dns 10.0.2.2", "tsh| net: DNS: Failed"),
+    ("rm /Users/test-ca.pem", None),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.
@@ -304,7 +325,14 @@ def main() -> int:
         return 1
     print(f"drive: {which} ready after {timeout - (deadline - time.time()):.1f}s")
     ok = True
+    dns = os.environ.get("TWEAKOS_QEMU_DNS") == "1"
     for command, expect in script:
+        # "?dns ": only when qemu.sh's DNS responder is up.
+        if command.startswith("?dns "):
+            if not dns:
+                print(f"drive: skipped (no DNS responder): {command[5:]}")
+                continue
+            command = command[5:]
         if command.startswith("!"):
             for c in command[1:].split(";"):
                 mon.cmd(c)

@@ -199,13 +199,21 @@ PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
 NATIVE_BINS := init tsh hello gpu net
+# net is built apart: ring (the cryptography under rustls) refuses to
+# compile unless cfg says SSE2 is on, because many -none kernels do not save
+# SIMD registers. TweakKernel does, and ring's C and assembly (which use SSE)
+# check the CPU at run time, so cfg alone is told: the Rust code generation
+# keeps the target's soft-float defaults (enabling SSE there miscompiles).
+NATIVE_RING_CFG := --config 'target.x86_64-unknown-none.rustflags=["-A","explicit_builtin_cfgs_in_flags","--cfg","target_feature=\"sse\"","--cfg","target_feature=\"sse2\""]'
 NATIVE_OUT := $(BUILD)/native
 NATIVE_SRCS := $(ROOT)/native/VERSION $(shell find $(ROOT)/native -name '*.rs' -o -name '*.toml' -o -name 'Cargo.lock' | grep -v /target/) \
 	kernel/font/font8x8_basic.h
 $(NATIVE_OUT)/.built: $(NATIVE_SRCS) | $(BUILD)
-	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target
+	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target --workspace --exclude net
+	cd $(ROOT)/native && $(CARGO) build --release --locked --target-dir $(BUILD)/native-target-net -p net $(NATIVE_RING_CFG)
 	@mkdir -p $(NATIVE_OUT)
-	for b in $(NATIVE_BINS); do cp $(BUILD)/native-target/x86_64-unknown-none/release/$$b $(NATIVE_OUT)/$$b; done
+	for b in $(filter-out net,$(NATIVE_BINS)); do cp $(BUILD)/native-target/x86_64-unknown-none/release/$$b $(NATIVE_OUT)/$$b; done
+	cp $(BUILD)/native-target-net/x86_64-unknown-none/release/net $(NATIVE_OUT)/net
 	touch $@
 .PHONY: native
 native: $(NATIVE_OUT)/.built
