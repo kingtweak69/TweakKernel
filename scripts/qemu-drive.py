@@ -198,6 +198,22 @@ VENTOYRAM = [
     ("echo TweakOS Native from Ventoy memdisk ok", "tsh| TweakOS Native from Ventoy memdisk ok"),
 ]
 
+# 0.20.0: a KVM VPS (Contabo's kind): PC BIOS, the image on virtio-scsi, a
+# virtio-net card.
+VPS = [
+    ("vols", ["tweakfs  TWEAKOS", "rw  (root)"]),
+    ("echo written on the vps > /Users/vps.txt", None),
+    ("cat /Users/vps.txt", "tsh| written on the vps"),
+    ("net", ["tsh| net: VirtIO net mac 52:54:00:12:34:56", "tsh| net: link up", "tsh| net: DHCP address 10.0.2.15/24"]),
+    ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
+    # A static address, saved (some VPSes have no DHCP), then DHCP again.
+    ("net config --ip 10.0.2.15/24 --gw 10.0.2.2 --dns 10.0.2.3", "tsh| net: saved to /TweakOS/Config/net.conf"),
+    ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: static address 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
+                                            "tsh| net| hello from the QEMU host"]),
+    ("net config dhcp", "tsh| net: DHCP from now on"),
+    ("echo TweakOS on a VPS ok", "tsh| TweakOS on a VPS ok"),
+]
+
 # (log line that means the boot is as far as it gets, commands)
 SCRIPTS = {
     "session": ("tsh: ready", None),
@@ -210,6 +226,7 @@ SCRIPTS = {
     "usbroot2": ("tsh: ready", USBROOT2),
     "ventoy": ("tsh: ready", VENTOY),
     "ventoyram": ("tsh: ready", VENTOYRAM),
+    "vps": ("tsh: ready", VPS),
 }
 
 KEYS = {

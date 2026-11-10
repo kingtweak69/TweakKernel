@@ -1,0 +1,81 @@
+# TweakOS on a VPS (Contabo and other KVM hosts)
+
+From 0.20.0 the TweakOS Native image (the stick image, `tweakos-usb.img`)
+also boots on virtual servers. It works where the host is KVM/QEMU, as at
+Contabo, Hetzner and most VPS sellers:
+
+| The host gives | TweakOS uses |
+|---|---|
+| PC BIOS (SeaBIOS) | the BIOS loader in the image (boot/bios/) |
+| UEFI | the UEFI loader, as on a laptop |
+| a virtio-scsi or virtio-blk disk (modern or legacy) | the kernel's VirtIO disk driver |
+| an NVMe or USB disk | the existing drivers |
+| a virtio-net card (modern VirtIO 1.0) | `net`'s VirtIO driver |
+| an e1000 or RTL8168 card | `net`'s existing drivers |
+| a VGA console over VNC | the VESA framebuffer and the PS/2 keyboard |
+
+The same image still boots laptops by UEFI. The BIOS parts are extra: code
+in the GPT's protective MBR, and a 4 MiB "BIOS boot" partition after the
+root that holds the loader's second stage and a copy of the kernel.
+
+## How the BIOS boot works
+
+1. The BIOS runs the boot code in the first sector (`mbr.S`). It reads
+   stage 2 from the BIOS boot partition with the BIOS's extended disk
+   reads.
+2. Stage 2 (`stage2.S`), still in real mode, reads the memory map (E820)
+   and copies the kernel ELF to 32 MiB through "unreal" mode. Then it
+   picks the largest 32-bit VESA mode up to 1280x1024 and sets it.
+3. It enters long mode with the first 4 GiB identity-mapped, and with
+   no-execute enabled as UEFI firmware leaves it. `bios.c` then loads the
+   kernel's segments, builds the same page tables and the same
+   `TweakHandoff` as the UEFI loader, and jumps.
+
+The kernel logs `firmware: PC BIOS` and otherwise cannot tell the
+difference. `make qemu`'s tenth boot checks the whole path, on QEMU's
+i440fx machine with SeaBIOS, a virtio-scsi disk and a virtio-net card.
+
+## Putting it on a Contabo VPS
+
+**This erases the VPS's disk.** Copy off anything you need first.
+
+1. **Build the image.** Either TweakKernel's `make usb` (the shell) or
+   TweakDesktop's `targets/tweakkernel/usb.sh` (the desktop). Convert it
+   to qcow2, which is compressed and much smaller:
+
+       qemu-img convert -c -O qcow2 tweakos-usb.img tweakos.qcow2
+
+2. **Put the file at a direct download link.** Contabo downloads custom
+   images from a URL. Any host that serves the file itself (not a
+   preview page) will do.
+3. **Add it in Contabo's control panel.** Custom Images is a paid add-on.
+   Add an image with the URL, a name and an OS type. Contabo asks that
+   custom images have virtio-scsi and virtio-net drivers; TweakOS has
+   both now.
+4. **Reinstall the VPS with the custom image.** Contabo's guide says
+   cloud-init must be on in the VPS overview. TweakOS ignores cloud-init's
+   configuration disk; it only looks for its own disk.
+5. **Open the VNC console.** The panel shows its address and password.
+   TweakOS boots to its shell (or the desktop) there; there is no SSH yet.
+6. **Get on the network.** Run `net`. If DHCP answers, you're done. If
+   not, set the address the panel shows for the VPS:
+
+       net config --ip 203.0.113.5/24 --gw 203.0.113.1 --dns 1.1.1.1,8.8.8.8
+
+   The settings are saved in `/TweakOS/Config/net.conf`, and every `net`
+   command uses them from then on; `net config dhcp` removes them.
+   Then try `net get https://example.com/`.
+
+## Limits
+
+- **Disk space.** The TweakFS root is the image's (192 MiB unless the
+  image was built with `TWEAK_ROOT_MIB`), however big the VPS's disk is.
+  It does not grow yet.
+- **Gateways.** The gateway must be inside the address's subnet. Some
+  hosts give a /32 address with an off-subnet gateway; `net` warns and
+  the gateway will not answer ARP.
+- **Network.** IPv4 only. No incoming connections or servers yet; `net`
+  makes outgoing connections only.
+- **CPU.** One CPU, polled drivers: correct, not fast.
+- **Devices.** Legacy-only virtio-net (no PCI capabilities, from very old
+  hypervisors) is not supported; `net` says so.

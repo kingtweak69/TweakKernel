@@ -2435,6 +2435,14 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         }
         break;
     }
+    case TWEAK_SYS_PCI_CONFIG_READ: {
+        u32 v = 0;
+        ret = a0 > 0xFFFFFFFFull || a1 > 0xFFFFFFFFull ? -TWEAK_ERR_INVAL : pcidev_config_read(p, (u32)a0, (u32)a1, &v);
+        if (ret == 0) {
+            ret = v;
+        }
+        break;
+    }
     case TWEAK_SYS_PCI_MAP_BAR: {
         u64 at = 0;
         ret = a0 > 0xFFFFFFFFull || a1 > 5 ? -TWEAK_ERR_INVAL : pcidev_map_bar(p, (u32)a0, (u32)a1, a2, a3, &at);

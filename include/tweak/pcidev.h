@@ -58,6 +58,10 @@ int pcidev_claim(struct Process *p, u32 index);
 /* Sets the memory and bus-master bits (the only ones it changes) to
  * `bits`; *out gets the command register afterwards. */
 int pcidev_command(struct Process *p, u32 index, u32 bits, u32 *out);
+/* Reads a dword of the device's configuration space (0.20.0): `offset`
+ * dword-aligned and below 256 (the standard header and capability list).
+ * Owner only. */
+int pcidev_config_read(const struct Process *p, u32 index, u32 offset, u32 *out);
 /* Maps [offset, offset + size) of a memory BAR, page-aligned, uncached. */
 int pcidev_map_bar(struct Process *p, u32 index, u32 bar, u64 offset, u64 size, u64 *out);
 /* The process exits: its devices go back as the firmware left them. */

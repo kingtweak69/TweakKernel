@@ -56,6 +56,7 @@ pub const PCI_COMMAND: u64 = 102;
 pub const PCI_MAP_BAR: u64 = 103;
 pub const DMA_ALLOC: u64 = 104;
 pub const DMA_PHYS: u64 = 105;
+pub const PCI_CONFIG_READ: u64 = 106;
 pub const SNAPSHOT_SCHEDULED: u32 = 1;
 pub const SNAPSHOT_TRIAL: u32 = 2;
 

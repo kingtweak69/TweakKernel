@@ -73,6 +73,7 @@ KERNEL_SRCS := \
 	kernel/platform/pc/ps2_set1.c \
 	kernel/platform/pc/rtc.c \
 	kernel/drivers/nvme.c \
+	kernel/drivers/virtio.c \
 	kernel/drivers/xhci.c \
 	kernel/drivers/gpu.c \
 	kernel/core/amdip.c \
@@ -165,6 +166,35 @@ $(BUILD)/BOOTX64.EFI: $(BUILD)/boot.so scripts/elf2efi.sh
 $(BUILD)/disk.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf scripts/mkimage.py
 	$(PYTHON) $(ROOT)/scripts/mkimage.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@
 
+# BIOS boot (machines and VPSes without UEFI, such as Contabo's): a boot
+# sector for the GPT's protective MBR and a stage 2 that hands the same
+# kernel the same TweakHandoff (boot/bios/).
+BIOS_CFLAGS := -std=c11 -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+	-mno-red-zone -mgeneral-regs-only -m64 -mcmodel=small -fno-asynchronous-unwind-tables \
+	-fno-builtin -Os -Wall -Wextra -Werror -I$(ROOT)/include -I$(ROOT)
+BIOS_C := boot/bios/bios.c boot/uefi/elf.c kernel/core/string.c kernel/core/compiler_rt.c
+BIOS_OBJS := $(BUILD)/bios/stage2.o $(patsubst %.c,$(BUILD)/bios/%.o,$(BIOS_C))
+
+$(BUILD)/bios/%.o: %.c $(wildcard $(ROOT)/include/tweak/*.h)
+	@mkdir -p $(dir $@)
+	$(CC) $(BIOS_CFLAGS) -c $< -o $@
+
+$(BUILD)/bios/stage2.o: boot/bios/stage2.S
+	@mkdir -p $(dir $@)
+	$(CC) -c $< -o $@
+
+$(BUILD)/bios/stage2.elf: $(BIOS_OBJS) boot/bios/stage2.ld
+	$(LD) -nostdlib -static -no-pie -T $(ROOT)/boot/bios/stage2.ld -o $@ $(BIOS_OBJS)
+
+$(BUILD)/stage2.bin: $(BUILD)/bios/stage2.elf
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD)/mbr.bin: boot/bios/mbr.S
+	@mkdir -p $(BUILD)/bios
+	$(CC) -c $< -o $(BUILD)/bios/mbr.o
+	$(LD) -Ttext 0x7C00 --oformat binary -e _start -o $@ $(BUILD)/bios/mbr.o
+	@test $$(stat -c %s $@) -le 440 || { echo "mbr.bin is over 440 bytes" >&2; exit 1; }
+
 # M7: Windows test images, built by a real Windows toolchain (clang for
 # x86_64-pc-windows-msvc, lld-link, llvm-dlltool), and the NVMe data disk.
 PE_CC := clang
@@ -233,7 +263,7 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
 # M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
-$(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(NATIVE_OUT)/.built $(PE_IMAGES) \
+$(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/mbr.bin $(BUILD)/stage2.bin $(NATIVE_OUT)/.built $(PE_IMAGES) \
 		scripts/mkusb.py scripts/mkimage.py scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkusb.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
 		"TweakOS/System/init=$(NATIVE_OUT)/init" \

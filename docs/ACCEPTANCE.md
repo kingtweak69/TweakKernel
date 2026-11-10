@@ -451,7 +451,7 @@ Banner `TweakKernel 0.16.0-m16`. `make qemu` boots seven times.
 
 | Boot | Evidence | What it shows |
 |---|---|---|
-| 1–4 | `usb: port 1 super-speed 46f4:0001 storage, bulk in 81 out 2`, `usb: usb0 QEMU QEMU HARDDISK, 33 MiB`, `vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL`, `storage: nvme=1 usb=1 disks=2 volumes=4`; M7 checks volume 3 | The boot stick is read as a disk through USB mass storage; the NVMe volumes keep numbers 0–2 |
+| 1–4 | `usb: port 1 super-speed 46f4:0001 storage, bulk in 81 out 2`, `usb: usb0 QEMU QEMU HARDDISK, 33 MiB`, `vol: 3 usb0 part 1 fat16 label=TWEAKKERNEL`, `storage: nvme=1 virtio=0 usb=1 disks=2 volumes=4`; M7 checks volume 3 | The boot stick is read as a disk through USB mass storage; the NVMe volumes keep numbers 0–2 |
 | 5 | as before (laptop boot) | unchanged |
 | 6 | stick = `tweakos-usb.img` only, plus the laptop's foreign NVMe drive: `vol: 2 usb0 part 2 tweakfs label=TWEAKOS`, `native: starting init`, `init: tsh --stdio ok`; typed: `vols`, `mkdir`, `echo >`, `cp`, `sum`, `run "/Games/Hello World.exe"` (exit 119), `snap create stick`, `cat` | TweakOS Native runs entirely from the stick, reading and writing it over USB |
 | 7 | the same stick again: `cat /Users/me/note.txt` → `written to the stick`, `snap` lists `stick` | Writes persist on the stick |
@@ -528,6 +528,21 @@ With the DNS responder, it also runs:
 Binding port 53 needs root or `net.ipv4.ip_unprivileged_port_start` <= 53
 (CI sets it); without it the DNS steps are skipped. QEMU's CPU gets
 `+rdrand`, which TLS needs.
+
+**0.20.0: PC BIOS and VirtIO.** Boot 10 is a KVM VPS of the kind Contabo
+rents: QEMU's i440fx machine with SeaBIOS (no UEFI), the stick image as a
+virtio-scsi disk, and a virtio-net card. It checks:
+- the BIOS loader's lines (`tweakboot: TweakKernel BIOS loader`,
+  `firmware: PC BIOS`);
+- the VirtIO disk (`virtio: vscsi0`, `storage: nvme=0 virtio=1 ...`) and
+  its TweakFS volume;
+- a file the session writes, which must be in the image afterwards;
+- `net` over virtio-net: DHCP, an HTTP download, and a saved static
+  address that the next `net get` uses.
+
+The modern and legacy VirtIO transports and virtio-blk were also booted
+by hand. The host tests cover `PCI_CONFIG_READ` (owner only,
+dword-aligned, below 256).
 
 The M8 host tests add the storage descriptor parser (QEMU's USB 3 stick
 with SuperSpeed companions; hub, non-SCSI, UAS, interrupt-endpoint and

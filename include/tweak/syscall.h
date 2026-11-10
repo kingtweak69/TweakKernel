@@ -131,7 +131,8 @@
 #define TWEAK_SYS_PCI_MAP_BAR 103u /* index, bar, offset, size -> user address (uncached) */
 #define TWEAK_SYS_DMA_ALLOC 104u   /* 0.18.1: size, flags (1 contiguous) -> user address */
 #define TWEAK_SYS_DMA_PHYS 105u    /* address, u64* out, max pages -> pages in the region */
-#define TWEAK_SYS_COUNT 106u
+#define TWEAK_SYS_PCI_CONFIG_READ 106u /* 0.20.0: index, offset (dword-aligned, < 256) -> the dword */
+#define TWEAK_SYS_COUNT 107u
 
 #define TWEAK_ABI_VERSION 2u
 

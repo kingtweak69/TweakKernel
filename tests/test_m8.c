@@ -1321,8 +1321,16 @@ static void test_pcidev(void) {
     for (int i = 1; i < 512; i++) chunked &= bphys[i] == bphys[0] + (u64)i * 4096;
     CHECK(chunked);
     CHECK(sim_live >= dma_before + 3 + 513);
+    /* 0.20.0: the owner reads configuration space, dword-aligned, < 256. */
+    CHECK(SYS2(TWEAK_SYS_PCI_CONFIG_READ, 1, 0) == (i64)n->cfg[0]);
+    CHECK(SYS2(TWEAK_SYS_PCI_CONFIG_READ, 1, 4) == (i64)n->cfg[1]);
+    CHECK(SYS2(TWEAK_SYS_PCI_CONFIG_READ, 1, 2) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_PCI_CONFIG_READ, 1, 256) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_PCI_CONFIG_READ, 9, 0) == -TWEAK_ERR_NOENT);
     /* Another process: info says claimed, claiming fails, no DMA without a device. */
     Process *q = proc_create("m18-other", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
+    u32 qcfg = 0;
+    CHECK(q && pcidev_config_read(q, 1, 0, &qcfg) < 0);
     u64 qva = 0;
     CHECK(q && pcidev_dma_alloc(q, 4096, 0, &qva) == -TWEAK_ERR_PERM);
     CHECK(q && pcidev_claim(q, 1) == -TWEAK_ERR_STATE);

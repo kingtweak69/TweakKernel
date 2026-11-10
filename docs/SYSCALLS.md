@@ -876,3 +876,17 @@ size. `flags` reports `CLAIMABLE` 1, `CLAIMED` 2 and `MINE` 4.
 
 The `gpu` program uses these calls: `gpu`, `gpu peek DEV BAR OFFSET` and
 `gpu nvidia` (see REAL-HARDWARE.md).
+
+## 0.20.0: configuration space (still ABI 2)
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 106 | `PCI_CONFIG_READ` | index, offset | the dword at `offset` |
+
+The owner of a device reads its configuration space, one dword at a time:
+`offset` is dword-aligned and below 256 (the standard header and the
+capability list). Other offsets are `INVAL`; a device the caller does
+not own is `PERM`, and an index past the last device is `NOENT`. Drivers need
+it to walk capability lists, for example to find a modern VirtIO device's
+registers (`net`'s virtio-net driver). Writing configuration space stays
+the kernel's job (`PCI_COMMAND`).

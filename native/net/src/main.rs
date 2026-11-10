@@ -8,11 +8,17 @@
 //!                               download http:// or https:// URL (redirects
 //!                               followed); prints the start of the body, or
 //!                               saves all of it to FILE
+//!   net config                  show the saved address settings
+//!   net config --ip A.B.C.D/N --gw G [--dns D[,D2]]
+//!                               save a static address (used instead of DHCP
+//!                               from then on); `net config dhcp` forgets it
 //!
 //! `--dns IP` asks that server instead of DHCP's; `--ca FILE` trusts the PEM
-//! certificates in FILE as well as the built-in roots (Mozilla's).
+//! certificates in FILE as well as the built-in roots (Mozilla's). `--ip`
+//! and `--gw` on any command use a static address for that run only.
 //!
-//! Chips: Intel e1000 (QEMU) and Realtek RTL8111/8168.
+//! Chips: Intel e1000 (QEMU), Realtek RTL8111/8168, and VirtIO net (KVM
+//! virtual machines and VPSes).
 
 #![no_std]
 #![no_main]
@@ -23,6 +29,7 @@ mod entropy;
 mod http;
 mod nic;
 mod tls;
+mod virtio;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -33,7 +40,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, dns, tcp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 use tweak_rt::{fs, println, time};
 
 fn now() -> Instant {
@@ -107,8 +114,9 @@ impl Net {
         self.iface.poll(now(), &mut self.phy, &mut self.sockets);
     }
 
-    /// The chip, its link, then an address by DHCP (up to 20 s).
-    fn up() -> Result<Net, String> {
+    /// The chip, its link, then an address: the static one, or by DHCP
+    /// (up to 20 s).
+    fn up(st: Option<&Static>) -> Result<Net, String> {
         let mut n = nic::open()?;
         let mac = n.mac();
         println!(
@@ -124,11 +132,36 @@ impl Net {
         if !link.0 {
             return Err("no link: is the cable plugged in (and the other end on)?".into());
         }
-        println!("net: link up, {} Mbit/s", link.1);
+        if link.1 > 0 {
+            println!("net: link up, {} Mbit/s", link.1);
+        } else {
+            println!("net: link up");
+        }
         let mut phy = Phy { nic: n, rx: vec![0u8; 2048] };
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let iface = Interface::new(config, &mut phy, now());
         let mut sockets = SocketSet::new(Vec::new());
+        if let Some(st) = st {
+            let mut net = Net { phy, iface, sockets, dns_servers: st.dns.clone(), gateway: st.gw };
+            let addr = st.ip;
+            net.iface.update_ip_addrs(|a| {
+                a.clear();
+                let _ = a.push(IpCidr::Ipv4(addr));
+            });
+            if let Some(g) = st.gw {
+                if !addr.contains_addr(&g) {
+                    println!("net: warning: gateway {} is outside {}", g, addr);
+                }
+                let _ = net.iface.routes_mut().add_default_ipv4_route(g);
+            }
+            println!(
+                "net: static address {} gateway {} dns {}",
+                addr,
+                st.gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
+                if st.dns.is_empty() { String::from("none") } else { st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(" ") }
+            );
+            return Ok(net);
+        }
         let dhcp = sockets.add(dhcpv4::Socket::new());
         let mut net = Net { phy, iface, sockets, dns_servers: Vec::new(), gateway: None };
         let end = time::ticks() + 2000;
@@ -436,17 +469,65 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
     Err("too many redirects".into())
 }
 
+/// A static address (`net config`, or `--ip`/`--gw` for one run).
+#[derive(Clone)]
+struct Static {
+    ip: Ipv4Cidr,
+    gw: Option<Ipv4Address>,
+    dns: Vec<Ipv4Address>,
+}
+
+const NET_CONF: &str = "/TweakOS/Config/net.conf";
+
+fn parse_dns(v: &str) -> Result<Vec<Ipv4Address>, String> {
+    v.split(',').map(|d| d.trim().parse().map_err(|_| format!("not an IPv4 address: {}", d))).collect()
+}
+
+/// The saved settings: `ip=`, `gw=` and `dns=` lines.
+fn load_conf() -> Result<Option<Static>, String> {
+    let Ok(text) = fs::read_to_string(NET_CONF) else {
+        return Ok(None);
+    };
+    let (mut ip, mut gw, mut dns) = (None, None, Vec::new());
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "ip" => ip = Some(v.parse::<Ipv4Cidr>().map_err(|_| format!("{}: bad ip= {}", NET_CONF, v))?),
+            "gw" => gw = Some(v.parse::<Ipv4Address>().map_err(|_| format!("{}: bad gw= {}", NET_CONF, v))?),
+            "dns" => dns = parse_dns(v).map_err(|e| format!("{}: {}", NET_CONF, e))?,
+            _ => {}
+        }
+    }
+    Ok(ip.map(|ip| Static { ip, gw, dns }))
+}
+
+fn save_conf(st: &Static) -> Result<(), String> {
+    let mut text = format!("ip={}\n", st.ip);
+    if let Some(g) = st.gw {
+        text.push_str(&format!("gw={}\n", g));
+    }
+    if !st.dns.is_empty() {
+        text.push_str(&format!("dns={}\n", st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(",")));
+    }
+    let mut f = fs::File::create(NET_CONF).map_err(|e| format!("{}: {}", NET_CONF, e.as_str()))?;
+    f.append(text.as_bytes()).map_err(|e| format!("{}: {}", NET_CONF, e.as_str()))
+}
+
 fn main() -> i32 {
     let args: Vec<&str> = tweak_rt::start::args().collect();
     let mut pos: Vec<&str> = Vec::new();
     let mut opts = GetOptions { out: None, ca: None };
-    let mut dns: Option<Ipv4Address> = None;
-    let usage = "usage: net | net dns NAME [--dns IP] | net get URL [-o FILE] [--ca FILE] [--dns IP]";
+    let mut dns: Option<Vec<Ipv4Address>> = None;
+    let mut ip: Option<Ipv4Cidr> = None;
+    let mut gw: Option<Ipv4Address> = None;
+    let usage = "usage: net | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
+                 (every command also takes --dns IP[,IP2], --ip A.B.C.D/N and --gw IP)";
     let mut i = 1;
     while i < args.len() {
         let value = args.get(i + 1).copied();
         match args[i] {
-            "-o" | "--ca" | "--dns" => {
+            "-o" | "--ca" | "--dns" | "--ip" | "--gw" => {
                 let Some(v) = value else {
                     println!("net: {} needs a value", args[i]);
                     return 2;
@@ -454,10 +535,24 @@ fn main() -> i32 {
                 match args[i] {
                     "-o" => opts.out = Some(v.into()),
                     "--ca" => opts.ca = Some(v.into()),
-                    _ => match v.parse() {
-                        Ok(a) => dns = Some(a),
+                    "--ip" => match v.parse::<Ipv4Cidr>() {
+                        Ok(a) => ip = Some(a),
                         Err(_) => {
-                            println!("net: --dns needs an IPv4 address");
+                            println!("net: --ip needs an address with its prefix length, like 203.0.113.5/24");
+                            return 2;
+                        }
+                    },
+                    "--gw" => match v.parse() {
+                        Ok(a) => gw = Some(a),
+                        Err(_) => {
+                            println!("net: --gw needs an IPv4 address");
+                            return 2;
+                        }
+                    },
+                    _ => match parse_dns(v) {
+                        Ok(a) => dns = Some(a),
+                        Err(e) => {
+                            println!("net: --dns: {}", e);
                             return 2;
                         }
                     },
@@ -470,10 +565,56 @@ fn main() -> i32 {
             }
         }
     }
+    if pos.first().copied() == Some("config") {
+        let r = match (pos.get(1).copied(), ip) {
+            (Some("dhcp"), _) => match fs::remove(NET_CONF) {
+                Ok(()) | Err(tweak_rt::Error::NoEnt) => {
+                    println!("net: DHCP from now on");
+                    Ok(())
+                }
+                Err(e) => Err(format!("{}: {}", NET_CONF, e.as_str())),
+            },
+            (None, Some(ip)) => {
+                let st = Static { ip, gw, dns: dns.clone().unwrap_or_default() };
+                save_conf(&st).map(|_| println!("net: saved to {}: address {} gateway {}", NET_CONF, st.ip,
+                    st.gw.map(|g| format!("{}", g)).unwrap_or("none".into())))
+            }
+            (None, None) => match load_conf() {
+                Ok(Some(st)) => {
+                    println!("net: static address {} gateway {} dns {}", st.ip, st.gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
+                        st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(" "));
+                    Ok(())
+                }
+                Ok(None) => {
+                    println!("net: DHCP (no {})", NET_CONF);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            _ => Err(usage.into()),
+        };
+        return match r {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("net: {}", e);
+                1
+            }
+        };
+    }
+    let st = match ip {
+        Some(ip) => Some(Static { ip, gw, dns: Vec::new() }),
+        None => match load_conf() {
+            Ok(s) => s,
+            Err(e) => {
+                println!("net: {}", e);
+                return 1;
+            }
+        },
+    };
     let up = || {
-        Net::up().map(|mut n| {
-            if let Some(d) = dns {
-                n.dns_servers = vec![d];
+        Net::up(st.as_ref()).map(|mut n| {
+            if let Some(d) = dns.clone() {
+                n.dns_servers = d;
             }
             n
         })

@@ -230,6 +230,14 @@ Windows that is Internet Connection Sharing; it hands out 192.168.137.x
 addresses. On the Realtek chip, `net` also prints the chip's TxConfig
 version bits; send those if the link or DHCP fails.
 
+## Virtual servers and PC BIOS (0.20.0)
+
+The stick image also boots by PC BIOS: on older PCs, and on KVM virtual
+servers such as Contabo's. There the disk is virtio-scsi or virtio-blk,
+and the network card is virtio-net. docs/VPS.md has the details and the
+Contabo steps. On a PC with no DHCP server, `net config --ip A.B.C.D/N
+--gw G --dns D` saves a static address.
+
 ## Limits of the stick
 
 - **Root size.** It is 192 MiB, whatever the stick's size.

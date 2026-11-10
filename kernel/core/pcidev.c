@@ -190,6 +190,19 @@ int pcidev_command(Process *p, u32 index, u32 bits, u32 *out) {
     return 0;
 }
 
+int pcidev_config_read(const Process *p, u32 index, u32 offset, u32 *out) {
+    int err = 0;
+    Dev *d = owned(p, index, &err);
+    if (!d) {
+        return err;
+    }
+    if ((offset & 3) || offset >= 256) {
+        return -TWEAK_ERR_INVAL;
+    }
+    *out = rd(d, (u8)offset);
+    return 0;
+}
+
 int pcidev_map_bar(Process *p, u32 index, u32 bar, u64 offset, u64 size, u64 *out) {
     int err = 0;
     Dev *d = owned(p, index, &err);

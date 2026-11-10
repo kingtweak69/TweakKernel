@@ -324,7 +324,9 @@ pub fn open() -> Result<Box<dyn Nic>, String> {
     let devs = pci::list().map_err(|e| format!("no device list: {:?}", e))?;
     let (idx, d) = devs
         .iter()
-        .find(|(_, d)| d.class_code == 2 && matches!((d.vendor, d.device), (0x8086, 0x100E) | (0x10EC, 0x8168)))
+        .find(|(_, d)| {
+            d.class_code == 2 && matches!((d.vendor, d.device), (0x8086, 0x100E) | (0x10EC, 0x8168) | (0x1AF4, 0x1000) | (0x1AF4, 0x1041))
+        })
         .ok_or_else(|| {
             let seen: alloc::vec::Vec<String> =
                 devs.iter().filter(|(_, d)| d.class_code == 2).map(|(_, d)| format!("{:04x}:{:04x}", d.vendor, d.device)).collect();
@@ -332,7 +334,9 @@ pub fn open() -> Result<Box<dyn Nic>, String> {
         })?;
     pci::claim(*idx).map_err(|e| format!("claim: {:?}", e))?;
     pci::command(*idx, pci::CMD_MEMORY | pci::CMD_MASTER).map_err(|e| format!("command: {:?}", e))?;
-    if d.vendor == 0x8086 {
+    if d.vendor == 0x1AF4 {
+        Ok(Box::new(crate::virtio::VirtioNet::new(*idx, d)?))
+    } else if d.vendor == 0x8086 {
         Ok(Box::new(E1000::new(*idx, d)?))
     } else {
         let n = Rtl8168::new(*idx, d)?;

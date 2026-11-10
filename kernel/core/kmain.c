@@ -17,6 +17,7 @@
 #include "kernel/platform/pc/pic.h"
 #include "kernel/platform/pc/pit.h"
 #include "kernel/drivers/nvme.h"
+#include "kernel/drivers/virtio.h"
 #include "kernel/drivers/gpu.h"
 #include "kernel/platform/pc/ps2.h"
 #include "kernel/platform/pc/rtc.h"
@@ -209,6 +210,8 @@ void kmain(TweakHandoff *handoff) {
     /* M7: storage. Must run before the first user address space exists, so
      * every user PML4 inherits the kernel MMIO window. */
     u32 ctrls = nvme_init();
+    /* 0.20.0: virtual machines' disks (virtio-scsi, virtio-blk). */
+    u32 vdisks = virtio_disk_init();
     /* 0.17.0: what GPUs this machine has (read-only). */
     gpu_survey(handoff->fb.base);
     {
@@ -238,7 +241,7 @@ void kmain(TweakHandoff *handoff) {
     for (u32 i = 0; i < blk_count(); i++) {
         vols += volume_scan(blk_get(i), i);
     }
-    klog("storage: nvme=%u usb=%u disks=%u volumes=%u\n", ctrls, usb_disks, blk_count(), vols);
+    klog("storage: nvme=%u virtio=%u usb=%u disks=%u volumes=%u\n", ctrls, vdisks, usb_disks, blk_count(), vols);
     display_init(&handoff->fb);
     process_enter();
 }

@@ -72,6 +72,12 @@ pub fn command(index: u32, bits: u32) -> Result<u32> {
     check(unsafe { sys::call(sys::PCI_COMMAND, index as u64, bits as u64, 0) }).map(|v| v as u32)
 }
 
+/// A dword of an owned device's configuration space (offset dword-aligned,
+/// below 256). TweakKernel 0.20.0.
+pub fn config_read(index: u32, offset: u32) -> Result<u32> {
+    check(unsafe { sys::call(sys::PCI_CONFIG_READ, index as u64, offset as u64, 0) }).map(|v| v as u32)
+}
+
 /// A mapped window of a memory BAR (uncached).
 pub struct Mmio {
     base: *mut u8,
@@ -97,6 +103,26 @@ impl Mmio {
     pub fn write32(&self, off: usize, v: u32) {
         assert!(off % 4 == 0 && off + 4 <= self.size);
         unsafe { core::ptr::write_volatile(self.base.add(off) as *mut u32, v) }
+    }
+
+    pub fn read16(&self, off: usize) -> u16 {
+        assert!(off % 2 == 0 && off + 2 <= self.size);
+        unsafe { core::ptr::read_volatile(self.base.add(off) as *const u16) }
+    }
+
+    pub fn write16(&self, off: usize, v: u16) {
+        assert!(off % 2 == 0 && off + 2 <= self.size);
+        unsafe { core::ptr::write_volatile(self.base.add(off) as *mut u16, v) }
+    }
+
+    pub fn read8(&self, off: usize) -> u8 {
+        assert!(off < self.size);
+        unsafe { core::ptr::read_volatile(self.base.add(off)) }
+    }
+
+    pub fn write8(&self, off: usize, v: u8) {
+        assert!(off < self.size);
+        unsafe { core::ptr::write_volatile(self.base.add(off), v) }
     }
 }
 

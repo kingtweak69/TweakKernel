@@ -135,7 +135,7 @@ fi
 fail=0
 for needle in \
     "tweakboot: jump" \
-    "TweakKernel 0.19.0-m16" \
+    "TweakKernel 0.20.0-m16" \
     "handoff: magic ok" \
     "uefi-mem:" \
     "pmm: self-test ok" \
@@ -205,7 +205,7 @@ for needle in \
     "nvme: nvme0" \
     "vol: 0 nvme0 part 1 fat32 label=TWEAKGAMES" \
     "vol: 1 nvme0 part 2 fat16 label=TWEAKDATA2" \
-    "storage: nvme=1 usb=1 disks=2 volumes=4" \
+    "storage: nvme=1 virtio=0 usb=1 disks=2 volumes=4" \
     "gpu: 0:1.0 QEMU 1234:1111 class 0300" \
     "gpu: the screen (framebuffer 0x" \
     ") is on 0:1.0 (1234:1111) bar0" \
@@ -463,7 +463,7 @@ fi
 # while mounting, before init runs.
 boot "$LOG2" reboot
 for needle in \
-    "TweakKernel 0.19.0-m16" \
+    "TweakKernel 0.20.0-m16" \
     "vol: 2 nvme0 part 3 tweakfs label=TWEAKOS" \
     "rw snapshots=1" \
     "vol: 2 scheduled rollback to snapshot 1: done" \
@@ -593,7 +593,7 @@ for needle in \
     "hw: cpu " \
     "m7: skipped, no test data disk" \
     "native: no TweakOS/System/init on any volume" \
-    "TweakKernel 0.19.0-m16 is running on this machine." \
+    "TweakKernel 0.20.0-m16 is running on this machine." \
     "  cpu      " \
     "  volume   0: fat \"TWEAKKERNEL\" (read-only here)" \
     "start. Your disks were only read, never written."
@@ -723,7 +723,7 @@ IMG="$SAVED_IMG"
 RUNDATA="$SAVED_RUNDATA"
 for needle in \
     "tweakboot: Ventoy image /TweakOS/tweakos-usb.img" \
-    "ventoy: /TweakOS/tweakos-usb.img on usb1 as vtoy0, 225 MiB in 3 regions" \
+    "ventoy: /TweakOS/tweakos-usb.img on usb1 as vtoy0, 229 MiB in 3 regions" \
     "vtoy0 part 2 tweakfs label=TWEAKOS" \
     "tsh| TweakOS Native from Ventoy ok"
 do
@@ -767,5 +767,64 @@ if [ "$fail" -ne 0 ]; then
     tail -n 30 "$LOG9" >&2 || true
     exit 1
 fi
-echo "M16 acceptance passed (nine boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png build/usbroot.png)"
+# Boot 10 (0.20.0): a KVM VPS, the kind Contabo rents: PC BIOS (SeaBIOS,
+# no UEFI), the stick image as a virtio-scsi disk, a virtio-net card. The
+# BIOS loader in the image's protective MBR and BIOS boot partition starts
+# the same kernel; the session writes to TweakFS through virtio-scsi and
+# fetches a page over virtio-net.
+LOG10="$BUILD/serial-vps.log"
+VPSIMG="$BUILD/run-vps.img"
+cp "$BUILD/tweakos-usb.img" "$VPSIMG"
+python3 "$ROOT/scripts/qemu-netserve.py" "$WWW" 18080 18443 >"$BUILD/netserve-vps.log" 2>&1 &
+WWW_PID=$!
+for _ in $(seq 100); do
+    grep -q ready "$BUILD/netserve-vps.log" 2>/dev/null && break
+    sleep 0.1
+done
+rm -f "$MON"
+set +e
+timeout "$TIMEOUT" "$QEMU_BIN" \
+    -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand -no-reboot -no-shutdown -display none -vga std \
+    -drive id=disk,if=none,format=raw,file="$VPSIMG" \
+    -device virtio-scsi-pci,id=scsi0 -device scsi-hd,bus=scsi0.0,drive=disk,bootindex=0 \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -serial file:"$LOG10" -monitor unix:"$MON",server,nowait &
+QEMU_PID=$!
+python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG10" "$BUILD" "$TIMEOUT" vps
+RC10=$?
+wait "$QEMU_PID"
+set -e
+kill "$WWW_PID" 2>/dev/null || true
+for needle in \
+    "tweakboot: TweakKernel BIOS loader 0.20.0-m16" \
+    "tweakboot: jump" \
+    "firmware: PC BIOS" \
+    "virtio: vscsi0 at" \
+    "storage: nvme=0 virtio=1 usb=0 disks=1 volumes=2" \
+    "vscsi0 part 2 tweakfs label=TWEAKOS" \
+    "tsh| TweakOS on a VPS ok"
+do
+    if ! grep -qF "$needle" "$LOG10"; then
+        echo "missing serial marker (VPS boot): $needle" >&2
+        fail=1
+    fi
+done
+if grep -q "PANIC:\|FAIL" "$LOG10"; then
+    echo "the VPS boot panicked or failed a self-test" >&2
+    fail=1
+fi
+if [ "$RC10" -ne 0 ]; then
+    echo "VPS boot: the session script failed (drive $RC10)" >&2
+    fail=1
+fi
+if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$VPSIMG" --offset 67584 Users/vps.txt 2>/dev/null)" != "written on the vps" ]; then
+    echo "the VPS disk does not hold what the session wrote" >&2
+    fail=1
+fi
+rm -f "$VPSIMG"
+if [ "$fail" -ne 0 ]; then
+    tail -n 40 "$LOG10" >&2 || true
+    exit 1
+fi
+echo "M16 acceptance passed (ten boots, QEMU status $QEMU_RC, screenshots build/screen.png build/laptop.png build/usbroot.png)"
 exit 0
