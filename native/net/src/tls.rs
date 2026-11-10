@@ -15,7 +15,10 @@ use core::time::Duration;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::unbuffered::{AppDataRecord, ConnectionState, EncodeError, EncryptError, InsufficientSizeError, UnbufferedStatus};
+use rustls::unbuffered::{
+    AppDataRecord, ConnectionState, EncodeError, EncryptError, InsufficientSizeError,
+    UnbufferedStatus,
+};
 use rustls::{ClientConfig, RootCertStore};
 
 use crate::Stream;
@@ -36,9 +39,13 @@ pub fn config(extra_ca: Option<&[u8]>) -> Result<Arc<ClientConfig>, String> {
         return Err("TLS: this CPU has no hardware random number generator (RDRAND/RDSEED)".into());
     }
     if tweak_rt::time::wall_ns().is_none() {
-        return Err("TLS: the kernel has no wall clock, so certificate dates cannot be checked".into());
+        return Err(
+            "TLS: the kernel has no wall clock, so certificate dates cannot be checked".into(),
+        );
     }
-    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() };
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+    };
     if let Some(pem) = extra_ca {
         let mut added = 0;
         for cert in CertificateDer::pem_slice_iter(pem) {
@@ -112,18 +119,31 @@ fn append_with<E: core::fmt::Display>(
 impl<S: Stream> Tls<S> {
     /// Connects: the handshake, including the certificate check for `host`.
     pub fn connect(config: Arc<ClientConfig>, host: &str, sock: S) -> Result<Tls<S>, String> {
-        let name = ServerName::try_from(host.to_string()).map_err(|_| format!("TLS: bad server name {:?}", host))?;
+        let name = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("TLS: bad server name {:?}", host))?;
         let conn = UnbufferedClientConnection::new(config, name).map_err(tls_err)?;
-        let mut t = Tls { conn, sock, incoming: vec![0; 32 * 1024], in_used: 0, outgoing: Vec::new(), plain: Vec::new(), plain_pos: 0 };
+        let mut t = Tls {
+            conn,
+            sock,
+            incoming: vec![0; 32 * 1024],
+            in_used: 0,
+            outgoing: Vec::new(),
+            plain: Vec::new(),
+            plain_pos: 0,
+        };
         loop {
             match t.process(None)? {
                 Progress::Idle => return Ok(t),
                 Progress::NeedBytes => {
                     if t.read_more()? == 0 {
-                        return Err("TLS: the server closed the connection during the handshake".into());
+                        return Err(
+                            "TLS: the server closed the connection during the handshake".into()
+                        );
                     }
                 }
-                Progress::Closed => return Err("TLS: the server closed the connection during the handshake".into()),
+                Progress::Closed => {
+                    return Err("TLS: the server closed the connection during the handshake".into());
+                }
                 Progress::Again | Progress::Sent => {}
             }
         }
@@ -142,12 +162,17 @@ impl<S: Stream> Tls<S> {
     /// One step of rustls's state machine. `app`: data to send once the
     /// handshake is done.
     fn process(&mut self, app: Option<&[u8]>) -> Result<Progress, String> {
-        let UnbufferedStatus { mut discard, state } = self.conn.process_tls_records(&mut self.incoming[..self.in_used]);
+        let UnbufferedStatus { mut discard, state } = self
+            .conn
+            .process_tls_records(&mut self.incoming[..self.in_used]);
         let state = state.map_err(tls_err)?;
         let progress = match state {
             ConnectionState::ReadTraffic(mut s) => {
                 while let Some(r) = s.next_record() {
-                    let AppDataRecord { discard: d, payload } = r.map_err(tls_err)?;
+                    let AppDataRecord {
+                        discard: d,
+                        payload,
+                    } = r.map_err(tls_err)?;
                     discard += d;
                     self.plain.extend_from_slice(payload);
                 }
@@ -155,10 +180,14 @@ impl<S: Stream> Tls<S> {
             }
             ConnectionState::EncodeTlsData(mut s) => {
                 // Handshake messages queue up until TransmitTlsData.
-                append_with(&mut self.outgoing, |out| s.encode(out), |e| match e {
-                    EncodeError::InsufficientSize(i) => Some(*i),
-                    _ => None,
-                })?;
+                append_with(
+                    &mut self.outgoing,
+                    |out| s.encode(out),
+                    |e| match e {
+                        EncodeError::InsufficientSize(i) => Some(*i),
+                        _ => None,
+                    },
+                )?;
                 Progress::Again
             }
             ConnectionState::TransmitTlsData(s) => {
@@ -170,10 +199,14 @@ impl<S: Stream> Tls<S> {
             ConnectionState::BlockedHandshake => Progress::NeedBytes,
             ConnectionState::WriteTraffic(mut w) => match app {
                 Some(data) => {
-                    append_with(&mut self.outgoing, |out| w.encrypt(data, out), |e| match e {
-                        EncryptError::InsufficientSize(i) => Some(*i),
-                        _ => None,
-                    })?;
+                    append_with(
+                        &mut self.outgoing,
+                        |out| w.encrypt(data, out),
+                        |e| match e {
+                            EncryptError::InsufficientSize(i) => Some(*i),
+                            _ => None,
+                        },
+                    )?;
                     self.sock.send_all(&self.outgoing)?;
                     self.outgoing.clear();
                     Progress::Sent

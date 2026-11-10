@@ -43,7 +43,12 @@ const _: () = assert!(core::mem::size_of::<Device>() == 128);
 pub fn info(index: u32) -> Result<Option<Device>> {
     let mut d = Device::default();
     let r = unsafe {
-        sys::call(sys::PCI_INFO, index as u64, &mut d as *mut Device as u64, core::mem::size_of::<Device>() as u64)
+        sys::call(
+            sys::PCI_INFO,
+            index as u64,
+            &mut d as *mut Device as u64,
+            core::mem::size_of::<Device>() as u64,
+        )
     };
     match r {
         0 => Ok(Some(d)),
@@ -75,7 +80,8 @@ pub fn command(index: u32, bits: u32) -> Result<u32> {
 /// A dword of an owned device's configuration space (offset dword-aligned,
 /// below 256). TweakKernel 0.20.0.
 pub fn config_read(index: u32, offset: u32) -> Result<u32> {
-    check(unsafe { sys::call(sys::PCI_CONFIG_READ, index as u64, offset as u64, 0) }).map(|v| v as u32)
+    check(unsafe { sys::call(sys::PCI_CONFIG_READ, index as u64, offset as u64, 0) })
+        .map(|v| v as u32)
 }
 
 /// A mapped window of a memory BAR (uncached).
@@ -86,8 +92,21 @@ pub struct Mmio {
 
 impl Mmio {
     pub fn map(index: u32, bar: u32, offset: u64, size: u64) -> Result<Mmio> {
-        let at = check(unsafe { sys::call6(sys::PCI_MAP_BAR, index as u64, bar as u64, offset, size, 0, 0) })?;
-        Ok(Mmio { base: at as *mut u8, size: size as usize })
+        let at = check(unsafe {
+            sys::call6(
+                sys::PCI_MAP_BAR,
+                index as u64,
+                bar as u64,
+                offset,
+                size,
+                0,
+                0,
+            )
+        })?;
+        Ok(Mmio {
+            base: at as *mut u8,
+            size: size as usize,
+        })
     }
 
     pub fn size(&self) -> usize {
@@ -96,22 +115,22 @@ impl Mmio {
 
     /// The 32-bit register at `off` (from the start of this window).
     pub fn read32(&self, off: usize) -> u32 {
-        assert!(off % 4 == 0 && off + 4 <= self.size);
+        assert!(off.is_multiple_of(4) && off + 4 <= self.size);
         unsafe { core::ptr::read_volatile(self.base.add(off) as *const u32) }
     }
 
     pub fn write32(&self, off: usize, v: u32) {
-        assert!(off % 4 == 0 && off + 4 <= self.size);
+        assert!(off.is_multiple_of(4) && off + 4 <= self.size);
         unsafe { core::ptr::write_volatile(self.base.add(off) as *mut u32, v) }
     }
 
     pub fn read16(&self, off: usize) -> u16 {
-        assert!(off % 2 == 0 && off + 2 <= self.size);
+        assert!(off.is_multiple_of(2) && off + 2 <= self.size);
         unsafe { core::ptr::read_volatile(self.base.add(off) as *const u16) }
     }
 
     pub fn write16(&self, off: usize, v: u16) {
-        assert!(off % 2 == 0 && off + 2 <= self.size);
+        assert!(off.is_multiple_of(2) && off + 2 <= self.size);
         unsafe { core::ptr::write_volatile(self.base.add(off) as *mut u16, v) }
     }
 
@@ -143,8 +162,19 @@ impl Dma {
         let va = check(unsafe { sys::call(sys::DMA_ALLOC, size as u64, flags, 0) })?;
         let pages = size / 4096;
         let mut phys = alloc::vec![0u64; pages];
-        check(unsafe { sys::call(sys::DMA_PHYS, va as u64, phys.as_mut_ptr() as u64, pages as u64) })?;
-        Ok(Dma { va: va as *mut u8, size, phys })
+        check(unsafe {
+            sys::call(
+                sys::DMA_PHYS,
+                va as u64,
+                phys.as_mut_ptr() as u64,
+                pages as u64,
+            )
+        })?;
+        Ok(Dma {
+            va: va as *mut u8,
+            size,
+            phys,
+        })
     }
 
     /// Pages in chunks of up to 2 MiB.

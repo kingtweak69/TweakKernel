@@ -660,12 +660,16 @@ impl Shell {
     fn kernel_log(&mut self, word: Option<&str>) {
         let mut buf = vec![0u8; 64 * 1024];
         let Some(n) = tweak_rt::time::kernel_log(&mut buf) else {
-            self.con.line("log: this kernel has no log to read (TweakKernel 0.17.0 or later)");
+            self.con
+                .line("log: this kernel has no log to read (TweakKernel 0.17.0 or later)");
             return;
         };
         let text = String::from_utf8_lossy(&buf[..n]).into_owned();
         // The ring may start in the middle of a line: drop that part.
-        let lines: Vec<&str> = text.lines().skip(if n == buf.len() { 1 } else { 0 }).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .skip(if n == buf.len() { 1 } else { 0 })
+            .collect();
         match word {
             Some(w) => {
                 for l in lines.iter().filter(|l| l.contains(w)) {

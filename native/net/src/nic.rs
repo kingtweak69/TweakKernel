@@ -2,8 +2,8 @@
 //! descriptor rings in DMA memory.
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::format;
+use alloc::string::String;
 use tweak_rt::pci::{self, Dma, Mmio};
 use tweak_rt::time;
 
@@ -35,8 +35,8 @@ fn wait_ms<F: FnMut() -> bool>(ms: u64, mut done: F) -> bool {
 /// Rings and buffers: RING descriptors of 16 bytes each for RX and TX, and a
 /// 2 KiB buffer per descriptor.
 struct Rings {
-    desc: Dma,  // RX descriptors, then TX descriptors
-    bufs: Dma,  // RX buffers, then TX buffers
+    desc: Dma, // RX descriptors, then TX descriptors
+    bufs: Dma, // RX buffers, then TX buffers
 }
 
 impl Rings {
@@ -85,15 +85,25 @@ pub struct E1000 {
 
 impl E1000 {
     pub fn new(dev: u32, d: &pci::Device) -> Result<E1000, String> {
-        let bar = (0..6).find(|&b| d.bar_size[b] >= 0x20000).ok_or("e1000: no register BAR")?;
-        let r = Mmio::map(dev, bar as u32, 0, 0x20000).map_err(|e| format!("e1000: map: {:?}", e))?;
+        let bar = (0..6)
+            .find(|&b| d.bar_size[b] >= 0x20000)
+            .ok_or("e1000: no register BAR")?;
+        let r =
+            Mmio::map(dev, bar as u32, 0, 0x20000).map_err(|e| format!("e1000: map: {:?}", e))?;
         r.write32(0xD8, 0xFFFF_FFFF); // IMC: no interrupts
         r.write32(0x0, r.read32(0x0) | (1 << 26)); // CTRL.RST
         wait_ms(100, || r.read32(0x0) & (1 << 26) == 0);
         r.write32(0xD8, 0xFFFF_FFFF);
         r.write32(0x0, r.read32(0x0) | (1 << 6) | (1 << 5)); // SLU, ASDE
         let (lo, hi) = (r.read32(0x5400), r.read32(0x5404));
-        let mac = [lo as u8, (lo >> 8) as u8, (lo >> 16) as u8, (lo >> 24) as u8, hi as u8, (hi >> 8) as u8];
+        let mac = [
+            lo as u8,
+            (lo >> 8) as u8,
+            (lo >> 16) as u8,
+            (lo >> 24) as u8,
+            hi as u8,
+            (hi >> 8) as u8,
+        ];
         r.write32(0x5404, hi | (1 << 31)); // RAH.AV
         for i in 0..128 {
             r.write32(0x5200 + i * 4, 0); // MTA
@@ -117,7 +127,13 @@ impl E1000 {
         r.write32(0x3818, 0);
         r.write32(0x400, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12)); // TCTL
         r.write32(0x410, 0x0060_200A); // TIPG
-        Ok(E1000 { r, rings, rx: 0, tx: 0, mac })
+        Ok(E1000 {
+            r,
+            rings,
+            rx: 0,
+            tx: 0,
+            mac,
+        })
     }
 }
 
@@ -162,7 +178,10 @@ impl Nic for E1000 {
         if st & 1 == 0 {
             return None;
         }
-        let len = u16::from_le_bytes([self.rings.desc.bytes()[i * 16 + 8], self.rings.desc.bytes()[i * 16 + 9]]) as usize;
+        let len = u16::from_le_bytes([
+            self.rings.desc.bytes()[i * 16 + 8],
+            self.rings.desc.bytes()[i * 16 + 9],
+        ]) as usize;
         let n = len.min(buf.len());
         let off = i * BUF;
         buf[..n].copy_from_slice(&self.rings.bufs.bytes()[off..off + n]);
@@ -214,15 +233,25 @@ impl Rtl8168 {
 
     pub fn new(dev: u32, d: &pci::Device) -> Result<Rtl8168, String> {
         // BAR0 is I/O; the registers are the first memory BAR (BAR2).
-        let bar = (0..6).find(|&b| d.bar_size[b] >= 0x100).ok_or("rtl8168: no register BAR")?;
-        let r = Mmio::map(dev, bar as u32, 0, 0x1000).map_err(|e| format!("rtl8168: map: {:?}", e))?;
+        let bar = (0..6)
+            .find(|&b| d.bar_size[b] >= 0x100)
+            .ok_or("rtl8168: no register BAR")?;
+        let r =
+            Mmio::map(dev, bar as u32, 0, 0x1000).map_err(|e| format!("rtl8168: map: {:?}", e))?;
         r.write32(0x3C, 0); // IMR: no interrupts (also ISR bits stay for polling)
         Self::wr8(&r, 0x37, 0x10); // CR.RST
         if !wait_ms(200, || Self::rd8(&r, 0x37) & 0x10 == 0) {
             return Err("rtl8168: reset did not finish".into());
         }
         let (lo, hi) = (r.read32(0x00), r.read32(0x04));
-        let mac = [lo as u8, (lo >> 8) as u8, (lo >> 16) as u8, (lo >> 24) as u8, hi as u8, (hi >> 8) as u8];
+        let mac = [
+            lo as u8,
+            (lo >> 8) as u8,
+            (lo >> 16) as u8,
+            (lo >> 24) as u8,
+            hi as u8,
+            (hi >> 8) as u8,
+        ];
         let txconfig = r.read32(0x40);
         Self::wr8(&r, 0x50, 0xC0); // 9346CR: config writes allowed
         let mut rings = Rings::new()?;
@@ -244,12 +273,22 @@ impl Rtl8168 {
         r.write32(0xE4, rxd as u32); // RDSAR
         r.write32(0xE8, (rxd >> 32) as u32);
         Self::wr8(&r, 0x37, 0x0C); // CR: RE | TE (before the configs, as Linux's r8169)
-        r.write32(0x40, (txconfig & 0xFC00_0000 & !0x0300_0000) | (3 << 24) | (7 << 8)); // TxConfig: IFG, DMA burst
+        r.write32(
+            0x40,
+            (txconfig & 0xFC00_0000 & !0x0300_0000) | (3 << 24) | (7 << 8),
+        ); // TxConfig: IFG, DMA burst
         r.write32(0x44, (7 << 13) | (7 << 8) | (1 << 3) | (1 << 2) | (1 << 1)); // RxConfig: no threshold, burst, AB AM APM
         r.write32(0x08, 0xFFFF_FFFF); // MAR0..7: all multicast
         r.write32(0x0C, 0xFFFF_FFFF);
         Self::wr8(&r, 0x50, 0x00);
-        let mut n = Rtl8168 { r, rings, rx: 0, tx: 0, mac, txconfig };
+        let mut n = Rtl8168 {
+            r,
+            rings,
+            rx: 0,
+            tx: 0,
+            mac,
+            txconfig,
+        };
         if !wait_ms(3000, || n.link().0) {
             // Restart auto-negotiation (BMCR: AN enable + restart).
             Self::phy_write(&n.r, 0, 0x1200);
@@ -294,7 +333,11 @@ impl Nic for Rtl8168 {
         let d = self.rings.d(off);
         put64(d, 8, a);
         put32(d, 4, 0);
-        put32(d, 0, OWN | FS | LS | if i == RING - 1 { EOR } else { 0 } | len as u32);
+        put32(
+            d,
+            0,
+            OWN | FS | LS | if i == RING - 1 { EOR } else { 0 } | len as u32,
+        );
         self.tx = (i + 1) % RING;
         Self::wr8(&self.r, 0x38, 0x40); // TPPoll: normal priority queue
         true
@@ -325,22 +368,41 @@ pub fn open() -> Result<Box<dyn Nic>, String> {
     let (idx, d) = devs
         .iter()
         .find(|(_, d)| {
-            d.class_code == 2 && matches!((d.vendor, d.device), (0x8086, 0x100E) | (0x10EC, 0x8168) | (0x1AF4, 0x1000) | (0x1AF4, 0x1041))
+            d.class_code == 2
+                && matches!(
+                    (d.vendor, d.device),
+                    (0x8086, 0x100E) | (0x10EC, 0x8168) | (0x1AF4, 0x1000) | (0x1AF4, 0x1041)
+                )
         })
         .ok_or_else(|| {
-            let seen: alloc::vec::Vec<String> =
-                devs.iter().filter(|(_, d)| d.class_code == 2).map(|(_, d)| format!("{:04x}:{:04x}", d.vendor, d.device)).collect();
-            format!("no supported network chip (have: {})", if seen.is_empty() { "none".into() } else { seen.join(" ") })
+            let seen: alloc::vec::Vec<String> = devs
+                .iter()
+                .filter(|(_, d)| d.class_code == 2)
+                .map(|(_, d)| format!("{:04x}:{:04x}", d.vendor, d.device))
+                .collect();
+            format!(
+                "no supported network chip (have: {})",
+                if seen.is_empty() {
+                    "none".into()
+                } else {
+                    seen.join(" ")
+                }
+            )
         })?;
     pci::claim(*idx).map_err(|e| format!("claim: {:?}", e))?;
-    pci::command(*idx, pci::CMD_MEMORY | pci::CMD_MASTER).map_err(|e| format!("command: {:?}", e))?;
+    pci::command(*idx, pci::CMD_MEMORY | pci::CMD_MASTER)
+        .map_err(|e| format!("command: {:?}", e))?;
     if d.vendor == 0x1AF4 {
         Ok(Box::new(crate::virtio::VirtioNet::new(*idx, d)?))
     } else if d.vendor == 0x8086 {
         Ok(Box::new(E1000::new(*idx, d)?))
     } else {
         let n = Rtl8168::new(*idx, d)?;
-        tweak_rt::println!("net: rtl8168 TxConfig 0x{:08x} (chip version bits 0x{:03x})", n.txconfig, (n.txconfig >> 20) & 0xFCF);
+        tweak_rt::println!(
+            "net: rtl8168 TxConfig 0x{:08x} (chip version bits 0x{:03x})",
+            n.txconfig,
+            (n.txconfig >> 20) & 0xFCF
+        );
         Ok(Box::new(n))
     }
 }

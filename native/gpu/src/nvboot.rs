@@ -48,7 +48,8 @@ impl Regs {
     fn win(&mut self, addr: u64) -> Result<&Mmio, String> {
         let page = addr & !0xFFF;
         if !self.pages.iter().any(|(p, _)| *p == page) {
-            let m = Mmio::map(self.dev, 0, page, 0x1000).map_err(|e| format!("map 0x{:x}: {:?}", page, e))?;
+            let m = Mmio::map(self.dev, 0, page, 0x1000)
+                .map_err(|e| format!("map 0x{:x}: {:?}", page, e))?;
             self.pages.push((page, m));
         }
         Ok(&self.pages.iter().find(|(p, _)| *p == page).unwrap().1)
@@ -67,12 +68,18 @@ impl Regs {
 }
 
 fn dma(size: usize, contiguous: bool, what: &str) -> Result<Dma, String> {
-    let r = if contiguous { Dma::contiguous(size) } else { Dma::new(size) };
+    let r = if contiguous {
+        Dma::contiguous(size)
+    } else {
+        Dma::new(size)
+    };
     r.map_err(|e| format!("no DMA memory for {} ({} KiB): {:?}", what, size >> 10, e))
 }
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    fs::File::open(path).and_then(|f| f.read_all()).map_err(|e| format!("{}: {:?}", path, e))
+    fs::File::open(path)
+        .and_then(|f| f.read_all())
+        .map_err(|e| format!("{}: {:?}", path, e))
 }
 
 fn wait<F: FnMut() -> bool>(ms: u64, mut done: F) -> bool {
@@ -93,43 +100,78 @@ fn locked(v: u32) -> bool {
 }
 
 pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
-    let mut r = Regs { dev: idx, pages: Vec::new() };
+    let mut r = Regs {
+        dev: idx,
+        pages: Vec::new(),
+    };
     if r.rd(FSP_BOOT_STATUS) != 0xFF {
         return Err("the FSP has not finished its secure boot".into());
     }
     if !locked(r.rd(GSP_MAILBOX0)) {
-        return Err(format!("the GSP is not in its locked pre-boot state (mailbox0 0x{:08x}); power the laptop off and on first", r.rd(GSP_MAILBOX0)));
+        return Err(format!(
+            "the GSP is not in its locked pre-boot state (mailbox0 0x{:08x}); power the laptop off and on first",
+            r.rd(GSP_MAILBOX0)
+        ));
     }
 
     // ---- the firmware ----
     let fmc_file = read_file(&format!("{}/gb202/gsp/fmc-570.144.bin", FW))?;
     let fmc = nvfw::Fmc::parse(&fmc_file).map_err(|e| format!("FMC image invalid: {:?}", e))?;
-    fmc.check_gb20x().map_err(|_| String::from("FMC image has the wrong chain-of-trust sizes"))?;
+    fmc.check_gb20x()
+        .map_err(|_| String::from("FMC image has the wrong chain-of-trust sizes"))?;
     let mut fmc_img = dma(fmc.image.len(), true, "the FMC image")?;
     fmc_img.bytes()[..fmc.image.len()].copy_from_slice(fmc.image);
-    println!("gpu:   FMC image: {} KiB at 0x{:x}", fmc.image.len() >> 10, fmc_img.phys(0));
+    println!(
+        "gpu:   FMC image: {} KiB at 0x{:x}",
+        fmc.image.len() >> 10,
+        fmc_img.phys(0)
+    );
 
     let bl_file = read_file(&format!("{}/gb202/gsp/bootloader-570.144.bin", FW))?;
     let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     if bl_file.len() < 24 || w(&bl_file, 0) != 0x10DE {
         return Err("bootloader: not an NVIDIA firmware file".into());
     }
-    let (hoff, doff, dsize) = (w(&bl_file, 12) as usize, w(&bl_file, 16) as usize, w(&bl_file, 20) as usize);
+    let (hoff, doff, dsize) = (
+        w(&bl_file, 12) as usize,
+        w(&bl_file, 16) as usize,
+        w(&bl_file, 20) as usize,
+    );
     if hoff + 84 > bl_file.len() || doff + dsize > bl_file.len() {
         return Err("bootloader: truncated".into());
     }
     let app_version = w(&bl_file, hoff + 28);
-    let (manifest_off, data_off, code_off) = (w(&bl_file, hoff + 32), w(&bl_file, hoff + 40), w(&bl_file, hoff + 48));
+    let (manifest_off, data_off, code_off) = (
+        w(&bl_file, hoff + 32),
+        w(&bl_file, hoff + 40),
+        w(&bl_file, hoff + 48),
+    );
     let mut bl = dma(dsize, true, "the bootloader")?;
     bl.bytes()[..dsize].copy_from_slice(&bl_file[doff..doff + dsize]);
-    println!("gpu:   bootloader: {} KiB, code +{} data +{} manifest +{}", dsize >> 10, code_off, data_off, manifest_off);
+    println!(
+        "gpu:   bootloader: {} KiB, code +{} data +{} manifest +{}",
+        dsize >> 10,
+        code_off,
+        data_off,
+        manifest_off
+    );
 
     let rm_path = format!("{}/ga102/gsp/gsp-570.144.bin", FW);
     let rm = fs::File::open(&rm_path).map_err(|e| format!("{}: {:?}", rm_path, e))?;
-    let mut read = |off: u64, buf: &mut [u8]| matches!(rm.read_at(buf, off), Ok(n) if n == buf.len());
-    let secs = nvfw::Elf64Sections::new(&mut read, rm.size()).map_err(|e| format!("GSP-RM: {:?}", e))?;
-    let img = secs.find(&mut read, ".fwimage").ok().flatten().ok_or("GSP-RM: no .fwimage")?;
-    let sigsec = secs.find(&mut read, ".fwsignature_gb20x").ok().flatten().ok_or("GSP-RM: no GB20x signature")?;
+    let mut read =
+        |off: u64, buf: &mut [u8]| matches!(rm.read_at(buf, off), Ok(n) if n == buf.len());
+    let secs =
+        nvfw::Elf64Sections::new(&mut read, rm.size()).map_err(|e| format!("GSP-RM: {:?}", e))?;
+    let img = secs
+        .find(&mut read, ".fwimage")
+        .ok()
+        .flatten()
+        .ok_or("GSP-RM: no .fwimage")?;
+    let sigsec = secs
+        .find(&mut read, ".fwsignature_gb20x")
+        .ok()
+        .flatten()
+        .ok_or("GSP-RM: no GB20x signature")?;
     let mut fw = dma(img.size as usize, false, "the GSP-RM image")?;
     {
         let bytes = fw.bytes();
@@ -149,10 +191,20 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
             return Err("GSP-RM: signature read failed".into());
         }
     }
-    println!("gpu:   GSP-RM image: {} MiB in {} pages; signature {} bytes", img.size >> 20, fw.pages().len(), sigsec.size);
+    println!(
+        "gpu:   GSP-RM image: {} MiB in {} pages; signature {} bytes",
+        img.size >> 20,
+        fw.pages().len(),
+        sigsec.size
+    );
 
     // ---- radix3 over the image ----
-    let fw_pages: Vec<u64> = fw.pages().iter().copied().take((img.size as usize).div_ceil(4096)).collect();
+    let fw_pages: Vec<u64> = fw
+        .pages()
+        .iter()
+        .copied()
+        .take((img.size as usize).div_ceil(4096))
+        .collect();
     let l2_count = (fw_pages.len() * 8).div_ceil(4096);
     let mut lvl0 = dma(4096, true, "radix3 level 0")?;
     let mut lvl1 = dma(4096, true, "radix3 level 1")?;
@@ -204,7 +256,8 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     };
     meta.bytes()[..256].copy_from_slice(&m.bytes());
     let mut params = dma(4096, true, "the FMC parameters")?;
-    params.bytes()[..nb::FMC_PARAMS_SIZE].copy_from_slice(&nb::fmc_params(meta.phys(0), libos.phys(0)));
+    params.bytes()[..nb::FMC_PARAMS_SIZE]
+        .copy_from_slice(&nb::fmc_params(meta.phys(0), libos.phys(0)));
     println!(
         "gpu:   heap {} MiB, reserved 0x{:x}, WPR meta 0x{:x}, FMC params 0x{:x}, queues 0x{:x}",
         nb::wpr_heap_size((vram_mib as u64) << 20) >> 20,
@@ -215,7 +268,13 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     );
 
     // ---- the chain of trust ----
-    let msg = nb::cot_message(fmc_img.phys(0), params.phys(0), fmc.hash, fmc.public_key, fmc.signature);
+    let msg = nb::cot_message(
+        fmc_img.phys(0),
+        params.phys(0),
+        fmc.hash,
+        fmc.public_key,
+        fmc.signature,
+    );
     if !wait(1000, || r.rd(FSP_QUEUE_HEAD) == r.rd(FSP_QUEUE_TAIL)) {
         return Err("the FSP's command queue is busy".into());
     }
@@ -270,7 +329,15 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     println!("gpu:   GSP-FMC booted: the GSP is unlocked");
     r.wr(GSP_APP_VERSION, app_version);
     let cpuctl = r.rd(GSP_RISCV_CPUCTL);
-    println!("gpu:   GSP RISC-V CPUCTL 0x{:08x} ({})", cpuctl, if cpuctl & (1 << 7) != 0 { "active" } else { "not active" });
+    println!(
+        "gpu:   GSP RISC-V CPUCTL 0x{:08x} ({})",
+        cpuctl,
+        if cpuctl & (1 << 7) != 0 {
+            "active"
+        } else {
+            "not active"
+        }
+    );
 
     // ---- what GSP-RM does: read its status queue ----
     // Status queue entries (msgSize 4 KiB from entryOff) are GSP_MSG_QUEUE_ELEMENTs:
@@ -312,12 +379,31 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
             shown += 1;
             let text = if func == 0x100C || func == 0x1006 {
                 let body = &q[at + 80..(at + 80 + (len as usize).min(160)).min(q.len())];
-                let t: String = body.iter().take_while(|&&c| c != 0).map(|&c| if (32..127).contains(&c) { c as char } else { '.' }).collect();
+                let t: String = body
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| {
+                        if (32..127).contains(&c) {
+                            c as char
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
                 format!(" \"{}\"", t)
             } else {
                 String::new()
             };
-            println!("gpu:   msg {}: {} (0x{:x}) len {} result 0x{:x} elems {}{}", seen, gsp_event(func), func, len, result, elems, text);
+            println!(
+                "gpu:   msg {}: {} (0x{:x}) len {} result 0x{:x} elems {}{}",
+                seen,
+                gsp_event(func),
+                func,
+                len,
+                result,
+                elems,
+                text
+            );
         }
         rptr = (rptr + elems) % count;
         let q = shm.bytes();
@@ -337,12 +423,16 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     if init_done {
         println!("gpu: GSP-RM finished initialising (GSP_INIT_DONE)");
     } else {
-        println!("gpu: GSP-RM is running but has not finished initialising (stage 2b sends it system info and the registry)");
+        println!(
+            "gpu: GSP-RM is running but has not finished initialising (stage 2b sends it system info and the registry)"
+        );
     }
     println!("gpu: power the laptop off (not restart) before using the NVIDIA GPU again");
     // Keep the DMA memory alive until the report is printed; the kernel
     // stops bus mastering and frees it when gpu exits.
-    drop((fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params));
+    drop((
+        fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params,
+    ));
     Ok(())
 }
 
@@ -361,7 +451,11 @@ fn gsp_event(f: u32) -> String {
         0x1020 => "POST_NOCAT_RECORD",
         _ => "",
     };
-    if name.is_empty() { format!("rpc{}", f) } else { name.into() }
+    if name.is_empty() {
+        format!("rpc{}", f)
+    } else {
+        name.into()
+    }
 }
 
 pub fn run(idx: u32, vram_mib: u32) -> i32 {

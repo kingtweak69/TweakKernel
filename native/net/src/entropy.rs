@@ -43,8 +43,7 @@ fn fill(buf: &mut [u8]) -> Result<(), getrandom::Error> {
     }
     for chunk in buf.chunks_mut(8) {
         let v = unsafe {
-            (if seed { seed64() } else { None })
-                .or_else(|| if rand { rand64() } else { None })
+            (if seed { seed64() } else { None }).or_else(|| if rand { rand64() } else { None })
         };
         let v = v.ok_or(getrandom::Error::FAILED_RDRAND)?;
         chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);

@@ -9,7 +9,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{Ordering, fence};
 use tweak_rt::pci::{self, Dma, Mmio};
 
 use crate::nic::Nic;
@@ -107,12 +107,25 @@ pub struct VirtioNet {
     mac: [u8; 6],
 }
 
-fn caps(dev: u32) -> Result<([Option<(usize, usize, usize)>; 5], u32), String> {
-    let rd = |off: u32| pci::config_read(dev, off).map_err(|e| format!("virtio-net: config read: {:?} (needs TweakKernel 0.20.0)", e));
+/// Per VirtIO structure type (1 common, 2 notify, 3 ISR, 4 device): its
+/// (BAR, offset, length).
+type Caps = [Option<(usize, usize, usize)>; 5];
+
+fn caps(dev: u32) -> Result<(Caps, u32), String> {
+    let rd = |off: u32| {
+        pci::config_read(dev, off).map_err(|e| {
+            format!(
+                "virtio-net: config read: {:?} (needs TweakKernel 0.20.0)",
+                e
+            )
+        })
+    };
     if (rd(0x04)? >> 16) & 0x10 == 0 {
-        return Err("virtio-net: no PCI capability list (a legacy-only device; not supported yet)".into());
+        return Err(
+            "virtio-net: no PCI capability list (a legacy-only device; not supported yet)".into(),
+        );
     }
-    let mut found: [Option<(usize, usize, usize)>; 5] = [None; 5];
+    let mut found: Caps = [None; 5];
     let mut mult = 0;
     let mut p = rd(0x34)? & 0xFC;
     let mut guard = 0;
@@ -148,18 +161,36 @@ impl VirtioNet {
             if bars[bar].is_some() {
                 continue;
             }
-            let end = found.iter().flatten().filter(|r| r.0 == bar).map(|r| r.1 + r.2).max().unwrap_or(0);
+            let end = found
+                .iter()
+                .flatten()
+                .filter(|r| r.0 == bar)
+                .map(|r| r.1 + r.2)
+                .max()
+                .unwrap_or(0);
             let size = ((end + 0xFFF) & !0xFFF) as u64;
-            bars[bar] = Some(Mmio::map(dev, bar as u32, 0, size).map_err(|e| format!("virtio-net: map BAR{}: {:?}", bar, e))?);
+            bars[bar] = Some(
+                Mmio::map(dev, bar as u32, 0, size)
+                    .map_err(|e| format!("virtio-net: map BAR{}: {:?}", bar, e))?,
+            );
         }
         let common = Region { bar: c.0, off: c.1 };
         let cm = |o: usize| (common.bar, common.off + o);
-        let w8 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u8| bars[b].as_ref().unwrap().write8(o, v);
-        let r8 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read8(o);
-        let w16 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u16| bars[b].as_ref().unwrap().write16(o, v);
-        let r16 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read16(o);
-        let w32 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u32| bars[b].as_ref().unwrap().write32(o, v);
-        let r32 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read32(o);
+        let w8 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u8| {
+            bars[b].as_ref().unwrap().write8(o, v)
+        };
+        let r8 =
+            |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read8(o);
+        let w16 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u16| {
+            bars[b].as_ref().unwrap().write16(o, v)
+        };
+        let r16 =
+            |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read16(o);
+        let w32 = |bars: &[Option<Mmio>; 6], (b, o): (usize, usize), v: u32| {
+            bars[b].as_ref().unwrap().write32(o, v)
+        };
+        let r32 =
+            |bars: &[Option<Mmio>; 6], (b, o): (usize, usize)| bars[b].as_ref().unwrap().read32(o);
 
         // Reset, acknowledge, negotiate.
         w8(&bars, cm(C_STATUS), 0);
@@ -197,17 +228,32 @@ impl VirtioNet {
             w16(bars, cm(C_QSIZE), size);
             let qn = size as usize;
             let used_off = (16 * qn + 6 + 2 * qn + 4095) & !4095;
-            let ring = Dma::contiguous(used_off + 6 + 8 * qn).map_err(|e| format!("DMA: {:?}", e))?;
+            let ring =
+                Dma::contiguous(used_off + 6 + 8 * qn).map_err(|e| format!("DMA: {:?}", e))?;
             let bufs = Dma::contiguous(qn * BUF).map_err(|e| format!("DMA: {:?}", e))?;
             let base = ring.phys(0);
             w16(bars, cm(C_QMSIX), 0xFFFF);
-            for (reg, v) in [(C_QDESC, base), (C_QDRIVER, base + 16 * qn as u64), (C_QDEVICE, base + used_off as u64)] {
+            for (reg, v) in [
+                (C_QDESC, base),
+                (C_QDRIVER, base + 16 * qn as u64),
+                (C_QDEVICE, base + used_off as u64),
+            ] {
                 w32(bars, cm(reg), v as u32);
                 w32(bars, cm(reg + 4), (v >> 32) as u32);
             }
             let qoff = r16(bars, cm(C_QNOTIFY)) as usize;
             w16(bars, cm(C_QENABLE), 1);
-            let mut q = Queue { ring, bufs, size, used_off, avail_idx: 0, last_used: 0, notify: 0, inflight: 0, next: 0 };
+            let mut q = Queue {
+                ring,
+                bufs,
+                size,
+                used_off,
+                avail_idx: 0,
+                last_used: 0,
+                notify: 0,
+                inflight: 0,
+                next: 0,
+            };
             q.notify = qoff;
             q.put16(16 * qn, 1); // VRING_AVAIL_F_NO_INTERRUPT
             Ok(q)
@@ -217,7 +263,10 @@ impl VirtioNet {
         rx.notify = n.1 + rx.notify * mult as usize;
         tx.notify = n.1 + tx.notify * mult as usize;
 
-        let device = Region { bar: dv.0, off: dv.1 };
+        let device = Region {
+            bar: dv.0,
+            off: dv.1,
+        };
         let mut mac = [0u8; 6];
         if want & F_MAC != 0 {
             for (i, m) in mac.iter_mut().enumerate() {
@@ -235,14 +284,25 @@ impl VirtioNet {
             rx.offer(i);
         }
         let notify = Region { bar: n.0, off: 0 };
-        let me = VirtioNet { bars, notify, device, status_feature: want & F_STATUS != 0, rx, tx, mac };
+        let me = VirtioNet {
+            bars,
+            notify,
+            device,
+            status_feature: want & F_STATUS != 0,
+            rx,
+            tx,
+            mac,
+        };
         me.kick(0);
         Ok(me)
     }
 
     fn kick(&self, which: u16) {
         let q = if which == 0 { &self.rx } else { &self.tx };
-        self.bars[self.notify.bar].as_ref().unwrap().write16(q.notify, which);
+        self.bars[self.notify.bar]
+            .as_ref()
+            .unwrap()
+            .write16(q.notify, which);
     }
 }
 
@@ -259,7 +319,10 @@ impl Nic for VirtioNet {
         if !self.status_feature {
             return (true, 0);
         }
-        let s = self.bars[self.device.bar].as_ref().unwrap().read16(self.device.off + 6);
+        let s = self.bars[self.device.bar]
+            .as_ref()
+            .unwrap()
+            .read16(self.device.off + 6);
         (s & 1 != 0, 0)
     }
 

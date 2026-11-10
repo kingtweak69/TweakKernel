@@ -20,7 +20,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc
@@ -83,7 +87,13 @@ impl<'a> Fmc<'a> {
         }
         let sh = |i: usize, f: usize| le32(elf, shoff + i * 40 + f).unwrap_or(0);
         for i in 1..shnum {
-            let (ty, flags, off, size, info) = (sh(i, 4), sh(i, 8), sh(i, 16) as usize, sh(i, 20) as usize, sh(i, 28));
+            let (ty, flags, off, size, info) = (
+                sh(i, 4),
+                sh(i, 8),
+                sh(i, 16) as usize,
+                sh(i, 20) as usize,
+                sh(i, 28),
+            );
             let ok_kind = if i == 1 {
                 ty == SHT_STRTAB && flags == SHF_STRINGS
             } else {
@@ -153,7 +163,10 @@ pub struct Section {
 }
 
 impl Elf64Sections {
-    pub fn new(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, file_size: u64) -> Result<Elf64Sections, ElfError> {
+    pub fn new(
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+        file_size: u64,
+    ) -> Result<Elf64Sections, ElfError> {
         let mut h = [0u8; 64];
         if !read(0, &mut h) {
             return Err(ElfError::Read);
@@ -168,13 +181,25 @@ impl Elf64Sections {
         if shentsize < 64 || count == 0 || shstrndx >= count {
             return Err(ElfError::Header);
         }
-        let end = shoff.checked_add(count as u64 * shentsize as u64).ok_or(ElfError::Header)?;
+        let end = shoff
+            .checked_add(count as u64 * shentsize as u64)
+            .ok_or(ElfError::Header)?;
         if end > file_size {
             return Err(ElfError::Header);
         }
-        let mut s = Elf64Sections { count, shoff, shentsize, names_off: 0, names_size: 0 };
+        let mut s = Elf64Sections {
+            count,
+            shoff,
+            shentsize,
+            names_off: 0,
+            names_size: 0,
+        };
         let names = s.header(read, shstrndx)?;
-        if names.offset.checked_add(names.size).is_none_or(|e| e > file_size) {
+        if names
+            .offset
+            .checked_add(names.size)
+            .is_none_or(|e| e > file_size)
+        {
             return Err(ElfError::Header);
         }
         s.names_off = names.offset;
@@ -182,16 +207,27 @@ impl Elf64Sections {
         Ok(s)
     }
 
-    fn header(&self, read: &mut dyn FnMut(u64, &mut [u8]) -> bool, i: u16) -> Result<Section, ElfError> {
+    fn header(
+        &self,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+        i: u16,
+    ) -> Result<Section, ElfError> {
         let mut e = [0u8; 64];
         if !read(self.shoff + i as u64 * self.shentsize as u64, &mut e) {
             return Err(ElfError::Read);
         }
-        Ok(Section { offset: le64(&e, 24).ok_or(ElfError::Header)?, size: le64(&e, 32).ok_or(ElfError::Header)? })
+        Ok(Section {
+            offset: le64(&e, 24).ok_or(ElfError::Header)?,
+            size: le64(&e, 32).ok_or(ElfError::Header)?,
+        })
     }
 
     /// The section called `name`, if any.
-    pub fn find(&self, read: &mut dyn FnMut(u64, &mut [u8]) -> bool, name: &str) -> Result<Option<Section>, ElfError> {
+    pub fn find(
+        &self,
+        read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+        name: &str,
+    ) -> Result<Option<Section>, ElfError> {
         for i in 1..self.count {
             let mut e = [0u8; 64];
             if !read(self.shoff + i as u64 * self.shentsize as u64, &mut e) {
@@ -207,7 +243,10 @@ impl Elf64Sections {
                 continue;
             }
             if &buf[..name.len()] == name.as_bytes() && buf[name.len()] == 0 {
-                return Ok(Some(Section { offset: le64(&e, 24).unwrap_or(0), size: le64(&e, 32).unwrap_or(0) }));
+                return Ok(Some(Section {
+                    offset: le64(&e, 24).unwrap_or(0),
+                    size: le64(&e, 32).unwrap_or(0),
+                }));
             }
         }
         Ok(None)
@@ -221,7 +260,12 @@ mod tests {
     /// A synthetic FMC image laid out like NVIDIA's.
     fn fmc(hash: usize, key: usize, sig: usize, img: usize) -> Vec<u8> {
         let names = b"\0.shstrtab\0hash\0signature\0publickey\0image\0";
-        let name_at = |n: &str| names.windows(n.len() + 1).position(|w| &w[..n.len()] == n.as_bytes() && w[n.len()] == 0).unwrap() as u32;
+        let name_at = |n: &str| {
+            names
+                .windows(n.len() + 1)
+                .position(|w| &w[..n.len()] == n.as_bytes() && w[n.len()] == 0)
+                .unwrap() as u32
+        };
         let mut f = FMC_ELF_HEADER.to_vec();
         let begin = 52 + 6 * 40;
         f.resize(begin, 0);
@@ -230,14 +274,51 @@ mod tests {
         let mut add = |name: &str, bytes: Vec<u8>, ty: u32, flags: u32, data: &mut Vec<u8>| {
             let off = begin + data.len();
             let crc = if ty == SHT_PROGBITS { crc32(&bytes) } else { 0 };
-            secs.push((name_at(name), ty, flags, off as u32, bytes.len() as u32, crc));
+            secs.push((
+                name_at(name),
+                ty,
+                flags,
+                off as u32,
+                bytes.len() as u32,
+                crc,
+            ));
             data.extend(bytes);
         };
-        add(".shstrtab", names.to_vec(), SHT_STRTAB, SHF_STRINGS, &mut data);
-        add("hash", (0..hash).map(|i| i as u8).collect(), SHT_PROGBITS, FMC_SHF_FLAGS, &mut data);
-        add("signature", vec![0x5a; sig], SHT_PROGBITS, FMC_SHF_FLAGS, &mut data);
-        add("publickey", vec![0x33; key], SHT_PROGBITS, FMC_SHF_FLAGS, &mut data);
-        add("image", (0..img).map(|i| (i * 7) as u8).collect(), SHT_PROGBITS, FMC_SHF_FLAGS, &mut data);
+        add(
+            ".shstrtab",
+            names.to_vec(),
+            SHT_STRTAB,
+            SHF_STRINGS,
+            &mut data,
+        );
+        add(
+            "hash",
+            (0..hash).map(|i| i as u8).collect(),
+            SHT_PROGBITS,
+            FMC_SHF_FLAGS,
+            &mut data,
+        );
+        add(
+            "signature",
+            vec![0x5a; sig],
+            SHT_PROGBITS,
+            FMC_SHF_FLAGS,
+            &mut data,
+        );
+        add(
+            "publickey",
+            vec![0x33; key],
+            SHT_PROGBITS,
+            FMC_SHF_FLAGS,
+            &mut data,
+        );
+        add(
+            "image",
+            (0..img).map(|i| (i * 7) as u8).collect(),
+            SHT_PROGBITS,
+            FMC_SHF_FLAGS,
+            &mut data,
+        );
         for (i, (n, ty, fl, off, size, crc)) in secs.iter().enumerate() {
             let at = 52 + (i + 1) * 40;
             f[at..at + 4].copy_from_slice(&n.to_le_bytes());
@@ -260,9 +341,20 @@ mod tests {
     fn synthetic_fmc() {
         let f = fmc(48, 97, 96, 4096);
         let p = Fmc::parse(&f).unwrap();
-        assert_eq!((p.hash.len(), p.public_key.len(), p.signature.len(), p.image.len()), (48, 97, 96, 4096));
+        assert_eq!(
+            (
+                p.hash.len(),
+                p.public_key.len(),
+                p.signature.len(),
+                p.image.len()
+            ),
+            (48, 97, 96, 4096)
+        );
         assert!(p.check_gb20x().is_ok());
-        assert_eq!(Fmc::parse(&fmc(32, 97, 96, 16)).unwrap().check_gb20x(), Err(FmcError::Sizes));
+        assert_eq!(
+            Fmc::parse(&fmc(32, 97, 96, 16)).unwrap().check_gb20x(),
+            Err(FmcError::Sizes)
+        );
         // A changed image byte breaks its CRC; a changed header is refused.
         let mut bad = f.clone();
         let last = bad.len() - 1;
@@ -272,7 +364,10 @@ mod tests {
         bad[48] = 7;
         assert_eq!(Fmc::parse(&bad).unwrap_err(), FmcError::Header);
         assert_eq!(Fmc::parse(&f[..200]).unwrap_err(), FmcError::Header);
-        assert!(matches!(Fmc::parse(&f[..f.len() - 1]).unwrap_err(), FmcError::Section(_)));
+        assert!(matches!(
+            Fmc::parse(&f[..f.len() - 1]).unwrap_err(),
+            FmcError::Section(_)
+        ));
         // Every truncation and single-byte change is either refused or still valid.
         for cut in (0..f.len()).step_by(37) {
             let _ = Fmc::parse(&f[..cut]);
@@ -285,7 +380,9 @@ mod tests {
     }
 
     fn firmware(rel: &str) -> Option<Vec<u8>> {
-        let dir = std::env::var("NVFW_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/firmware/nvidia").into());
+        let dir = std::env::var("NVFW_DIR").unwrap_or_else(|_| {
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/firmware/nvidia").into()
+        });
         std::fs::read(format!("{dir}/{rel}")).ok()
     }
 
@@ -317,7 +414,10 @@ mod tests {
         let s = Elf64Sections::new(&mut read, f.len() as u64).expect("GSP-RM is an ELF64");
         let img = s.find(&mut read, ".fwimage").unwrap().expect(".fwimage");
         assert!(img.size > 1 << 20);
-        let sig = s.find(&mut read, ".fwsignature_gb20x").unwrap().expect("GB20x signature");
+        let sig = s
+            .find(&mut read, ".fwsignature_gb20x")
+            .unwrap()
+            .expect("GB20x signature");
         assert!(sig.size > 0);
         assert!(s.find(&mut read, ".no-such-section").unwrap().is_none());
     }

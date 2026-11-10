@@ -31,7 +31,9 @@ jobs:
         working-directory: native
         run: |
           cargo fmt --check
-          cargo clippy --release --locked -- -D warnings
+          cargo clippy --release --locked --workspace --exclude net -- -D warnings
+          # net as the Makefile builds it (NATIVE_RING_CFG): ring needs cfg to say SSE2.
+          cargo clippy --release --locked -p net --config 'target.x86_64-unknown-none.rustflags=["-A","explicit_builtin_cfgs_in_flags","--cfg","target_feature=\"sse\"","--cfg","target_feature=\"sse2\""]' -- -D warnings
 
       - name: Build kernel, native userland and disk images
         run: make -j"$(nproc)"

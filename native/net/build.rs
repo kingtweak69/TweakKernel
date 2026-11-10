@@ -30,7 +30,10 @@ fn ring_version() -> String {
     while let Some(l) = lines.next() {
         if l == "name = \"ring\"" {
             let v = lines.next().unwrap();
-            return v.trim_start_matches("version = \"").trim_end_matches('"').to_string();
+            return v
+                .trim_start_matches("version = \"")
+                .trim_end_matches('"')
+                .to_string();
         }
     }
     panic!("ring is not in Cargo.lock");
@@ -62,7 +65,8 @@ fn main() {
     }
     let src = ring_src();
     let mut b = cc::Build::new();
-    b.include(src.join("include")).include(src.join("pregenerated"));
+    b.include(src.join("include"))
+        .include(src.join("pregenerated"));
     for f in ASM {
         b.file(src.join(f));
     }

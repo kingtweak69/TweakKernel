@@ -32,15 +32,18 @@ mod tls;
 mod virtio;
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use alloc::format;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{dhcpv4, dns, tcp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{
+    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address,
+    Ipv4Cidr,
+};
 use tweak_rt::{fs, println, time};
 
 fn now() -> Instant {
@@ -121,7 +124,13 @@ impl Net {
         let mac = n.mac();
         println!(
             "net: {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            n.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            n.name(),
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5]
         );
         let end = time::ticks() + 600;
         let mut link = n.link();
@@ -137,12 +146,21 @@ impl Net {
         } else {
             println!("net: link up");
         }
-        let mut phy = Phy { nic: n, rx: vec![0u8; 2048] };
+        let mut phy = Phy {
+            nic: n,
+            rx: vec![0u8; 2048],
+        };
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let iface = Interface::new(config, &mut phy, now());
         let mut sockets = SocketSet::new(Vec::new());
         if let Some(st) = st {
-            let mut net = Net { phy, iface, sockets, dns_servers: st.dns.clone(), gateway: st.gw };
+            let mut net = Net {
+                phy,
+                iface,
+                sockets,
+                dns_servers: st.dns.clone(),
+                gateway: st.gw,
+            };
             let addr = st.ip;
             net.iface.update_ip_addrs(|a| {
                 a.clear();
@@ -158,12 +176,26 @@ impl Net {
                 "net: static address {} gateway {} dns {}",
                 addr,
                 st.gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
-                if st.dns.is_empty() { String::from("none") } else { st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(" ") }
+                if st.dns.is_empty() {
+                    String::from("none")
+                } else {
+                    st.dns
+                        .iter()
+                        .map(|d| format!("{}", d))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
             );
             return Ok(net);
         }
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        let mut net = Net { phy, iface, sockets, dns_servers: Vec::new(), gateway: None };
+        let mut net = Net {
+            phy,
+            iface,
+            sockets,
+            dns_servers: Vec::new(),
+            gateway: None,
+        };
         let end = time::ticks() + 2000;
         loop {
             net.poll();
@@ -182,14 +214,23 @@ impl Net {
                     "net: DHCP address {} gateway {} dns {}",
                     addr,
                     gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
-                    if dns.is_empty() { String::from("none") } else { dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(" ") }
+                    if dns.is_empty() {
+                        String::from("none")
+                    } else {
+                        dns.iter()
+                            .map(|d| format!("{}", d))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
                 );
                 net.dns_servers = dns;
                 net.gateway = gw;
                 return Ok(net);
             }
             if time::ticks() >= end {
-                return Err("no DHCP answer in 20 s (is the other side sharing its connection?)".into());
+                return Err(
+                    "no DHCP answer in 20 s (is the other side sharing its connection?)".into(),
+                );
             }
             time::sleep_ticks(1);
         }
@@ -202,11 +243,19 @@ impl Net {
         if self.dns_servers.is_empty() {
             return Err("no DNS server from DHCP".into());
         }
-        let servers: Vec<IpAddress> = self.dns_servers.iter().map(|&a| IpAddress::Ipv4(a)).collect();
+        let servers: Vec<IpAddress> = self
+            .dns_servers
+            .iter()
+            .map(|&a| IpAddress::Ipv4(a))
+            .collect();
         let dns = self.sockets.add(dns::Socket::new(&servers, vec![None]));
         let q = {
-            let (s, cx) = (self.sockets.get_mut::<dns::Socket>(dns), self.iface.context());
-            s.start_query(cx, host, DnsQueryType::A).map_err(|e| format!("DNS: {:?}", e))?
+            let (s, cx) = (
+                self.sockets.get_mut::<dns::Socket>(dns),
+                self.iface.context(),
+            );
+            s.start_query(cx, host, DnsQueryType::A)
+                .map_err(|e| format!("DNS: {:?}", e))?
         };
         let end = time::ticks() + 1000;
         loop {
@@ -232,14 +281,18 @@ impl Net {
 
     /// A TCP connection (up to 15 s to connect).
     fn connect(&mut self, addr: Ipv4Address, port: u16) -> Result<Tcp<'_>, String> {
-        let sock = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 256 * 1024]), tcp::SocketBuffer::new(vec![0; 64 * 1024]));
+        let sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+            tcp::SocketBuffer::new(vec![0; 64 * 1024]),
+        );
         let h = self.sockets.add(sock);
         let mut r = [0u8; 2];
         let _ = getrandom::getrandom(&mut r);
         let local = 49152 + (u16::from_le_bytes(r) ^ time::ticks() as u16) % 16384;
         {
             let (s, cx) = (self.sockets.get_mut::<tcp::Socket>(h), self.iface.context());
-            s.connect(cx, IpEndpoint::new(IpAddress::Ipv4(addr), port), local).map_err(|e| format!("connect: {:?}", e))?;
+            s.connect(cx, IpEndpoint::new(IpAddress::Ipv4(addr), port), local)
+                .map_err(|e| format!("connect: {:?}", e))?;
         }
         let t = Tcp { net: self, h };
         let end = time::ticks() + 1500;
@@ -283,7 +336,11 @@ impl Stream for Tcp<'_> {
             if !s.may_send() {
                 return Err("the connection closed while sending".into());
             }
-            let n = if s.can_send() { s.send_slice(data).map_err(|e| format!("send: {:?}", e))? } else { 0 };
+            let n = if s.can_send() {
+                s.send_slice(data).map_err(|e| format!("send: {:?}", e))?
+            } else {
+                0
+            };
             data = &data[n..];
             if n > 0 {
                 idle_end = time::ticks() + IDLE_TICKS;
@@ -338,8 +395,13 @@ impl Drop for Tcp<'_> {
 /// Where a download's body goes.
 enum Sink {
     /// The screen: the first lines of a text body.
-    Screen { shown: Vec<u8> },
-    File { file: fs::File, path: String },
+    Screen {
+        shown: Vec<u8>,
+    },
+    File {
+        file: fs::File,
+        path: String,
+    },
 }
 
 impl Sink {
@@ -351,7 +413,8 @@ impl Sink {
                 Ok(())
             }
             Sink::File { file, path } => {
-                file.append(data).map_err(|e| format!("{}: {}", path, e.as_str()))?;
+                file.append(data)
+                    .map_err(|e| format!("{}: {}", path, e.as_str()))?;
                 let mib = 1 << 20;
                 if total / mib != (total - data.len() as u64) / mib {
                     println!("net: {} MiB", total / mib);
@@ -364,7 +427,11 @@ impl Sink {
 
 /// One request on a stream: returns the response head; the body goes to
 /// `sink` unless it is a redirect.
-fn exchange(stream: &mut dyn Stream, url: &http::Url, sink: &mut Sink) -> Result<(http::Head, u64), String> {
+fn exchange(
+    stream: &mut dyn Stream,
+    url: &http::Url,
+    sink: &mut Sink,
+) -> Result<(http::Head, u64), String> {
     stream.send_all(&url.request())?;
     let mut resp = http::Response::new();
     let mut buf = vec![0u8; 16384];
@@ -389,22 +456,38 @@ fn exchange(stream: &mut dyn Stream, url: &http::Url, sink: &mut Sink) -> Result
             }
         } else {
             let before = resp.body_bytes;
-            resp.feed(&buf[..n], &mut |b| if keep { sink.write(b, before + b.len() as u64) } else { Ok(()) })?;
+            resp.feed(&buf[..n], &mut |b| {
+                if keep {
+                    sink.write(b, before + b.len() as u64)
+                } else {
+                    Ok(())
+                }
+            })?;
         }
         if resp.complete() {
             break;
         }
     }
     let complete = resp.complete();
-    let head = resp.head.take().ok_or("the server closed the connection without a response")?;
+    let head = resp
+        .head
+        .take()
+        .ok_or("the server closed the connection without a response")?;
     let got = resp.body_bytes;
-    if let Some(len) = head.content_length {
-        if got < len && keep {
-            return Err(format!("the connection closed after {} of {} bytes", got, len));
-        }
+    if let Some(len) = head.content_length
+        && got < len
+        && keep
+    {
+        return Err(format!(
+            "the connection closed after {} of {} bytes",
+            got, len
+        ));
     }
     if head.chunked && !complete && keep {
-        return Err(format!("the connection closed after {} bytes, before the last chunk", got));
+        return Err(format!(
+            "the connection closed after {} bytes, before the last chunk",
+            got
+        ));
     }
     Ok((head, got))
 }
@@ -423,7 +506,10 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
     let mut sink = match &opts.out {
         Some(path) => {
             let file = fs::File::create(path).map_err(|e| format!("{}: {}", path, e.as_str()))?;
-            Sink::File { file, path: path.clone() }
+            Sink::File {
+                file,
+                path: path.clone(),
+            }
         }
         None => Sink::Screen { shown: Vec::new() },
     };
@@ -431,18 +517,30 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
     for _ in 0..6 {
         let addr = net.resolve(&url.host)?;
         let tcp = net.connect(addr, url.port)?;
-        println!("net: connected to {}:{}{}", addr, url.port, if url.https { " (TLS)" } else { "" });
+        println!(
+            "net: connected to {}:{}{}",
+            addr,
+            url.port,
+            if url.https { " (TLS)" } else { "" }
+        );
         let (head, bytes) = if url.https {
             if tls_config.is_none() {
                 let ca = match &opts.ca {
-                    Some(p) => Some(fs::File::open(p).and_then(|f| f.read_all()).map_err(|e| format!("{}: {}", p, e.as_str()))?),
+                    Some(p) => Some(
+                        fs::File::open(p)
+                            .and_then(|f| f.read_all())
+                            .map_err(|e| format!("{}: {}", p, e.as_str()))?,
+                    ),
                     None => None,
                 };
                 tls_config = Some(tls::config(ca.as_deref())?);
             }
             let config = tls_config.clone().unwrap();
             let mut t = tls::Tls::connect(config, &url.host, tcp)?;
-            println!("net: TLS handshake done, certificate valid for {}", url.host);
+            println!(
+                "net: TLS handshake done, certificate valid for {}",
+                url.host
+            );
             exchange(&mut t, &url, &mut sink)?
         } else {
             let mut tcp = tcp;
@@ -451,7 +549,13 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
         if is_redirect(&head) {
             let loc = head.location.as_deref().unwrap_or("");
             url = url.join(loc)?;
-            println!("net: redirected to {}://{}:{}{}", if url.https { "https" } else { "http" }, url.host, url.port, url.path);
+            println!(
+                "net: redirected to {}://{}:{}{}",
+                if url.https { "https" } else { "http" },
+                url.host,
+                url.port,
+                url.path
+            );
             continue;
         }
         match &sink {
@@ -464,7 +568,11 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
             }
             Sink::File { path, .. } => println!("net: saved {} bytes to {}", bytes, path),
         }
-        return if head.status < 400 { Ok(()) } else { Err(format!("the server answered {}", head.status)) };
+        return if head.status < 400 {
+            Ok(())
+        } else {
+            Err(format!("the server answered {}", head.status))
+        };
     }
     Err("too many redirects".into())
 }
@@ -480,7 +588,13 @@ struct Static {
 const NET_CONF: &str = "/TweakOS/Config/net.conf";
 
 fn parse_dns(v: &str) -> Result<Vec<Ipv4Address>, String> {
-    v.split(',').map(|d| d.trim().parse().map_err(|_| format!("not an IPv4 address: {}", d))).collect()
+    v.split(',')
+        .map(|d| {
+            d.trim()
+                .parse()
+                .map_err(|_| format!("not an IPv4 address: {}", d))
+        })
+        .collect()
 }
 
 /// The saved settings: `ip=`, `gw=` and `dns=` lines.
@@ -490,11 +604,23 @@ fn load_conf() -> Result<Option<Static>, String> {
     };
     let (mut ip, mut gw, mut dns) = (None, None, Vec::new());
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let v = v.trim();
         match k.trim() {
-            "ip" => ip = Some(v.parse::<Ipv4Cidr>().map_err(|_| format!("{}: bad ip= {}", NET_CONF, v))?),
-            "gw" => gw = Some(v.parse::<Ipv4Address>().map_err(|_| format!("{}: bad gw= {}", NET_CONF, v))?),
+            "ip" => {
+                ip = Some(
+                    v.parse::<Ipv4Cidr>()
+                        .map_err(|_| format!("{}: bad ip= {}", NET_CONF, v))?,
+                )
+            }
+            "gw" => {
+                gw = Some(
+                    v.parse::<Ipv4Address>()
+                        .map_err(|_| format!("{}: bad gw= {}", NET_CONF, v))?,
+                )
+            }
             "dns" => dns = parse_dns(v).map_err(|e| format!("{}: {}", NET_CONF, e))?,
             _ => {}
         }
@@ -508,16 +634,27 @@ fn save_conf(st: &Static) -> Result<(), String> {
         text.push_str(&format!("gw={}\n", g));
     }
     if !st.dns.is_empty() {
-        text.push_str(&format!("dns={}\n", st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(",")));
+        text.push_str(&format!(
+            "dns={}\n",
+            st.dns
+                .iter()
+                .map(|d| format!("{}", d))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
     let mut f = fs::File::create(NET_CONF).map_err(|e| format!("{}: {}", NET_CONF, e.as_str()))?;
-    f.append(text.as_bytes()).map_err(|e| format!("{}: {}", NET_CONF, e.as_str()))
+    f.append(text.as_bytes())
+        .map_err(|e| format!("{}: {}", NET_CONF, e.as_str()))
 }
 
 fn main() -> i32 {
     let args: Vec<&str> = tweak_rt::start::args().collect();
     let mut pos: Vec<&str> = Vec::new();
-    let mut opts = GetOptions { out: None, ca: None };
+    let mut opts = GetOptions {
+        out: None,
+        ca: None,
+    };
     let mut dns: Option<Vec<Ipv4Address>> = None;
     let mut ip: Option<Ipv4Cidr> = None;
     let mut gw: Option<Ipv4Address> = None;
@@ -538,7 +675,9 @@ fn main() -> i32 {
                     "--ip" => match v.parse::<Ipv4Cidr>() {
                         Ok(a) => ip = Some(a),
                         Err(_) => {
-                            println!("net: --ip needs an address with its prefix length, like 203.0.113.5/24");
+                            println!(
+                                "net: --ip needs an address with its prefix length, like 203.0.113.5/24"
+                            );
                             return 2;
                         }
                     },
@@ -575,14 +714,32 @@ fn main() -> i32 {
                 Err(e) => Err(format!("{}: {}", NET_CONF, e.as_str())),
             },
             (None, Some(ip)) => {
-                let st = Static { ip, gw, dns: dns.clone().unwrap_or_default() };
-                save_conf(&st).map(|_| println!("net: saved to {}: address {} gateway {}", NET_CONF, st.ip,
-                    st.gw.map(|g| format!("{}", g)).unwrap_or("none".into())))
+                let st = Static {
+                    ip,
+                    gw,
+                    dns: dns.clone().unwrap_or_default(),
+                };
+                save_conf(&st).map(|_| {
+                    println!(
+                        "net: saved to {}: address {} gateway {}",
+                        NET_CONF,
+                        st.ip,
+                        st.gw.map(|g| format!("{}", g)).unwrap_or("none".into())
+                    )
+                })
             }
             (None, None) => match load_conf() {
                 Ok(Some(st)) => {
-                    println!("net: static address {} gateway {} dns {}", st.ip, st.gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
-                        st.dns.iter().map(|d| format!("{}", d)).collect::<Vec<_>>().join(" "));
+                    println!(
+                        "net: static address {} gateway {} dns {}",
+                        st.ip,
+                        st.gw.map(|g| format!("{}", g)).unwrap_or("none".into()),
+                        st.dns
+                            .iter()
+                            .map(|d| format!("{}", d))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
                     Ok(())
                 }
                 Ok(None) => {
@@ -602,7 +759,11 @@ fn main() -> i32 {
         };
     }
     let st = match ip {
-        Some(ip) => Some(Static { ip, gw, dns: Vec::new() }),
+        Some(ip) => Some(Static {
+            ip,
+            gw,
+            dns: Vec::new(),
+        }),
         None => match load_conf() {
             Ok(s) => s,
             Err(e) => {

@@ -33,7 +33,10 @@ fn align(v: u64, a: u64) -> u64 {
 /// GSP-RM's heap in the WPR (tu102_gsp_wpr_heap_size).
 pub fn wpr_heap_size(fb_bytes: u64) -> u64 {
     let gb = fb_bytes.div_ceil(1 << 30);
-    let h = OS_CARVEOUT_SIZE + BASE_RM_SIZE + align((96 << 10) * gb, 1 << 20) + align((48 << 10) * 2048, 1 << 20);
+    let h = OS_CARVEOUT_SIZE
+        + BASE_RM_SIZE
+        + align((96 << 10) * gb, 1 << 20)
+        + align((48 << 10) * 2048, 1 << 20);
     h.max(HEAP_SIZE_MIN)
 }
 
@@ -122,7 +125,13 @@ const NVDM_VENDOR_PCI_NV: u32 = 0x7e | (0x10de << 8);
 
 /// The MCTP/NVDM COT message the FSP boots GSP-FMC from
 /// (gh100_fsp_boot_gsp_fmc).
-pub fn cot_message(fmc_image_addr: u64, fmc_params_addr: u64, hash: &[u8], key: &[u8], sig: &[u8]) -> [u8; COT_MESSAGE_SIZE] {
+pub fn cot_message(
+    fmc_image_addr: u64,
+    fmc_params_addr: u64,
+    hash: &[u8],
+    key: &[u8],
+    sig: &[u8],
+) -> [u8; COT_MESSAGE_SIZE] {
     let mut b = [0u8; COT_MESSAGE_SIZE];
     put32(&mut b, 0, MCTP_SOM_EOM);
     put32(&mut b, 4, NVDM_VENDOR_PCI_NV | (NVDM_TYPE_COT << 24));
@@ -175,7 +184,10 @@ pub fn fsp_reply(b: &[u8]) -> FspReply {
 /// Radix3 page tables over `pages` (the GSP-RM image's physical pages):
 /// level 0 points at level 1, level 1 at the level-2 pages, level 2 at the
 /// image pages. Returns (level 1, level 2) contents; level 0 is one entry.
-pub fn radix3(pages: &[u64], lvl2_pages: &[u64]) -> Option<([u64; PAGE / 8], alloc::vec::Vec<u64>)> {
+pub fn radix3(
+    pages: &[u64],
+    lvl2_pages: &[u64],
+) -> Option<([u64; PAGE / 8], alloc::vec::Vec<u64>)> {
     let need = (pages.len() * 8).div_ceil(PAGE);
     if lvl2_pages.len() < need || need > PAGE / 8 {
         return None;
@@ -189,7 +201,9 @@ pub fn radix3(pages: &[u64], lvl2_pages: &[u64]) -> Option<([u64; PAGE / 8], all
 
 /// "LOGINIT" etc. as libos's 8-byte id (r535_gsp_libos_id8).
 pub fn libos_id8(name: &str) -> u64 {
-    name.bytes().take(8).fold(0u64, |id, c| (id << 8) | c as u64)
+    name.bytes()
+        .take(8)
+        .fold(0u64, |id, c| (id << 8) | c as u64)
 }
 
 pub const LIBOS_ARG_SIZE: usize = 32;
@@ -287,7 +301,10 @@ mod tests {
         assert_eq!(q(128), 170 << 20);
         assert_eq!(q(160), 0x100000);
         assert_eq!(q(192), 0x20000);
-        assert_eq!(u32::from_le_bytes(m[244..248].try_into().unwrap()), 0x1820000);
+        assert_eq!(
+            u32::from_le_bytes(m[244..248].try_into().unwrap()),
+            0x1820000
+        );
         assert_eq!(q(248), 0); // unverified
     }
 
@@ -301,16 +318,23 @@ mod tests {
         assert_eq!(&m[0..8], &[0, 0, 0, 0xC0, 0x7e, 0xde, 0x10, 0x14]);
         assert_eq!(u16::from_le_bytes([m[8], m[9]]), 2);
         assert_eq!(u16::from_le_bytes([m[10], m[11]]), 860);
-        assert_eq!(u64::from_le_bytes(m[12..20].try_into().unwrap()), 0x5000_0000);
+        assert_eq!(
+            u64::from_le_bytes(m[12..20].try_into().unwrap()),
+            0x5000_0000
+        );
         assert_eq!(u64::from_le_bytes(m[32..40].try_into().unwrap()), 0x1C00000);
         assert_eq!(u32::from_le_bytes(m[40..44].try_into().unwrap()), 0x100000);
         assert!(m[44..92].iter().all(|&b| b == 0x11));
         assert!(m[92..189].iter().all(|&b| b == 0x22) && m[189] == 0);
         assert!(m[476..572].iter().all(|&b| b == 0x33) && m[572] == 0);
-        assert_eq!(u64::from_le_bytes(m[860..868].try_into().unwrap()), 0x6000_0000);
+        assert_eq!(
+            u64::from_le_bytes(m[860..868].try_into().unwrap()),
+            0x6000_0000
+        );
         let mut r = [0u8; 20];
         r[0..4].copy_from_slice(&MCTP_SOM_EOM.to_le_bytes());
-        r[4..8].copy_from_slice(&(NVDM_VENDOR_PCI_NV | (NVDM_TYPE_FSP_RESPONSE << 24)).to_le_bytes());
+        r[4..8]
+            .copy_from_slice(&(NVDM_VENDOR_PCI_NV | (NVDM_TYPE_FSP_RESPONSE << 24)).to_le_bytes());
         r[12..16].copy_from_slice(&NVDM_TYPE_COT.to_le_bytes());
         assert_eq!(fsp_reply(&r), FspReply::Ok);
         r[16] = 5;
@@ -323,14 +347,23 @@ mod tests {
         let p = fmc_params(0xAAAA_0000, 0xBBBB_0000);
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 256);
-        assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()), 0xAAAA_0000);
+        assert_eq!(
+            u64::from_le_bytes(p[16..24].try_into().unwrap()),
+            0xAAAA_0000
+        );
         // Offsets from gcc on nouveau's r570 definitions (offsetof):
         // bootGspRmParams 8 (gspRmDescOffset +8, bIsGspRmBoot +28, size 32),
         // gspRmParams 40 (bootArgsOffset +8), gspSpdmParams 56, size 80.
         // (0.18.1 put gspRmParams at 48: GSP-FMC answered 0x1c.)
         assert_eq!(FMC_PARAMS_SIZE, 80);
-        assert_eq!((p[36], u32::from_le_bytes(p[40..44].try_into().unwrap())), (1, 2));
-        assert_eq!(u64::from_le_bytes(p[48..56].try_into().unwrap()), 0xBBBB_0000);
+        assert_eq!(
+            (p[36], u32::from_le_bytes(p[40..44].try_into().unwrap())),
+            (1, 2)
+        );
+        assert_eq!(
+            u64::from_le_bytes(p[48..56].try_into().unwrap()),
+            0xBBBB_0000
+        );
         assert!(p[56..].iter().all(|&b| b == 0));
         let pages: Vec<u64> = (0..15_000u64).map(|i| 0x1_0000_0000 + i * 4096).collect();
         let l2: Vec<u64> = (0..30u64).map(|i| 0x9000_0000 + i * 4096).collect();
@@ -345,10 +378,22 @@ mod tests {
         assert_eq!((a[24], a[25]), (1, 1));
         let mut shm = vec![0u8; SHM_SIZE];
         shared_init(&mut shm, 0x4000_0000);
-        assert_eq!(u64::from_le_bytes(shm[128 * 8..129 * 8].try_into().unwrap()), 0x4000_0000 + 128 * 4096);
-        assert_eq!(u32::from_le_bytes(shm[4096 + 12..4096 + 16].try_into().unwrap()), 63);
+        assert_eq!(
+            u64::from_le_bytes(shm[128 * 8..129 * 8].try_into().unwrap()),
+            0x4000_0000 + 128 * 4096
+        );
+        assert_eq!(
+            u32::from_le_bytes(shm[4096 + 12..4096 + 16].try_into().unwrap()),
+            63
+        );
         let r = rm_args(0x4000_0000);
-        assert_eq!((u32::from_le_bytes(r[8..12].try_into().unwrap()), r[48]), (129, 1));
-        assert_eq!(u64::from_le_bytes(r[24..32].try_into().unwrap()), 4096 + 0x40000);
+        assert_eq!(
+            (u32::from_le_bytes(r[8..12].try_into().unwrap()), r[48]),
+            (129, 1)
+        );
+        assert_eq!(
+            u64::from_le_bytes(r[24..32].try_into().unwrap()),
+            4096 + 0x40000
+        );
     }
 }
