@@ -771,7 +771,8 @@ fi
 # no UEFI), the stick image as a virtio-scsi disk, a virtio-net card. The
 # BIOS loader in the image's protective MBR and BIOS boot partition starts
 # the same kernel; the session writes to TweakFS through virtio-scsi and
-# fetches a page over virtio-net.
+# fetches a page over virtio-net. The disk is throttled (40 operations a
+# second) so typing overlaps disk waits, as on a slow host.
 LOG10="$BUILD/serial-vps.log"
 VPSIMG="$BUILD/run-vps.img"
 cp "$BUILD/tweakos-usb.img" "$VPSIMG"
@@ -785,7 +786,7 @@ rm -f "$MON"
 set +e
 timeout "$TIMEOUT" "$QEMU_BIN" \
     -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand -no-reboot -no-shutdown -display none -vga std \
-    -drive id=disk,if=none,format=raw,file="$VPSIMG" \
+    -drive id=disk,if=none,format=raw,file="$VPSIMG",throttling.iops-total=40 \
     -device virtio-scsi-pci,id=scsi0 -device scsi-hd,bus=scsi0.0,drive=disk,bootindex=0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
     -serial file:"$LOG10" -monitor unix:"$MON",server,nowait &

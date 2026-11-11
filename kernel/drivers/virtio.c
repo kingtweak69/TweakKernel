@@ -4,6 +4,7 @@
 #include "tweak/arch.h"
 #include "tweak/blk.h"
 #include "tweak/console.h"
+#include "tweak/input.h"
 #include "tweak/layout.h"
 #include "tweak/pmm.h"
 #include "tweak/string.h"
@@ -365,6 +366,9 @@ static int run(Vdisk *d, u16 qindex, const Seg *seg, u32 n) {
             u32 id = elem[0];
             q->last_used++;
             return id == 0 ? 0 : -1;
+        }
+        if ((spin & 4095) == 4095) {
+            input_poll_in_wait(); /* keep keyboards drained (interrupts are off) */
         }
         __asm__ volatile("pause");
     }
