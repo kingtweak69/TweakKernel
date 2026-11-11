@@ -12,7 +12,7 @@ Contabo, Hetzner and most VPS sellers:
 | an NVMe or USB disk | the existing drivers |
 | a virtio-net card (modern VirtIO 1.0) | `net`'s VirtIO driver |
 | an e1000 or RTL8168 card | `net`'s existing drivers |
-| a VGA console over VNC | the VESA framebuffer and the PS/2 keyboard |
+| a VGA console over VNC | the VESA framebuffer, the PS/2 keyboard and the PS/2 mouse |
 
 The same image still boots laptops by UEFI. The BIOS parts are extra: code
 in the GPT's protective MBR, and a 4 MiB "BIOS boot" partition after the
