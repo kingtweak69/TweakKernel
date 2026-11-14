@@ -159,3 +159,19 @@ The queue code is `nvfw::rpc`, host-tested:
 - the payload offsets, checked against gcc's layout of nouveau's r570
   structures;
 - sequencer decoding.
+
+## Stage 2b result on the laptop (0.20.0)
+
+GSP-RM finished initialising: `GSP_INIT_DONE`, result 0, as message 19 of
+19 in the status queue. The others were all events, no errors:
+- `GSP_LOCKDOWN_NOTICE` ×14 (one-byte payloads);
+- `LIBOS_PRINT` ×2;
+- `POST_NOCAT_RECORD` ×2 (1212 bytes each).
+
+There were no `RUN_CPU_SEQUENCER` requests. Neither RPC sent a reply
+message, as nouveau's NOSEQ/NOWAIT policies expect. The logs grew to
+LOGINIT 535, LOGINTR 2 and LOGRM 246, and mailbox0 stayed 0.
+
+Next (stage 3): `GET_GSP_STATIC_INFO` (the GPU's static configuration:
+name, VRAM regions, engines), then an RM client, device and subdevice, as
+nouveau's `r535_gsp_oneinit` and `nvkm_gsp_client_device_ctor` set them up.
