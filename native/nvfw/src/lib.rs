@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod boot;
+pub mod rpc;
 
 /// CRC-32 (IEEE 802.3), as `sh_info` holds it.
 pub fn crc32(data: &[u8]) -> u32 {

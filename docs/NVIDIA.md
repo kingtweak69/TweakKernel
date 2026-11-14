@@ -115,11 +115,47 @@ The same laptop's network controllers (`log net`):
   RUN_CPU_SEQUENCER, 0x100c LIBOS_PRINT, ...), then advances the read
   pointer.
 
-## Stage 2b: GSP-RM init (next)
+## Stage 2b: GSP-RM init (`gpu nvidia boot`, 0.20.0)
 
-Before boot, nouveau queues two RPCs in the command queue:
-`SET_SYSTEM_INFO` (`r570_gsp_set_system_info`) and `SET_REGISTRY`. After
-the unlock it polls the status queue for the `GSP_INIT_DONE` event
-(`r535_gsp_rpc_poll`). Stage 2b adds the queue element and RPC header
-formats (`rm/r535/rpc.c`), those two RPCs, and the wait for
-`GSP_INIT_DONE`.
+GSP-RM reads two RPCs before anything else. nouveau queues them before
+the boot, and so does `gpu nvidia boot` now:
+- `GSP_SET_SYSTEM_INFO` (function 72, `r570_gsp_set_system_info`): the
+  928-byte `GspSystemInfo`. It holds:
+  - the BAR0, BAR1 and BAR2 (PCI BAR 3) addresses;
+  - bus/device/function, the PCI IDs and revision;
+  - `maxUserVa` (Linux's x86-64 TASK_SIZE);
+  - the PCI config mirror (`NV_EP_PCFGM`, 0x92000, 4 KiB on GB20x).
+
+  There is no ACPI data (`bValid` 0), and `bIsPrimary` is 0 because the
+  screen is on the integrated GPU.
+- `SET_REGISTRY` (function 73): nouveau's three keys, `RMSecBusResetEnable`,
+  `RMForcePcieConfigSave` and `RMDevidCheckIgnore`, all 1, as a
+  `PACKED_REGISTRY_TABLE`.
+
+How a message goes on the queue (`r535_gsp_cmdq_push`):
+- the element header (48 bytes) carries the checksum, the sequence number
+  and the element count;
+- then the RPC header (32 bytes): version 0x03000000, signature "CPRV",
+  length, function, result 0xffffffff;
+- the whole thing is padded to 4 KiB entries;
+- the checksum is the folded XOR of the element's 64-bit words.
+
+The write pointer moves, and after the unlock the doorbell (GSP falcon
+register 0xc00) rings.
+
+Then the status queue is read until `GSP_INIT_DONE`, for up to 30 s
+(`r535_gsp_rpc_poll`):
+- `RUN_CPU_SEQUENCER`: its register writes, read-modify-writes, polls,
+  delays and reads run as nouveau runs them. The falcon core commands are
+  for the Turing-to-Ada boot flow and stop the run if they appear.
+- `OS_ERROR_LOG`: printed with its text.
+- Replies to our two RPCs: printed with their result.
+
+The queue code is `nvfw::rpc`, host-tested:
+- element layout and checksum;
+- pushes that wrap round the end and respect GSP-RM's read pointer;
+- multi-entry messages read across the end;
+- corrupt lengths refused;
+- the payload offsets, checked against gcc's layout of nouveau's r570
+  structures;
+- sequencer decoding.

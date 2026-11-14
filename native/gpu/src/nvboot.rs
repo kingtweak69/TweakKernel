@@ -12,16 +12,20 @@
 //!   message queues share one buffer.
 //!
 //! Then it sends the COT message through the FSP's EMEM queue, waits for
-//! the FSP's reply and for the GSP's registers to unlock, and watches what
-//! GSP-RM does: its init log filling up, its status queue, its mailbox.
-//! The RPCs nouveau queues before boot (system info, registry) are not sent
-//! yet, so GSP-RM is not expected to finish initialising; this stage proves
-//! the boot chain.
+//! the FSP's reply and for the GSP's registers to unlock.
+//!
+//! Stage 2b: before the boot, the two RPCs nouveau queues go on the command
+//! queue (GSP_SET_SYSTEM_INFO and SET_REGISTRY, r570_gsp_set_system_info
+//! and r535_gsp_rpc_set_registry). After the unlock the GSP's doorbell
+//! rings and the status queue is read until GSP-RM reports GSP_INIT_DONE,
+//! running the register commands it asks for (RUN_CPU_SEQUENCER) and
+//! printing its error logs and replies on the way (r535_gsp_rpc_poll).
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use nvfw::boot as nb;
+use nvfw::rpc;
 use tweak_rt::pci::{self, Dma, Mmio};
 use tweak_rt::{fs, println, time};
 
@@ -38,6 +42,9 @@ const GSP_MAILBOX1: u64 = 0x110044;
 const GSP_APP_VERSION: u64 = 0x110080;
 const GSP_HWCFG2: u64 = 0x1100F4;
 const GSP_RISCV_CPUCTL: u64 = 0x111388;
+/// The GSP falcon's register 0xc00: GSP-RM's command queue doorbell
+/// (r535_gsp_cmdq_push).
+const GSP_DOORBELL: u64 = 0x110C00;
 
 struct Regs {
     dev: u32,
@@ -99,7 +106,7 @@ fn locked(v: u32) -> bool {
     v & 0xFFFF_FF00 == 0xBADF_4100
 }
 
-pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
+pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
     let mut r = Regs {
         dev: idx,
         pages: Vec::new(),
@@ -240,6 +247,42 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     let a = nb::libos_arg("RMARGS", rmargs.phys(0), 4096);
     libos.bytes()[96..128].copy_from_slice(&a);
 
+    // ---- stage 2b: the RPCs GSP-RM reads first ----
+    let info = rpc::SystemInfo {
+        bar0: dev.bar_base[0],
+        bar1: dev.bar_base[1],
+        bar2: dev.bar_base[3],
+        bus: dev.bus,
+        dev: dev.dev,
+        func: dev.func,
+        vendor: dev.vendor,
+        device: dev.device,
+        subsystem_vendor: dev.subsystem_vendor,
+        subsystem_device: dev.subsystem_device,
+        revision: dev.revision,
+    };
+    rpc::cmdq_push(
+        shm.bytes(),
+        0,
+        rpc::FN_GSP_SET_SYSTEM_INFO,
+        &rpc::system_info(&info),
+    )
+    .map_err(|e| format!("command queue: {:?}", e))?;
+    rpc::cmdq_push(
+        shm.bytes(),
+        1,
+        rpc::FN_SET_REGISTRY,
+        &rpc::registry(&rpc::REGISTRY),
+    )
+    .map_err(|e| format!("command queue: {:?}", e))?;
+    println!(
+        "gpu:   queued SET_SYSTEM_INFO (BAR0 0x{:x} BAR1 0x{:x} BAR2 0x{:x}) and SET_REGISTRY ({} keys)",
+        info.bar0,
+        info.bar1,
+        info.bar2,
+        rpc::REGISTRY.len()
+    );
+
     // ---- WPR metadata and FMC parameters ----
     let mut meta = dma(4096, true, "the WPR metadata")?;
     let m = nb::WprMeta {
@@ -339,75 +382,95 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
         }
     );
 
-    // ---- what GSP-RM does: read its status queue ----
-    // Status queue entries (msgSize 4 KiB from entryOff) are GSP_MSG_QUEUE_ELEMENTs:
-    // checkSum +32, seqNum +36, elemCount +40, then the RPC header at +48
-    // (length +56, function +60, rpc_result +64). Our read pointer for it is
-    // the rx header in the command queue (+32); GSP-RM stops posting when the
-    // queue is full, so it has to move.
-    let statq = nb::SHM_PTE_BYTES + nb::QUEUE_SIZE;
-    let cmdq_rx = nb::SHM_PTE_BYTES + 32;
-    let rd = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-    let mut rptr: u32 = 0;
-    let mut seen = 0u32;
+    // ---- stage 2b: GSP-RM's messages until GSP_INIT_DONE ----
+    r.wr(GSP_DOORBELL, 0);
     let mut counts: Vec<(u32, u32)> = Vec::new();
     let mut init_done = false;
-    let end = time::ticks() + 1500;
-    let mut shown = 0;
+    let mut seen = 0u32;
+    let mut shown = 0u32;
+    let mut problem: Option<String> = None;
+    let mut end = time::ticks() + 3000; // 30 s
     while time::ticks() < end {
-        let q = shm.bytes();
-        let count = rd(q, statq + 12).max(1);
-        let entry0 = rd(q, statq + 28) as usize;
-        let size = rd(q, statq + 8) as usize;
-        let wptr = rd(q, statq + 16);
-        if entry0 == 0 || size == 0 || wptr == rptr {
-            time::sleep_ticks(1);
-            continue;
-        }
-        let at = statq + entry0 + rptr as usize * size;
-        let elems = rd(q, at + 40).max(1);
-        let (len, func, result) = (rd(q, at + 56), rd(q, at + 60), rd(q, at + 64));
+        let msg = match rpc::msgq_pop(shm.bytes()) {
+            None => {
+                time::sleep_ticks(1);
+                continue;
+            }
+            Some(Err(e)) => {
+                problem = Some(format!("the status queue is corrupt ({:?})", e));
+                break;
+            }
+            Some(Ok(m)) => m,
+        };
         seen += 1;
-        match counts.iter_mut().find(|(f, _)| *f == func) {
+        match counts.iter_mut().find(|(f, _)| *f == msg.function) {
             Some((_, n)) => *n += 1,
-            None => counts.push((func, 1)),
+            None => counts.push((msg.function, 1)),
         }
-        if func == 0x1001 {
-            init_done = true;
+        let name = gsp_event(msg.function);
+        match msg.function {
+            rpc::EV_GSP_INIT_DONE => {
+                println!(
+                    "gpu:   msg {}: GSP_INIT_DONE (result 0x{:x})",
+                    seen, msg.result
+                );
+                init_done = true;
+                end = end.min(time::ticks() + 100); // drain for another second
+            }
+            rpc::EV_RUN_CPU_SEQUENCER => match rpc::sequencer(&msg.payload) {
+                Ok(ops) => {
+                    println!(
+                        "gpu:   msg {}: RUN_CPU_SEQUENCER, {} command(s)",
+                        seen,
+                        ops.len()
+                    );
+                    if let Err(e) = run_sequencer(&mut r, &ops) {
+                        problem = Some(e);
+                        break;
+                    }
+                }
+                Err(e) => println!(
+                    "gpu:   msg {}: RUN_CPU_SEQUENCER unreadable ({:?})",
+                    seen, e
+                ),
+            },
+            rpc::EV_OS_ERROR_LOG => {
+                // exceptType, runlistId, chid, then errString[0x100].
+                let text = rpc::c_string(msg.payload.get(12..).unwrap_or(&[]));
+                println!("gpu:   msg {}: OS_ERROR_LOG \"{}\"", seen, text);
+            }
+            rpc::FN_GSP_SET_SYSTEM_INFO | rpc::FN_SET_REGISTRY => {
+                println!(
+                    "gpu:   msg {}: reply to {} result 0x{:x}",
+                    seen, name, msg.result
+                );
+                if msg.result != 0 {
+                    problem = Some(format!("GSP-RM refused {} (0x{:x})", name, msg.result));
+                }
+            }
+            _ => {
+                if shown < 20 {
+                    shown += 1;
+                    let text = if msg.function == rpc::EV_LIBOS_PRINT {
+                        format!(
+                            " \"{}\"",
+                            rpc::c_string(&msg.payload[..msg.payload.len().min(120)])
+                        )
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "gpu:   msg {}: {} (0x{:x}) {} bytes result 0x{:x}{}",
+                        seen,
+                        name,
+                        msg.function,
+                        msg.payload.len(),
+                        msg.result,
+                        text
+                    );
+                }
+            }
         }
-        if shown < 12 || func == 0x1001 || func == 0x1006 {
-            shown += 1;
-            let text = if func == 0x100C || func == 0x1006 {
-                let body = &q[at + 80..(at + 80 + (len as usize).min(160)).min(q.len())];
-                let t: String = body
-                    .iter()
-                    .take_while(|&&c| c != 0)
-                    .map(|&c| {
-                        if (32..127).contains(&c) {
-                            c as char
-                        } else {
-                            '.'
-                        }
-                    })
-                    .collect();
-                format!(" \"{}\"", t)
-            } else {
-                String::new()
-            };
-            println!(
-                "gpu:   msg {}: {} (0x{:x}) len {} result 0x{:x} elems {}{}",
-                seen,
-                gsp_event(func),
-                func,
-                len,
-                result,
-                elems,
-                text
-            );
-        }
-        rptr = (rptr + elems) % count;
-        let q = shm.bytes();
-        q[cmdq_rx..cmdq_rx + 4].copy_from_slice(&rptr.to_le_bytes());
     }
     let mut summary = String::new();
     for (f, n) in &counts {
@@ -420,12 +483,13 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
         line.push_str(&format!(" {} {}", name, pp));
     }
     println!("{}, mailbox0 0x{:08x}", line, r.rd(GSP_MAILBOX0));
+    if let Some(p) = &problem {
+        println!("gpu: stage 2b stopped: {}", p);
+    }
     if init_done {
-        println!("gpu: GSP-RM finished initialising (GSP_INIT_DONE)");
+        println!("gpu: GSP-RM finished initialising (GSP_INIT_DONE): stage 2b done");
     } else {
-        println!(
-            "gpu: GSP-RM is running but has not finished initialising (stage 2b sends it system info and the registry)"
-        );
+        println!("gpu: GSP-RM did not report GSP_INIT_DONE within 30 s");
     }
     println!("gpu: power the laptop off (not restart) before using the NVIDIA GPU again");
     // Keep the DMA memory alive until the report is printed; the kernel
@@ -433,6 +497,61 @@ pub fn boot(idx: u32, vram_mib: u32) -> Result<(), String> {
     drop((
         fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params,
     ));
+    Ok(())
+}
+
+/// Runs GSP-RM's CPU sequencer commands (r535_gsp_msg_run_cpu_sequencer):
+/// register writes, read-modify-writes, polls, delays and reads. The
+/// falcon core commands are for older boot flows (Turing to Ada); they are
+/// reported, not run.
+fn run_sequencer(r: &mut Regs, ops: &[rpc::SeqOp]) -> Result<(), String> {
+    let mut saved = [0u32; 8];
+    for op in ops {
+        match *op {
+            rpc::SeqOp::Write { addr, val } => r.wr(addr as u64, val),
+            rpc::SeqOp::Modify { addr, mask, val } => {
+                let v = r.rd(addr as u64);
+                r.wr(addr as u64, (v & !mask) | val);
+            }
+            rpc::SeqOp::Poll {
+                addr,
+                mask,
+                val,
+                timeout_us,
+            } => {
+                let ms = (timeout_us as u64).div_ceil(1000).max(10);
+                if !wait(ms, || r.rd(addr as u64) & mask == val) {
+                    println!(
+                        "gpu:     sequencer poll 0x{:06x} & 0x{:x} == 0x{:x} timed out (reads 0x{:08x})",
+                        addr,
+                        mask,
+                        val,
+                        r.rd(addr as u64)
+                    );
+                }
+            }
+            rpc::SeqOp::DelayUs(us) => {
+                if us >= 10_000 {
+                    time::sleep_ticks((us as u64).div_ceil(10_000));
+                } else {
+                    for _ in 0..us {
+                        let _ = r.rd(GSP_MAILBOX0); // about a microsecond each
+                    }
+                }
+            }
+            rpc::SeqOp::Store { addr, slot } => {
+                if let Some(s) = saved.get_mut(slot as usize) {
+                    *s = r.rd(addr as u64);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "GSP-RM asked for a falcon core command ({:?}), which this boot flow does not expect",
+                    other
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -447,6 +566,8 @@ fn gsp_event(f: u32) -> String {
         0x1006 => "OS_ERROR_LOG",
         0x100C => "LIBOS_PRINT",
         0x100F => "PERF_BRIDGELESS_INFO",
+        72 => "GSP_SET_SYSTEM_INFO",
+        73 => "SET_REGISTRY",
         0x101C => "GSP_LOCKDOWN_NOTICE",
         0x1020 => "POST_NOCAT_RECORD",
         _ => "",
@@ -460,16 +581,23 @@ fn gsp_event(f: u32) -> String {
 
 pub fn run(idx: u32, vram_mib: u32) -> i32 {
     match pci::command(idx, pci::CMD_MEMORY | pci::CMD_MASTER) {
-        Ok(cmd) => println!("gpu: stage 2a: bus mastering on (command {:04x})", cmd),
+        Ok(cmd) => println!("gpu: stage 2: bus mastering on (command {:04x})", cmd),
         Err(e) => {
             println!("gpu: cannot enable bus mastering: {:?}", e);
             return 1;
         }
     }
-    match boot(idx, vram_mib) {
+    let dev = match pci::info(idx) {
+        Ok(Some(d)) => d,
+        _ => {
+            println!("gpu: no PCI record for device {}", idx);
+            return 1;
+        }
+    };
+    match boot(idx, &dev, vram_mib) {
         Ok(()) => 0,
         Err(e) => {
-            println!("gpu: stage 2a stopped: {}", e);
+            println!("gpu: stage 2 stopped: {}", e);
             1
         }
     }
