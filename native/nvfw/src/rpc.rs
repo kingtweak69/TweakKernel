@@ -359,6 +359,172 @@ pub fn c_string(b: &[u8]) -> alloc::string::String {
         .collect()
 }
 
+// ---- stage 3: static information, RM objects and controls ----
+
+pub const FN_FREE: u32 = 10;
+pub const FN_GET_GSP_STATIC_INFO: u32 = 65;
+pub const FN_GSP_RM_CONTROL: u32 = 76;
+pub const FN_GSP_RM_ALLOC: u32 = 103;
+
+/// sizeof(GspStaticConfigInfo), r570 (gcc on nouveau's definition).
+pub const STATIC_INFO_SIZE: usize = 1656;
+
+/// One VRAM region (NV2080_CTRL_CMD_FB_GET_FB_REGION_FB_REGION_INFO).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct FbRegion {
+    pub base: u64,
+    pub limit: u64,
+    pub reserved: u64,
+    pub performance: u32,
+    pub compressed: bool,
+    pub iso: bool,
+    pub protected: bool,
+}
+
+/// What `GET_GSP_STATIC_INFO` reports that we use.
+#[derive(Debug, PartialEq)]
+pub struct StaticInfo {
+    pub name: alloc::string::String,
+    pub short_name: alloc::string::String,
+    pub fb_length: u64,
+    pub fb_bus_width: u32,
+    pub fb_ram_type: u32,
+    pub l2_cache_size: u32,
+    pub mobile: bool,
+    pub regions: Vec<FbRegion>,
+    pub bar1_pde: u64,
+    pub bar2_pde: u64,
+    pub h_internal_client: u32,
+    pub h_internal_device: u32,
+    pub h_internal_subdevice: u32,
+}
+
+/// GspStaticConfigInfo (r570). Offsets from gcc on nouveau's definition:
+/// fbRegionInfoParams 344 (numFBRegions, then 16 regions of 48 bytes from
+/// +8: base 0, limit 8, reserved 16, performance 24, supportCompressed 28,
+/// supportISO 29, bProtected 30), fb_length 1224, fb_bus_width 1240,
+/// fb_ram_type 1244, l2_cache_size 1256, gpuNameString 1260 and
+/// gpuShortNameString 1324 (64 bytes each), bIsMobile 1524, bar1PdeBase
+/// 1536, bar2PdeBase 1544, hInternalClient 1600, hInternalDevice 1604,
+/// hInternalSubdevice 1608.
+pub fn static_info(b: &[u8]) -> Result<StaticInfo, QueueError> {
+    if b.len() < STATIC_INFO_SIZE {
+        return Err(QueueError::Corrupt);
+    }
+    let r64 = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let n = (rd32(b, 344) as usize).min(16);
+    let regions = (0..n)
+        .map(|i| {
+            let at = 344 + 8 + 48 * i;
+            FbRegion {
+                base: r64(at),
+                limit: r64(at + 8),
+                reserved: r64(at + 16),
+                performance: rd32(b, at + 24),
+                compressed: b[at + 28] != 0,
+                iso: b[at + 29] != 0,
+                protected: b[at + 30] != 0,
+            }
+        })
+        .collect();
+    Ok(StaticInfo {
+        name: c_string(&b[1260..1324]),
+        short_name: c_string(&b[1324..1388]),
+        fb_length: r64(1224),
+        fb_bus_width: rd32(b, 1240),
+        fb_ram_type: rd32(b, 1244),
+        l2_cache_size: rd32(b, 1256),
+        mobile: b[1524] != 0,
+        regions,
+        bar1_pde: r64(1536),
+        bar2_pde: r64(1544),
+        h_internal_client: rd32(b, 1600),
+        h_internal_device: rd32(b, 1604),
+        h_internal_subdevice: rd32(b, 1608),
+    })
+}
+
+/// rpc_gsp_rm_control_v03_00: hClient, hObject, cmd, status, paramsSize,
+/// flags, then the parameters.
+pub fn rm_control(h_client: u32, h_object: u32, cmd: u32, params: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 24 + params.len()];
+    wr32(&mut b, 0, h_client);
+    wr32(&mut b, 4, h_object);
+    wr32(&mut b, 8, cmd);
+    wr32(&mut b, 16, params.len() as u32);
+    b[24..].copy_from_slice(params);
+    b
+}
+
+/// A control reply: (RM status, the parameters as GSP-RM left them).
+pub fn rm_control_reply(b: &[u8]) -> Result<(u32, Vec<u8>), QueueError> {
+    if b.len() < 24 {
+        return Err(QueueError::Corrupt);
+    }
+    let n = (rd32(b, 16) as usize).min(b.len() - 24);
+    Ok((rd32(b, 12), b[24..24 + n].to_vec()))
+}
+
+/// rpc_gsp_rm_alloc_v03_00: hClient, hParent, hObject, hClass, status,
+/// paramsSize, flags, 4 reserved bytes, then the parameters.
+pub fn rm_alloc(h_client: u32, h_parent: u32, h_object: u32, class: u32, params: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; 32 + params.len()];
+    wr32(&mut b, 0, h_client);
+    wr32(&mut b, 4, h_parent);
+    wr32(&mut b, 8, h_object);
+    wr32(&mut b, 12, class);
+    wr32(&mut b, 20, params.len() as u32);
+    b[32..].copy_from_slice(params);
+    b
+}
+
+/// The RM status of an alloc reply.
+pub fn rm_alloc_status(b: &[u8]) -> Result<u32, QueueError> {
+    if b.len() < 32 {
+        return Err(QueueError::Corrupt);
+    }
+    Ok(rd32(b, 16))
+}
+
+/// rpc_free_v03_00 (NVOS00_PARAMETERS): hRoot, hObjectParent, hObjectOld,
+/// status. Freeing the client frees everything under it.
+pub fn rm_free(h_client: u32, h_object: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 16];
+    wr32(&mut b, 0, h_client);
+    wr32(&mut b, 8, h_object);
+    b
+}
+
+// RM classes and their allocation parameters.
+pub const NV01_ROOT: u32 = 0x0;
+pub const NV01_DEVICE_0: u32 = 0x80;
+pub const NV20_SUBDEVICE_0: u32 = 0x2080;
+/// RM's handle range for clients (RS_CLIENT_HANDLE_BASE).
+pub const CLIENT_HANDLE_BASE: u32 = 0xC1D0_0000;
+
+/// NV0000_ALLOC_PARAMETERS (r570, 120 bytes): hClient, processID (~0, as
+/// nouveau), 100-byte processName, then pOsPidInfo at 112 (8-aligned; 0).
+pub fn root_params(h_client: u32, name: &str) -> [u8; 120] {
+    let mut b = [0u8; 120];
+    wr32(&mut b, 0, h_client);
+    wr32(&mut b, 4, 0xFFFF_FFFF);
+    let n = name.len().min(99);
+    b[8..8 + n].copy_from_slice(&name.as_bytes()[..n]);
+    b
+}
+
+/// NV0080_ALLOC_PARAMETERS (56 bytes): deviceId 0, hClientShare = the
+/// client, the rest 0 (r535_gsp_device_ctor).
+pub fn device_params(h_client: u32) -> [u8; 56] {
+    let mut b = [0u8; 56];
+    wr32(&mut b, 4, h_client);
+    b
+}
+
+// NV2080 controls (r570/nvrm/gr.h).
+pub const CTRL_GPU_GET_FERMI_GPC_INFO: u32 = 0x2080_0137;
+pub const CTRL_GPU_GET_FERMI_TPC_INFO: u32 = 0x2080_0138;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +697,76 @@ mod tests {
         assert_eq!(sequencer(&p), Err(QueueError::Corrupt));
         wr32(&mut p, 4, 99);
         assert_eq!(sequencer(&p), Err(QueueError::Corrupt));
+    }
+
+    #[test]
+    fn stage3_formats() {
+        let mut b = vec![0u8; STATIC_INFO_SIZE];
+        b[1260..1260 + 33].copy_from_slice(b"NVIDIA GeForce RTX 5050 Laptop GP");
+        b[1324..1330].copy_from_slice(b"GB207\0");
+        b[1224..1232].copy_from_slice(&(8u64 << 30).to_le_bytes());
+        wr32(&mut b, 1240, 128);
+        wr32(&mut b, 1256, 32 << 20);
+        b[1524] = 1;
+        wr32(&mut b, 344, 2);
+        b[352 + 8..352 + 16].copy_from_slice(&0x1_FFFF_FFFFu64.to_le_bytes());
+        b[352 + 48 + 30] = 1;
+        wr32(&mut b, 1600, 0xC1E0_0000);
+        wr32(&mut b, 1608, 0x5C00_0003);
+        let s = static_info(&b).unwrap();
+        assert_eq!(s.name, "NVIDIA GeForce RTX 5050 Laptop GP");
+        assert_eq!(
+            (
+                s.short_name.as_str(),
+                s.fb_length,
+                s.fb_bus_width,
+                s.l2_cache_size,
+                s.mobile
+            ),
+            ("GB207", 8 << 30, 128, 32 << 20, true)
+        );
+        assert_eq!(s.regions.len(), 2);
+        assert_eq!(
+            (s.regions[0].limit, s.regions[1].protected),
+            (0x1_FFFF_FFFF, true)
+        );
+        assert_eq!(
+            (s.h_internal_client, s.h_internal_subdevice),
+            (0xC1E0_0000, 0x5C00_0003)
+        );
+        assert_eq!(static_info(&b[..100]), Err(QueueError::Corrupt));
+
+        let c = rm_control(1, 2, CTRL_GPU_GET_FERMI_TPC_INFO, &[3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            (c.len(), rd32(&c, 8), rd32(&c, 16), c[24]),
+            (32, 0x2080_0138, 8, 3)
+        );
+        let mut reply = c.clone();
+        wr32(&mut reply, 12, 0x1F);
+        wr32(&mut reply, 28, 0xF);
+        assert_eq!(
+            rm_control_reply(&reply).unwrap(),
+            (0x1F, vec![3, 0, 0, 0, 0xF, 0, 0, 0])
+        );
+
+        let a = rm_alloc(
+            CLIENT_HANDLE_BASE + 1,
+            CLIENT_HANDLE_BASE + 1,
+            0xDE1D_0000,
+            NV01_DEVICE_0,
+            &device_params(CLIENT_HANDLE_BASE + 1),
+        );
+        assert_eq!(
+            (a.len(), rd32(&a, 12), rd32(&a, 20), rd32(&a, 36)),
+            (88, 0x80, 56, CLIENT_HANDLE_BASE + 1)
+        );
+        assert_eq!(rm_alloc_status(&a), Ok(0));
+        let r = root_params(CLIENT_HANDLE_BASE + 1, "tweakos-gpu");
+        assert_eq!(r.len(), 120);
+        assert_eq!(
+            (rd32(&r, 0), rd32(&r, 4), &r[8..19]),
+            (CLIENT_HANDLE_BASE + 1, 0xFFFF_FFFF, &b"tweakos-gpu"[..])
+        );
+        assert_eq!(rd32(&rm_free(7, 7), 8), 7);
     }
 }

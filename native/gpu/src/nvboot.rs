@@ -384,73 +384,188 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
 
     // ---- stage 2b: GSP-RM's messages until GSP_INIT_DONE ----
     r.wr(GSP_DOORBELL, 0);
-    let mut counts: Vec<(u32, u32)> = Vec::new();
-    let mut init_done = false;
-    let mut seen = 0u32;
-    let mut shown = 0u32;
-    let mut problem: Option<String> = None;
-    let mut end = time::ticks() + 3000; // 30 s
-    while time::ticks() < end {
-        let msg = match rpc::msgq_pop(shm.bytes()) {
-            None => {
-                time::sleep_ticks(1);
-                continue;
+    let mut g = Gsp {
+        r: &mut r,
+        shm: &mut shm,
+        seq: 2,
+        counts: Vec::new(),
+        seen: 0,
+        shown: 0,
+    };
+    let init = g.wait_for(rpc::EV_GSP_INIT_DONE, 3000);
+    let mut summary = String::new();
+    for (f, n) in &g.counts {
+        summary.push_str(&format!(" {}x{}", gsp_event(*f), n));
+    }
+    println!("gpu:   {} message(s) from GSP-RM:{}", g.seen, summary);
+    let mut line = String::from("gpu:   logs");
+    for (name, b) in logs.iter_mut() {
+        let pp = u64::from_le_bytes(b.bytes()[..8].try_into().unwrap());
+        line.push_str(&format!(" {} {}", name, pp));
+    }
+    println!("{}, mailbox0 0x{:08x}", line, g.r.rd(GSP_MAILBOX0));
+    match init {
+        Ok(m) => {
+            println!(
+                "gpu: GSP-RM finished initialising (GSP_INIT_DONE, result 0x{:x}): stage 2b done",
+                m.result
+            );
+            if let Err(e) = stage3(&mut g) {
+                println!("gpu: stage 3 stopped: {}", e);
             }
-            Some(Err(e)) => {
-                problem = Some(format!("the status queue is corrupt ({:?})", e));
-                break;
-            }
-            Some(Ok(m)) => m,
-        };
-        seen += 1;
-        match counts.iter_mut().find(|(f, _)| *f == msg.function) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((msg.function, 1)),
         }
-        let name = gsp_event(msg.function);
-        match msg.function {
-            rpc::EV_GSP_INIT_DONE => {
-                println!(
-                    "gpu:   msg {}: GSP_INIT_DONE (result 0x{:x})",
-                    seen, msg.result
-                );
-                init_done = true;
-                end = end.min(time::ticks() + 100); // drain for another second
+        Err(e) => println!("gpu: stage 2b stopped: {}", e),
+    }
+    println!("gpu: power the laptop off (not restart) before using the NVIDIA GPU again");
+    // Keep the DMA memory alive until the report is printed; the kernel
+    // stops bus mastering and frees it when gpu exits.
+    drop((
+        fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params,
+    ));
+    Ok(())
+}
+
+/// Talking to GSP-RM: the command queue out, the status queue in.
+struct Gsp<'a> {
+    r: &'a mut Regs,
+    shm: &'a mut Dma,
+    seq: u32,
+    counts: Vec<(u32, u32)>,
+    seen: u32,
+    shown: u32,
+}
+
+impl Gsp<'_> {
+    /// Sends one RPC and rings the doorbell.
+    fn send(&mut self, function: u32, payload: &[u8]) -> Result<(), String> {
+        let end = time::ticks() + 200;
+        loop {
+            match rpc::cmdq_push(self.shm.bytes(), self.seq, function, payload) {
+                Ok(_) => break,
+                Err(rpc::QueueError::Full) if time::ticks() < end => time::sleep_ticks(1),
+                Err(e) => return Err(format!("command queue: {:?}", e)),
             }
+        }
+        self.seq += 1;
+        self.r.wr(GSP_DOORBELL, 0);
+        Ok(())
+    }
+
+    /// Reads messages until one with `function` arrives (`ticks` at most),
+    /// handling the events GSP-RM sends meanwhile.
+    fn wait_for(&mut self, function: u32, ticks: u64) -> Result<rpc::Msg, String> {
+        let end = time::ticks() + ticks;
+        loop {
+            let msg = match rpc::msgq_pop(self.shm.bytes()) {
+                None => {
+                    if time::ticks() >= end {
+                        return Err(format!(
+                            "no {} from GSP-RM within {} s",
+                            gsp_event(function),
+                            ticks / 100
+                        ));
+                    }
+                    time::sleep_ticks(1);
+                    continue;
+                }
+                Some(Err(e)) => return Err(format!("the status queue is corrupt ({:?})", e)),
+                Some(Ok(m)) => m,
+            };
+            self.seen += 1;
+            match self.counts.iter_mut().find(|(f, _)| *f == msg.function) {
+                Some((_, n)) => *n += 1,
+                None => self.counts.push((msg.function, 1)),
+            }
+            if msg.function == function {
+                return Ok(msg);
+            }
+            self.event(&msg)?;
+        }
+    }
+
+    /// One RPC and its reply.
+    fn call(&mut self, function: u32, payload: &[u8]) -> Result<rpc::Msg, String> {
+        self.send(function, payload)?;
+        let m = self.wait_for(function, 500)?;
+        if m.result != 0 {
+            return Err(format!(
+                "GSP-RM answered {} with 0x{:x}",
+                gsp_event(function),
+                m.result
+            ));
+        }
+        Ok(m)
+    }
+
+    /// An RM control on an object; returns its parameters as GSP-RM left them.
+    fn control(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        cmd: u32,
+        params: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let m = self.call(
+            rpc::FN_GSP_RM_CONTROL,
+            &rpc::rm_control(h_client, h_object, cmd, params),
+        )?;
+        let (status, out) =
+            rpc::rm_control_reply(&m.payload).map_err(|e| format!("control reply: {:?}", e))?;
+        if status != 0 {
+            return Err(format!(
+                "control 0x{:08x} failed: RM status 0x{:x}",
+                cmd, status
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Allocates an RM object.
+    fn alloc(
+        &mut self,
+        h_client: u32,
+        h_parent: u32,
+        h_object: u32,
+        class: u32,
+        params: &[u8],
+    ) -> Result<(), String> {
+        let m = self.call(
+            rpc::FN_GSP_RM_ALLOC,
+            &rpc::rm_alloc(h_client, h_parent, h_object, class, params),
+        )?;
+        match rpc::rm_alloc_status(&m.payload) {
+            Ok(0) => Ok(()),
+            Ok(st) => Err(format!(
+                "allocating class 0x{:x} failed: RM status 0x{:x}",
+                class, st
+            )),
+            Err(e) => Err(format!("alloc reply: {:?}", e)),
+        }
+    }
+
+    /// The events GSP-RM sends on its own (the r535_gsp_msg_ntfy handlers).
+    fn event(&mut self, msg: &rpc::Msg) -> Result<(), String> {
+        let n = self.seen;
+        match msg.function {
             rpc::EV_RUN_CPU_SEQUENCER => match rpc::sequencer(&msg.payload) {
                 Ok(ops) => {
                     println!(
                         "gpu:   msg {}: RUN_CPU_SEQUENCER, {} command(s)",
-                        seen,
+                        n,
                         ops.len()
                     );
-                    if let Err(e) = run_sequencer(&mut r, &ops) {
-                        problem = Some(e);
-                        break;
-                    }
+                    run_sequencer(self.r, &ops)?;
                 }
-                Err(e) => println!(
-                    "gpu:   msg {}: RUN_CPU_SEQUENCER unreadable ({:?})",
-                    seen, e
-                ),
+                Err(e) => println!("gpu:   msg {}: RUN_CPU_SEQUENCER unreadable ({:?})", n, e),
             },
             rpc::EV_OS_ERROR_LOG => {
                 // exceptType, runlistId, chid, then errString[0x100].
                 let text = rpc::c_string(msg.payload.get(12..).unwrap_or(&[]));
-                println!("gpu:   msg {}: OS_ERROR_LOG \"{}\"", seen, text);
-            }
-            rpc::FN_GSP_SET_SYSTEM_INFO | rpc::FN_SET_REGISTRY => {
-                println!(
-                    "gpu:   msg {}: reply to {} result 0x{:x}",
-                    seen, name, msg.result
-                );
-                if msg.result != 0 {
-                    problem = Some(format!("GSP-RM refused {} (0x{:x})", name, msg.result));
-                }
+                println!("gpu:   msg {}: OS_ERROR_LOG \"{}\"", n, text);
             }
             _ => {
-                if shown < 20 {
-                    shown += 1;
+                if self.shown < 20 {
+                    self.shown += 1;
                     let text = if msg.function == rpc::EV_LIBOS_PRINT {
                         format!(
                             " \"{}\"",
@@ -461,8 +576,8 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
                     };
                     println!(
                         "gpu:   msg {}: {} (0x{:x}) {} bytes result 0x{:x}{}",
-                        seen,
-                        name,
+                        n,
+                        gsp_event(msg.function),
                         msg.function,
                         msg.payload.len(),
                         msg.result,
@@ -471,32 +586,111 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
                 }
             }
         }
+        Ok(())
     }
-    let mut summary = String::new();
-    for (f, n) in &counts {
-        summary.push_str(&format!(" {}x{}", gsp_event(*f), n));
+}
+
+/// Stage 3: what the GPU is (GET_GSP_STATIC_INFO, as r570_gsp_get_static_info),
+/// its GPCs and TPCs (controls on GSP-RM's internal subdevice, as
+/// r570_gr_gpc_mask / r570_gr_tpc_mask), then our own RM client, device and
+/// subdevice (r535_gsp_client_ctor, r535_gsp_device_ctor), freed again.
+fn stage3(g: &mut Gsp) -> Result<(), String> {
+    let m = g.call(rpc::FN_GET_GSP_STATIC_INFO, &[0u8; rpc::STATIC_INFO_SIZE])?;
+    let si = rpc::static_info(&m.payload)
+        .map_err(|e| format!("static info: {:?} ({} bytes)", e, m.payload.len()))?;
+    println!(
+        "gpu: stage 3: {} ({}){}",
+        si.name,
+        si.short_name,
+        if si.mobile { ", mobile" } else { "" }
+    );
+    println!(
+        "gpu:   VRAM {} MiB, {}-bit bus, RAM type {}, L2 {} KiB",
+        si.fb_length >> 20,
+        si.fb_bus_width,
+        si.fb_ram_type,
+        si.l2_cache_size >> 10
+    );
+    for (i, reg) in si.regions.iter().enumerate() {
+        println!(
+            "gpu:   VRAM region {}: 0x{:x}-0x{:x} reserved 0x{:x} perf {}{}{}{}",
+            i,
+            reg.base,
+            reg.limit,
+            reg.reserved,
+            reg.performance,
+            if reg.compressed { " compressible" } else { "" },
+            if reg.iso { " iso" } else { "" },
+            if reg.protected { " protected" } else { "" }
+        );
     }
-    println!("gpu:   {} message(s) from GSP-RM:{}", seen, summary);
-    let mut line = String::from("gpu:   logs");
-    for (name, b) in logs.iter_mut() {
-        let pp = u64::from_le_bytes(b.bytes()[..8].try_into().unwrap());
-        line.push_str(&format!(" {} {}", name, pp));
+    println!(
+        "gpu:   BAR1 PDE 0x{:x}, BAR2 PDE 0x{:x}; GSP-RM's internal client 0x{:08x} device 0x{:08x} subdevice 0x{:08x}",
+        si.bar1_pde,
+        si.bar2_pde,
+        si.h_internal_client,
+        si.h_internal_device,
+        si.h_internal_subdevice
+    );
+
+    // GPCs and TPCs, through GSP-RM's own subdevice.
+    let (hc, hs) = (si.h_internal_client, si.h_internal_subdevice);
+    let p = g.control(hc, hs, rpc::CTRL_GPU_GET_FERMI_GPC_INFO, &[0u8; 4])?;
+    let gpc_mask = u32::from_le_bytes(p[..4].try_into().unwrap_or([0; 4]));
+    let mut tpcs = 0;
+    for gpc in 0..32u32 {
+        if gpc_mask & (1 << gpc) != 0 {
+            let mut params = [0u8; 8];
+            params[..4].copy_from_slice(&gpc.to_le_bytes());
+            let p = g.control(hc, hs, rpc::CTRL_GPU_GET_FERMI_TPC_INFO, &params)?;
+            tpcs += u32::from_le_bytes(p[4..8].try_into().unwrap_or([0; 4])).count_ones();
+        }
     }
-    println!("{}, mailbox0 0x{:08x}", line, r.rd(GSP_MAILBOX0));
-    if let Some(p) = &problem {
-        println!("gpu: stage 2b stopped: {}", p);
-    }
-    if init_done {
-        println!("gpu: GSP-RM finished initialising (GSP_INIT_DONE): stage 2b done");
-    } else {
-        println!("gpu: GSP-RM did not report GSP_INIT_DONE within 30 s");
-    }
-    println!("gpu: power the laptop off (not restart) before using the NVIDIA GPU again");
-    // Keep the DMA memory alive until the report is printed; the kernel
-    // stops bus mastering and frees it when gpu exits.
-    drop((
-        fmc_img, bl, fw, sig, lvl0, lvl1, lvl2, libos, shm, rmargs, meta, params,
-    ));
+    println!(
+        "gpu:   {} GPC(s) (mask 0x{:x}), {} TPC(s), so {} SMs",
+        gpc_mask.count_ones(),
+        gpc_mask,
+        tpcs,
+        tpcs * 2
+    );
+
+    // Our own driver session: an RM client, a device and a subdevice.
+    let client = rpc::CLIENT_HANDLE_BASE + 1;
+    let (device, subdevice) = (0xDE1D_0000u32, 0x5D1D_0000u32);
+    g.alloc(
+        client,
+        client,
+        client,
+        rpc::NV01_ROOT,
+        &rpc::root_params(client, "tweakos-gpu"),
+    )?;
+    g.alloc(
+        client,
+        client,
+        device,
+        rpc::NV01_DEVICE_0,
+        &rpc::device_params(client),
+    )?;
+    g.alloc(client, device, subdevice, rpc::NV20_SUBDEVICE_0, &[0u8; 4])?;
+    let p = g.control(
+        client,
+        subdevice,
+        rpc::CTRL_GPU_GET_FERMI_GPC_INFO,
+        &[0u8; 4],
+    )?;
+    let ours = u32::from_le_bytes(p[..4].try_into().unwrap_or([0; 4]));
+    println!(
+        "gpu:   our RM client 0x{:08x}, device and subdevice allocated; it sees GPC mask 0x{:x}",
+        client, ours
+    );
+    let m = g.call(rpc::FN_FREE, &rpc::rm_free(client, client))?;
+    let st = m
+        .payload
+        .get(12..16)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .unwrap_or(0);
+    println!("gpu:   client freed (status 0x{:x})", st);
+    println!("gpu: stage 3 done: the GPU described itself and took a driver session");
     Ok(())
 }
 
@@ -566,6 +760,10 @@ fn gsp_event(f: u32) -> String {
         0x1006 => "OS_ERROR_LOG",
         0x100C => "LIBOS_PRINT",
         0x100F => "PERF_BRIDGELESS_INFO",
+        10 => "FREE",
+        65 => "GET_GSP_STATIC_INFO",
+        76 => "GSP_RM_CONTROL",
+        103 => "GSP_RM_ALLOC",
         72 => "GSP_SET_SYSTEM_INFO",
         73 => "SET_REGISTRY",
         0x101C => "GSP_LOCKDOWN_NOTICE",

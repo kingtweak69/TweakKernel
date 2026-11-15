@@ -175,3 +175,31 @@ LOGINIT 535, LOGINTR 2 and LOGRM 246, and mailbox0 stayed 0.
 Next (stage 3): `GET_GSP_STATIC_INFO` (the GPU's static configuration:
 name, VRAM regions, engines), then an RM client, device and subdevice, as
 nouveau's `r535_gsp_oneinit` and `nvkm_gsp_client_device_ctor` set them up.
+
+## Stage 3: the GPU describes itself (`gpu nvidia boot`, 0.20.0)
+
+After `GSP_INIT_DONE`, `gpu nvidia boot` goes on as nouveau's
+`r570_gsp_get_static_info` does:
+
+1. **`GET_GSP_STATIC_INFO`** (function 65). The reply is the 1656-byte
+   `GspStaticConfigInfo`. It holds:
+   - the GPU's name and short name;
+   - VRAM size, bus width, RAM type and L2 size;
+   - the VRAM regions;
+   - the BAR1/BAR2 page directory bases;
+   - the handles of GSP-RM's internal client, device and subdevice.
+
+   The offsets come from gcc on nouveau's r570 definitions.
+2. **GPCs and TPCs.** Two `GSP_RM_CONTROL` calls (function 76) go to the
+   internal subdevice: `GET_FERMI_GPC_INFO` (0x20800137), then
+   `GET_FERMI_TPC_INFO` (0x20800138) for each GPC.
+3. **Our own driver session.** `GSP_RM_ALLOC` (function 103) creates:
+   - an RM client (`NV01_ROOT`, handle 0xc1d00001, r570's 120-byte
+     `NV0000_ALLOC_PARAMETERS`);
+   - a device (`NV01_DEVICE_0`);
+   - a subdevice (`NV20_SUBDEVICE_0`).
+
+   One control call runs through them, then `FREE` (function 10) releases
+   the client and everything under it.
+
+Events arriving meanwhile go through the same handler as in stage 2b.
