@@ -425,6 +425,87 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// The driver's VRAM through the BAR0 window (1 MiB at a time, moved only
+/// when an access falls outside it).
+#[allow(dead_code)] // stage 5 (channels) builds on it
+struct Vram {
+    window: Option<u64>,
+}
+
+#[allow(dead_code)] // stage 5 (channels) builds on it
+impl Vram {
+    fn at(&mut self, r: &mut Regs, addr: u64) -> u64 {
+        let base = addr & !(rpc::BAR0_WINDOW_SIZE - 1);
+        if self.window != Some(base) {
+            r.wr(rpc::BAR0_WINDOW, (base >> 16) as u32);
+            self.window = Some(base);
+        }
+        rpc::BAR0_WINDOW_DATA + (addr - base)
+    }
+    fn wr32(&mut self, r: &mut Regs, addr: u64, v: u32) {
+        let a = self.at(r, addr);
+        r.wr(a, v);
+    }
+    fn rd32(&mut self, r: &mut Regs, addr: u64) -> u32 {
+        let a = self.at(r, addr);
+        r.rd(a)
+    }
+    fn wr64(&mut self, r: &mut Regs, addr: u64, v: u64) {
+        self.wr32(r, addr, v as u32);
+        self.wr32(r, addr + 4, (v >> 32) as u32);
+    }
+    fn rd64(&mut self, r: &mut Regs, addr: u64) -> u64 {
+        self.rd32(r, addr) as u64 | ((self.rd32(r, addr + 4) as u64) << 32)
+    }
+    fn zero(&mut self, r: &mut Regs, addr: u64, bytes: u64) {
+        for off in (0..bytes).step_by(4) {
+            self.wr32(r, addr + off, 0);
+        }
+    }
+}
+
+/// A bump allocator over the driver's VRAM: page-aligned, never freed (one
+/// `gpu` run).
+#[allow(dead_code)] // stage 5 (channels) builds on it
+struct VramAlloc {
+    next: u64,
+    end: u64,
+}
+
+#[allow(dead_code)] // stage 5 (channels) builds on it
+impl VramAlloc {
+    fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let at = self.next.div_ceil(align) * align;
+        if at.checked_add(bytes)? > self.end {
+            return None;
+        }
+        self.next = at + bytes;
+        Some(at)
+    }
+}
+
+/// Writes a page-table mapping into VRAM: zeroes the new tables, applies
+/// the entries, then reads every entry back.
+#[allow(dead_code)] // stage 5 (channels) builds on it
+fn apply_mapping(r: &mut Regs, vram: &mut Vram, m: &nvfw::mmu::Mapping) -> Result<(), String> {
+    for t in &m.0 {
+        vram.zero(r, t.0, nvfw::mmu::PAGE);
+    }
+    for &(a, v) in &m.1 {
+        vram.wr64(r, a, v);
+    }
+    for &(a, v) in &m.1 {
+        let back = vram.rd64(r, a);
+        if back != v {
+            return Err(format!(
+                "page table entry at 0x{:x} reads 0x{:x}, not 0x{:x}",
+                a, back, v
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Talking to GSP-RM: the command queue out, the status queue in.
 struct Gsp<'a> {
     r: &'a mut Regs,
