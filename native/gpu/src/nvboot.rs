@@ -611,6 +611,18 @@ fn stage3(g: &mut Gsp) -> Result<(), String> {
         si.fb_ram_type,
         si.l2_cache_size >> 10
     );
+    // 0.20.0 on the GB207: bus width read 0, RAM type 128, L2 0, so the
+    // firmware's layout of these fields differs from nouveau's header.
+    // The raw bytes (fb_length to the name) settle it.
+    let mut raw = String::from("gpu:   raw 1224..1260:");
+    for (i, c) in m.payload[1224..1260].chunks(4).enumerate() {
+        raw.push_str(&format!(
+            "{}{:08x}",
+            if i == 0 { " " } else { " " },
+            u32::from_le_bytes(c.try_into().unwrap())
+        ));
+    }
+    println!("{}", raw);
     for (i, reg) in si.regions.iter().enumerate() {
         println!(
             "gpu:   VRAM region {}: 0x{:x}-0x{:x} reserved 0x{:x} perf {}{}{}{}",

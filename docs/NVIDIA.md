@@ -203,3 +203,22 @@ After `GSP_INIT_DONE`, `gpu nvidia boot` goes on as nouveau's
    the client and everything under it.
 
 Events arriving meanwhile go through the same handler as in stage 2b.
+
+## Stage 3 result on the laptop (0.20.0)
+
+- Name: "NVIDIA GeForce RTX 5050 Laptop GPU" (short name "GB207-A"),
+  mobile.
+- VRAM: 8151 MiB in four regions. Region 0 is 0x0-0x1e6e2ffff
+  (compressible, ISO); region 3 runs up to 0x1fd6fffff.
+- BAR1 PDE 0x1ece96000, BAR2 PDE 0x1ed0a2000.
+- GSP-RM's internal client is 0xc2000006, its device 0xabcd0080 and its
+  subdevice 0xabcd2080.
+- 2 GPCs (mask 0x3) and 10 TPCs, so 20 SMs: the RTX 5050 Laptop's 2560
+  CUDA cores.
+- Our client 0xc1d00001 allocated a device and a subdevice. A control
+  through them saw GPC mask 0x3, and FREE returned status 0.
+
+Not right yet: bus width read 0, RAM type 128 and L2 0. On this firmware
+those fields sit differently from nouveau's r570 header (the name, right
+after them, reads correctly). `gpu nvidia boot` now prints the raw bytes
+from fb_length to the name, so the next run shows the real layout.
