@@ -427,12 +427,10 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
 
 /// The driver's VRAM through the BAR0 window (1 MiB at a time, moved only
 /// when an access falls outside it).
-#[allow(dead_code)] // stage 5 (channels) builds on it
 struct Vram {
     window: Option<u64>,
 }
 
-#[allow(dead_code)] // stage 5 (channels) builds on it
 impl Vram {
     fn at(&mut self, r: &mut Regs, addr: u64) -> u64 {
         let base = addr & !(rpc::BAR0_WINDOW_SIZE - 1);
@@ -466,13 +464,11 @@ impl Vram {
 
 /// A bump allocator over the driver's VRAM: page-aligned, never freed (one
 /// `gpu` run).
-#[allow(dead_code)] // stage 5 (channels) builds on it
 struct VramAlloc {
     next: u64,
     end: u64,
 }
 
-#[allow(dead_code)] // stage 5 (channels) builds on it
 impl VramAlloc {
     fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let at = self.next.div_ceil(align) * align;
@@ -486,7 +482,6 @@ impl VramAlloc {
 
 /// Writes a page-table mapping into VRAM: zeroes the new tables, applies
 /// the entries, then reads every entry back.
-#[allow(dead_code)] // stage 5 (channels) builds on it
 fn apply_mapping(r: &mut Regs, vram: &mut Vram, m: &nvfw::mmu::Mapping) -> Result<(), String> {
     for t in &m.0 {
         vram.zero(r, t.0, nvfw::mmu::PAGE);
@@ -860,6 +855,297 @@ fn stage4(g: &mut Gsp, si: &rpc::StaticInfo) -> Result<(), String> {
     g.r.wr(rpc::BAR0_WINDOW, saved);
     result?;
     println!("gpu: stage 4 done: TweakOS wrote the GPU's memory and read it back");
+    stage5(g, &regions)
+}
+
+/// Stage 5: the GPU runs our work. A GPU address space whose page tables we
+/// build in VRAM (registered with RM as externally owned), a GPFIFO channel
+/// on a copy engine, and one job: copy 64 KiB of VRAM to another place and
+/// release a semaphore in system memory. The CPU waits for the semaphore,
+/// then checks the copy through the BAR0 window (nouveau's GSP path; see
+/// nvfw::chan and docs/NVIDIA.md).
+fn stage5(g: &mut Gsp, regions: &[(u64, u64)]) -> Result<(), String> {
+    use nvfw::chan;
+    use nvfw::mmu::{Aperture, Vmm};
+    const BYTES: u64 = 64 << 10;
+    const CHID: u32 = 1;
+    const PAYLOAD: u32 = 0x7EA4_0001;
+    let &(base, size) = regions.first().ok_or("no driver VRAM")?;
+    // Driver VRAM from 512 MiB in, clear of stage 4's test spots.
+    let mut va = VramAlloc {
+        next: base + (512 << 20),
+        end: base + size - (2 << 20),
+    };
+    let mut vram = Vram { window: None };
+    let mut take = |bytes: u64, what: &str| {
+        va.alloc(bytes, 4096)
+            .ok_or(format!("out of VRAM for {}", what))
+    };
+    let root = take(4096, "the page directory")?;
+    let inst = take(chan::INST_SIZE, "the instance block")?;
+    let userd = take(4096, "USERD")?;
+    let src = take(BYTES, "the source")?;
+    let dst = take(BYTES, "the destination")?;
+    let mut tables: Vec<u64> = Vec::new();
+    for _ in 0..16 {
+        tables.push(take(4096, "page tables")?);
+    }
+    // System memory: GPFIFO ring (8 KiB, 1024 entries), push buffer, semaphore.
+    let mut sys = Dma::contiguous(16 << 10).map_err(|e| format!("DMA: {:?}", e))?;
+    let (ring_off, push_off, sem_off) = (0usize, 0x2000usize, 0x3000usize);
+
+    // The GPU virtual layout.
+    const VA_SYS: u64 = 0x2_0000_0000;
+    const VA_SRC: u64 = 0x3_0000_0000;
+    const VA_DST: u64 = 0x3_0010_0000;
+    vram.zero(g.r, root, 4096);
+    let mut vmm = Vmm::new(root);
+    let mut next_table = tables.into_iter();
+    let mut alloc = || next_table.next();
+    let mut maps = Vec::new();
+    for page in 0..4u64 {
+        maps.push(
+            vmm.map(
+                VA_SYS + page * 4096,
+                sys.phys(page as usize * 4096),
+                1,
+                Aperture::System,
+                &mut alloc,
+            )
+            .map_err(|e| format!("map: {:?}", e))?,
+        );
+    }
+    maps.push(
+        vmm.map(VA_SRC, src, BYTES / 4096, Aperture::Vram, &mut alloc)
+            .map_err(|e| format!("map: {:?}", e))?,
+    );
+    maps.push(
+        vmm.map(VA_DST, dst, BYTES / 4096, Aperture::Vram, &mut alloc)
+            .map_err(|e| format!("map: {:?}", e))?,
+    );
+    for m in &maps {
+        apply_mapping(g.r, &mut vram, m)?;
+    }
+    println!(
+        "gpu: stage 5: page tables built (root 0x{:x}, {} tables), sysmem at VA 0x{:x}, VRAM 0x{:x} -> VA 0x{:x}, 0x{:x} -> VA 0x{:x}",
+        root,
+        maps.iter().map(|m| m.0.len()).sum::<usize>() + 1,
+        VA_SYS,
+        src,
+        VA_SRC,
+        dst,
+        VA_DST
+    );
+
+    // The test data: a pattern in the source, zeroes in the destination.
+    for off in (0..BYTES).step_by(4) {
+        vram.wr32(g.r, src + off, rpc::pattern(src + off) ^ 0x5A5A_0000);
+        vram.wr32(g.r, dst + off, 0);
+    }
+    vram.zero(g.r, inst, chan::INST_SIZE);
+    vram.zero(g.r, userd, 4096);
+
+    // RM: a client, device and subdevice of our own for the channel.
+    let client = rpc::CLIENT_HANDLE_BASE + 2;
+    let (device, subdevice) = (0xDE1D_0001u32, 0x5D1D_0001u32);
+    let (h_vas, h_chan, h_ce) = (0x90F1_0000u32, 0xF1F0_0000 | CHID, 0xCAB5_0001u32);
+    g.alloc(
+        client,
+        client,
+        client,
+        rpc::NV01_ROOT,
+        &rpc::root_params(client, "tweakos-ce"),
+    )?;
+    let result = (|| -> Result<(), String> {
+        g.alloc(
+            client,
+            client,
+            device,
+            rpc::NV01_DEVICE_0,
+            &rpc::device_params(client),
+        )?;
+        g.alloc(client, device, subdevice, rpc::NV20_SUBDEVICE_0, &[0u8; 4])?;
+        g.alloc(
+            client,
+            device,
+            h_vas,
+            chan::FERMI_VASPACE_A,
+            &chan::vaspace_params(),
+        )?;
+        g.control(
+            client,
+            device,
+            chan::CTRL_DMA_SET_PAGE_DIRECTORY,
+            &chan::set_page_directory_params(root, h_vas),
+        )?;
+        println!(
+            "gpu:   VA space 0x{:x} is ours (page directory 0x{:x} registered)",
+            h_vas, root
+        );
+        // TLB: forget anything cached for this page directory.
+        g.r.wr(chan::MMU_INVALIDATE_PDB, (root >> 8) as u32);
+        g.r.wr(chan::MMU_INVALIDATE_UPPER_PDB, 0);
+        g.r.wr(chan::MMU_INVALIDATE, chan::MMU_INVALIDATE_ALL_VA);
+        if !wait(2000, || g.r.rd(chan::MMU_INVALIDATE) & 0x8000_0000 == 0) {
+            return Err("the TLB invalidate did not finish".into());
+        }
+
+        // Which copy engine, which runlist; the method buffer size.
+        let t = g.control(
+            client,
+            subdevice,
+            chan::CTRL_FIFO_GET_DEVICE_INFO_TABLE,
+            &[0u8; chan::DEVICE_INFO_TABLE_SIZE],
+        )?;
+        let engines = chan::device_info(&t);
+        let grce = g.r.rd(chan::GRCE_MASK) & 0x3FF;
+        let mut list = String::new();
+        for e in &engines {
+            list.push_str(&format!(" {:x}@{}", e.rm_type, e.runlist));
+        }
+        println!(
+            "gpu:   engines (RM type@runlist):{}; GRCE mask 0x{:x}",
+            list, grce
+        );
+        let (engine_type, runlist, lce) =
+            chan::pick_copy_engine(&engines, grce).ok_or("no copy engine")?;
+        let mb = g.control(
+            client,
+            subdevice,
+            chan::CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE,
+            &[0u8; 4],
+        )?;
+        let mb_size = u32::from_le_bytes(mb[..4].try_into().unwrap_or([0; 4])) as usize;
+        if mb_size == 0 {
+            return Err("RM reports a zero method buffer size".into());
+        }
+        let mthdbuf = Dma::contiguous(mb_size).map_err(|e| format!("DMA: {:?}", e))?;
+        println!(
+            "gpu:   copy engine {} (NV2080 type 0x{:x}) on runlist {}; method buffer {} bytes",
+            lce, engine_type, runlist, mb_size
+        );
+
+        // The channel, bound and scheduled; the copy engine object in it.
+        let m = chan::ChannelMemory {
+            gpfifo_va: VA_SYS + ring_off as u64,
+            gpfifo_entries: 1024,
+            instance: inst,
+            userd,
+            method_buffer: mthdbuf.phys(0),
+            method_buffer_size: mb_size as u64,
+        };
+        g.alloc(
+            client,
+            device,
+            h_chan,
+            chan::BLACKWELL_CHANNEL_GPFIFO_B,
+            &chan::channel_params(CHID, true, h_vas, engine_type, &m),
+        )?;
+        g.control(
+            client,
+            h_chan,
+            chan::CTRL_CHANNEL_BIND,
+            &engine_type.to_le_bytes(),
+        )?;
+        g.control(client, h_chan, chan::CTRL_CHANNEL_GPFIFO_SCHEDULE, &[1, 0])?;
+        g.alloc(
+            client,
+            h_chan,
+            h_ce,
+            chan::BLACKWELL_DMA_COPY_B,
+            &chan::copy_engine_params(engine_type),
+        )?;
+        println!(
+            "gpu:   channel {} allocated, bound, scheduled; copy engine object 0x{:x}",
+            CHID,
+            chan::BLACKWELL_DMA_COPY_B
+        );
+
+        // The job: push buffer, one GPFIFO entry, GP_PUT, doorbell.
+        let push = chan::copy_push(
+            VA_SRC,
+            VA_DST,
+            BYTES as u32,
+            VA_SYS + sem_off as u64,
+            PAYLOAD,
+        );
+        {
+            let b = sys.bytes();
+            b[sem_off..sem_off + 4].copy_from_slice(&0u32.to_le_bytes());
+            for (i, w) in push.iter().enumerate() {
+                b[push_off + i * 4..push_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let (e0, e1) = chan::gp_entry(VA_SYS + push_off as u64, push.len() as u32);
+            b[ring_off..ring_off + 4].copy_from_slice(&e0.to_le_bytes());
+            b[ring_off + 4..ring_off + 8].copy_from_slice(&e1.to_le_bytes());
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        vram.wr32(g.r, userd + chan::USERD_GP_PUT, 1);
+        let _ = vram.rd32(g.r, userd); // flush the write to VRAM
+        let token = chan::doorbell_token(runlist, CHID);
+        g.r.wr(chan::DOORBELL, token);
+        println!(
+            "gpu:   submitted: {} dwords, GP_PUT 1, doorbell 0x{:08x}",
+            push.len(),
+            token
+        );
+
+        let sem = |sys: &mut Dma| {
+            u32::from_le_bytes(sys.bytes()[sem_off..sem_off + 4].try_into().unwrap())
+        };
+        let done = wait(2000, || sem(&mut sys) == PAYLOAD);
+        let gp_get = vram.rd32(g.r, userd + chan::USERD_GP_GET);
+        println!(
+            "gpu:   semaphore 0x{:08x} (want 0x{:08x}), USERD GP_GET {}",
+            sem(&mut sys),
+            PAYLOAD,
+            gp_get
+        );
+        // Whatever GSP-RM said meanwhile (a fault shows up here).
+        while let Some(Ok(msg)) = rpc::msgq_pop(g.shm.bytes()) {
+            g.seen += 1;
+            g.event(&msg)?;
+        }
+        if !done {
+            return Err("the copy engine did not release the semaphore within 2 s".into());
+        }
+        let mut bad = 0u32;
+        let mut first = None;
+        for off in (0..BYTES).step_by(4) {
+            let want = rpc::pattern(src + off) ^ 0x5A5A_0000;
+            let v = vram.rd32(g.r, dst + off);
+            if v != want {
+                bad += 1;
+                first.get_or_insert((off, v, want));
+            }
+        }
+        if let Some((off, v, want)) = first {
+            return Err(format!(
+                "the copy is wrong: {} of {} words, first at +0x{:x}: 0x{:08x} (wanted 0x{:08x})",
+                bad,
+                BYTES / 4,
+                off,
+                v,
+                want
+            ));
+        }
+        println!(
+            "gpu:   the GPU copied {} KiB of VRAM and every word matches",
+            BYTES >> 10
+        );
+        drop(mthdbuf);
+        Ok(())
+    })();
+    // Freeing the client tears down the channel, copy engine and VA space.
+    let freed = g.call(rpc::FN_FREE, &rpc::rm_free(client, client)).is_ok();
+    g.r.wr(rpc::BAR0_WINDOW, 0);
+    result?;
+    println!(
+        "gpu: stage 5 done: the GPU ran TweakOS's work (copy engine, channel {}){}",
+        CHID,
+        if freed { "" } else { " (client not freed)" }
+    );
+    drop(sys);
     Ok(())
 }
 

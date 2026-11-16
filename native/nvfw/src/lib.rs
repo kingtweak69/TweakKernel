@@ -13,6 +13,7 @@
 extern crate alloc;
 
 pub mod boot;
+pub mod chan;
 pub mod mmu;
 pub mod rpc;
 

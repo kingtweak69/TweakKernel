@@ -265,3 +265,54 @@ bus width, RAM type and L2 size should be, hold small values (as read from
 a photo: 3, 0, 0, 0x80?, 0x15, 0, 3). This firmware seems to leave those
 fields mostly unset. Nothing depends on them; they need a clearer reading
 before being decoded.
+
+## Stage 5: the GPU runs our work (`gpu nvidia boot`, 0.20.0)
+
+A copy-engine job submitted through a GPFIFO channel, following nouveau's
+GSP path for GB20x. The values come from NVIDIA's 570.144 headers, with
+layouts checked by gcc.
+
+1. **Page tables.** `nvfw::mmu` builds them in Hopper/Blackwell's MMU v3
+   format (PD4, PD3, PD2, PD1, dual-entry PD0, PT; 4 KiB pages) in driver
+   VRAM. They are written through the BAR0 window and read back. They map:
+   - 16 KiB of system memory (GPFIFO ring, push buffer, semaphore) at
+     VA 0x200000000;
+   - a 64 KiB VRAM source at 0x300000000;
+   - a 64 KiB VRAM destination at 0x300100000.
+2. **RM objects.** A second client, device and subdevice. Then:
+   - a `FERMI_VASPACE_A` (0x90f1), externally owned (flags 0x8);
+   - `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (0x801813) on the device:
+     root, 2 entries, VIDMEM;
+   - a TLB invalidate through BAR0 0xb830a0/a4/b0 (`tu102_vmm_flush`).
+3. **The copy engine.** It is picked from `FIFO_GET_DEVICE_INFO_TABLE`
+   (0x20801112) as nouveau picks its CE channel: the lowest runlist with a
+   copy engine and no graphics, skipping copy engines in the GRCE mask
+   (BAR0 0x1040d8). The method buffer size comes from
+   `CE_GET_FAULT_METHOD_BUFFER_SIZE` (0x20802a08).
+4. **The channel.** `BLACKWELL_CHANNEL_GPFIFO_B` (0xca6f), chid 1,
+   privileged. It uses the r570 368-byte `NV_CHANNEL_ALLOC_PARAMS`:
+   - instance block and USERD in VRAM;
+   - method buffer in system memory;
+   - 1024 GPFIFO entries.
+
+   Then BIND (0xa06f0104), GPFIFO_SCHEDULE (0xa06f0103), and a
+   `BLACKWELL_DMA_COPY_B` (0xcab5) object in the channel.
+5. **The job.** In the push buffer:
+   - SET_OBJECT on subchannel 4;
+   - the copy (`LAUNCH_DMA` 0x186);
+   - a semaphore release (`LAUNCH_DMA` 0x0c), as NVIDIA's UVM does it.
+
+   One GPFIFO entry, then GP_PUT = 1 in USERD+0x8c. The doorbell is
+   BAR0 0xbb0090, written with `1<<30 | runlist<<16 | chid`
+   (`gb202_chan_doorbell_handle`).
+6. **Checking.** The CPU polls the semaphore for 2 s, prints anything
+   GSP-RM posted (faults show up there), then compares the destination
+   word by word through the BAR0 window. Freeing the client tears the
+   whole thing down.
+
+Unproven, from the spec's open questions:
+- whether GSP-RM fills the instance block itself (nouveau also writes the
+  PDB fields first);
+- the copy engine and runlist numbering on GB207, which are read at run
+  time;
+- the one-launch versus two-launch semaphore.
