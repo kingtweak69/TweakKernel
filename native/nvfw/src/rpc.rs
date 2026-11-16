@@ -525,6 +525,54 @@ pub fn device_params(h_client: u32) -> [u8; 56] {
 pub const CTRL_GPU_GET_FERMI_GPC_INFO: u32 = 0x2080_0137;
 pub const CTRL_GPU_GET_FERMI_TPC_INFO: u32 = 0x2080_0138;
 
+// ---- stage 4: the driver's VRAM ----
+
+/// The VRAM regions that are the driver's to use, as nouveau decides
+/// (r535_gsp_get_static_info_fb): not reserved, not protected, and both
+/// compressible and ISO-capable. (base, size) pairs.
+pub fn driver_regions(si: &StaticInfo) -> Vec<(u64, u64)> {
+    si.regions
+        .iter()
+        .filter(|r| r.reserved == 0 && !r.protected && r.compressed && r.iso && r.limit >= r.base)
+        .map(|r| (r.base, r.limit + 1 - r.base))
+        .collect()
+}
+
+/// The BAR0 window into VRAM (NV_XAL_EP_BAR0_WINDOW on GH100 and later):
+/// the register takes the address >> 16, and 1 MiB of VRAM from there
+/// shows at BAR0 + 0x700000 (nv50_instobj_rd32_slow, gh100_instmem).
+pub const BAR0_WINDOW: u64 = 0x10FD40;
+pub const BAR0_WINDOW_DATA: u64 = 0x700000;
+pub const BAR0_WINDOW_SIZE: u64 = 1 << 20;
+
+/// Where to test VRAM: 256 MiB into the first driver region, and its last
+/// 1 MiB-aligned window, each needing `bytes` (at most 1 MiB).
+pub fn test_spots(regions: &[(u64, u64)], bytes: u64) -> Vec<u64> {
+    let Some(&(base, size)) = regions.first() else {
+        return Vec::new();
+    };
+    let align = |a: u64| a & !(BAR0_WINDOW_SIZE - 1);
+    let mut v = Vec::new();
+    let low = align(base + (256 << 20).min(size / 2));
+    if low >= base && low + bytes <= base + size {
+        v.push(low);
+    }
+    if size >= 2 * BAR0_WINDOW_SIZE {
+        let high = align(base + size - BAR0_WINDOW_SIZE);
+        if high >= base && high + bytes <= base + size && !v.contains(&high) {
+            v.push(high);
+        }
+    }
+    v
+}
+
+/// The test pattern word at VRAM address `addr`: different for every
+/// address and every spot, so a window pointing at the wrong place shows.
+pub fn pattern(addr: u64) -> u32 {
+    let x = addr.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (x >> 32) as u32 ^ x as u32 ^ 0xA5A5_5A5A
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +816,65 @@ mod tests {
             (CLIENT_HANDLE_BASE + 1, 0xFFFF_FFFF, &b"tweakos-gpu"[..])
         );
         assert_eq!(rd32(&rm_free(7, 7), 8), 7);
+    }
+
+    #[test]
+    fn stage4_regions_and_spots() {
+        let reg =
+            |base: u64, limit: u64, reserved: u64, compressed: bool, iso: bool, protected: bool| {
+                FbRegion {
+                    base,
+                    limit,
+                    reserved,
+                    performance: 0,
+                    compressed,
+                    iso,
+                    protected,
+                }
+            };
+        let si = StaticInfo {
+            name: Default::default(),
+            short_name: Default::default(),
+            fb_length: 0,
+            fb_bus_width: 0,
+            fb_ram_type: 0,
+            l2_cache_size: 0,
+            mobile: true,
+            // The GB207 laptop's regions (stage 3 on the hardware).
+            regions: vec![
+                reg(0, 0x1_e6e2_ffff, 0, true, true, false),
+                reg(0x1_e6e3_0000, 0x1_ed09_ffff, 0x627_0000, true, true, false),
+                reg(0x1_ed0a_0000, 0x1_ed0f_ffff, 0x6_0000, false, false, false),
+                reg(
+                    0x1_ed10_0000,
+                    0x1_fd6f_ffff,
+                    0x1060_0000,
+                    false,
+                    false,
+                    false,
+                ),
+            ],
+            bar1_pde: 0,
+            bar2_pde: 0,
+            h_internal_client: 0,
+            h_internal_device: 0,
+            h_internal_subdevice: 0,
+        };
+        let r = driver_regions(&si);
+        assert_eq!(r, vec![(0, 0x1_e6e3_0000)]);
+        let s = test_spots(&r, 64 << 10);
+        assert_eq!(s, vec![256 << 20, 0x1_e6d0_0000]);
+        assert!(
+            s.iter()
+                .all(|&a| a % BAR0_WINDOW_SIZE == 0 && a + (64 << 10) <= 0x1_e6e3_0000)
+        );
+        // A small region: half way in, and nothing beyond its end.
+        assert_eq!(
+            test_spots(&[(0x1000_0000, 1 << 20)], 64 << 10),
+            vec![0x1000_0000]
+        );
+        assert!(test_spots(&[], 4096).is_empty());
+        assert_ne!(pattern(0x1000_0000), pattern(0x1000_0004));
+        assert_ne!(pattern(0x1000_0000), pattern(0x1_e6d0_0000));
     }
 }

@@ -702,6 +702,83 @@ fn stage3(g: &mut Gsp) -> Result<(), String> {
         .unwrap_or(0);
     println!("gpu:   client freed (status 0x{:x})", st);
     println!("gpu: stage 3 done: the GPU described itself and took a driver session");
+    stage4(g, &si)
+}
+
+/// Stage 4: VRAM from the CPU. Through the BAR0 window, 64 KiB patterns go
+/// to two places in the driver's own VRAM (the regions nouveau keeps for
+/// itself, never the firmware's), then both are read back: the second
+/// write moves the window away, so the first read also shows the data
+/// stayed put in VRAM.
+fn stage4(g: &mut Gsp, si: &rpc::StaticInfo) -> Result<(), String> {
+    const BYTES: u64 = 64 << 10;
+    let regions = rpc::driver_regions(si);
+    for (base, size) in &regions {
+        println!(
+            "gpu: stage 4: driver VRAM 0x{:x}-0x{:x} ({} MiB)",
+            base,
+            base + size - 1,
+            size >> 20
+        );
+    }
+    let spots = rpc::test_spots(&regions, BYTES);
+    if spots.is_empty() {
+        return Err("no VRAM region is the driver's".into());
+    }
+    let saved = g.r.rd(rpc::BAR0_WINDOW);
+    let set_window = |r: &mut Regs, addr: u64| -> Result<(), String> {
+        r.wr(rpc::BAR0_WINDOW, (addr >> 16) as u32);
+        let back = r.rd(rpc::BAR0_WINDOW);
+        if back != (addr >> 16) as u32 {
+            return Err(format!(
+                "the BAR0 window register reads 0x{:x}, not 0x{:x}",
+                back,
+                addr >> 16
+            ));
+        }
+        Ok(())
+    };
+    for &spot in &spots {
+        set_window(g.r, spot)?;
+        for off in (0..BYTES).step_by(4) {
+            g.r.wr(rpc::BAR0_WINDOW_DATA + off, rpc::pattern(spot + off));
+        }
+    }
+    let mut result = Ok(());
+    for &spot in &spots {
+        set_window(g.r, spot)?;
+        let mut bad = 0u32;
+        let mut first = None;
+        for off in (0..BYTES).step_by(4) {
+            let v = g.r.rd(rpc::BAR0_WINDOW_DATA + off);
+            if v != rpc::pattern(spot + off) {
+                bad += 1;
+                first.get_or_insert((off, v));
+            }
+        }
+        match first {
+            None => println!(
+                "gpu:   VRAM 0x{:x}: {} KiB written and read back intact",
+                spot,
+                BYTES >> 10
+            ),
+            Some((off, v)) => {
+                println!(
+                    "gpu:   VRAM 0x{:x}: {} of {} words wrong, first at +0x{:x}: 0x{:08x} (wanted 0x{:08x})",
+                    spot,
+                    bad,
+                    BYTES / 4,
+                    off,
+                    v,
+                    rpc::pattern(spot + off)
+                );
+                result = Err(String::from("VRAM did not hold the pattern"));
+            }
+        }
+    }
+    g.r.wr(rpc::BAR0_WINDOW, saved);
+    result?;
+    println!("gpu: stage 4 done: TweakOS wrote the GPU's memory and read it back");
     Ok(())
 }
 

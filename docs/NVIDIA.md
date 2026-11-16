@@ -222,3 +222,30 @@ Not right yet: bus width read 0, RAM type 128 and L2 0. On this firmware
 those fields sit differently from nouveau's r570 header (the name, right
 after them, reads correctly). `gpu nvidia boot` now prints the raw bytes
 from fb_length to the name, so the next run shows the real layout.
+
+## Stage 4: VRAM from the CPU (`gpu nvidia boot`, 0.20.0)
+
+Under GSP-RM, the driver manages its own VRAM, as nouveau does
+(`r535_gsp_get_static_info_fb`). The regions that are its to use are the
+ones that are:
+- not reserved;
+- not protected;
+- both compressible and ISO-capable.
+
+On the GB207 that is region 0, 0x0-0x1e6e2ffff (7790 MiB). The other three
+regions are the firmware's.
+
+Stage 4 writes VRAM through the BAR0 window, as nouveau's slow instmem
+path does:
+- `NV_XAL_EP_BAR0_WINDOW` (0x10fd40) takes the VRAM address >> 16;
+- 1 MiB from there shows at BAR0 + 0x700000.
+
+It writes 64 KiB of an address-dependent pattern at 256 MiB, and again in
+the last 1 MiB window of region 0. Then it reads both back and puts the
+window register back. Writing the second spot moves the window away, so
+reading the first one back also shows the data stayed in VRAM.
+
+Next (stage 5): BAR1. RM gives the driver BAR1's page directory
+(`bar1PdeBase`); the driver fills in Hopper's MMU page tables in VRAM for
+fast linear CPU access. Then come channels, so the GPU itself works on
+that memory.
