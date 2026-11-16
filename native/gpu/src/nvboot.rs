@@ -615,10 +615,9 @@ fn stage3(g: &mut Gsp) -> Result<(), String> {
     // firmware's layout of these fields differs from nouveau's header.
     // The raw bytes (fb_length to the name) settle it.
     let mut raw = String::from("gpu:   raw 1224..1260:");
-    for (i, c) in m.payload[1224..1260].chunks(4).enumerate() {
+    for c in m.payload[1224..1260].chunks(4) {
         raw.push_str(&format!(
-            "{}{:08x}",
-            if i == 0 { " " } else { " " },
+            " {:08x}",
             u32::from_le_bytes(c.try_into().unwrap())
         ));
     }
