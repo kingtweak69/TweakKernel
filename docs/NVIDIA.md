@@ -249,3 +249,19 @@ Next (stage 5): BAR1. RM gives the driver BAR1's page directory
 (`bar1PdeBase`); the driver fills in Hopper's MMU page tables in VRAM for
 fast linear CPU access. Then come channels, so the GPU itself works on
 that memory.
+
+## Stage 4 result on the laptop (0.20.0)
+
+Both 64 KiB patterns came back intact:
+- 0x10000000;
+- 0x1e6d00000, the last 1 MiB window of region 0.
+
+TweakOS reads and writes the GPU's VRAM. The driver's VRAM is 0x0-0x1e6e2ffff
+(7790 MiB).
+
+The raw `GspStaticConfigInfo` words from offset 1224 start with
+fb_length = 0x1fd700000 (8151 MiB, as expected). The words after it, where
+bus width, RAM type and L2 size should be, hold small values (as read from
+a photo: 3, 0, 0, 0x80?, 0x15, 0, 3). This firmware seems to leave those
+fields mostly unset. Nothing depends on them; they need a clearer reading
+before being decoded.
