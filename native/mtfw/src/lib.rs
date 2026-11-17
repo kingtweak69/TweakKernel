@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+pub mod wlan;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
