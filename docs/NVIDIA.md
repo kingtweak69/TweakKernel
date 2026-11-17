@@ -326,3 +326,26 @@ stopped the run. With GSP-RM the CPU may not own that register. The
 driver now waits 2 s, prints what the register reads, asks RM instead
 (`NV0080_CTRL_CMD_DMA_INVALIDATE_TLB`, 0x80180c, {hVASpace, ALL}), and
 goes on even if that fails: a fresh address space has nothing cached.
+
+### Stage 5, second run on the laptop
+
+The TLB invalidate register reads 0xffffffff with GSP-RM running (the CPU
+cannot reach it); RM's `DMA_INVALIDATE_TLB` worked. The engine list came
+back, then the method buffer's DMA allocation failed: the gpu program had
+used all 64 of its VM regions. The kernel now allows 256 (0.20.0, 80e6883).
+
+### Stage 5 result on the laptop (third run)
+
+    engines (RM type@runlist): 1@0 31@4 25@5 1d@9 9@0 d@13 10@16 36@17 3e@21 2d@21
+    copy engine 4 (NV2080 type 0xd) on runlist 13; method buffer 16384 bytes
+    channel 1 allocated, bound, scheduled; copy engine object 0xcab5
+    submitted: 18 dwords, GP_PUT 1, doorbell 0x400d0001
+    semaphore 0x7ea40001 (want 0x7ea40001), USERD GP_GET 0
+    the GPU copied 64 KiB of VRAM and every word matches
+    stage 5 done: the GPU ran TweakOS's work (copy engine, channel 1)
+
+The GPU executes work TweakOS submits: our page tables, our channel, our
+push buffer, its copy engine. (USERD's GP_GET reads 0: the copy finished,
+so RM's USERD copy just was not written back yet; the semaphore is what
+counts.) Next: BAR1 mappings for fast CPU access to VRAM, then the
+graphics engine (class 0xcd97 on Blackwell) and the display.
