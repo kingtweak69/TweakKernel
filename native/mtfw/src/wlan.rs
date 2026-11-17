@@ -197,7 +197,7 @@ impl ScanList {
     /// Strongest first.
     pub fn sorted(&self) -> Vec<&(Bss, i8)> {
         let mut v: Vec<_> = self.entries.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|e| core::cmp::Reverse(e.1));
         v
     }
 }
