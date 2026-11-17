@@ -10,6 +10,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
+use mtfw::scan as sc;
+use mtfw::wlan::{self, ScanList};
 use mtfw::{Event, Kind, Reg, Seq, addr, cmd, desc, sem, wfdma};
 use tweak_rt::pci::{self, Dma, Mmio};
 use tweak_rt::{fs, println, time};
@@ -40,6 +42,8 @@ struct Ring {
     at: usize,
     head: usize,
     tail: usize,
+    /// Dropping the rest of a frame that took several buffers.
+    cont: bool,
 }
 
 pub struct Chip {
@@ -64,6 +68,12 @@ pub struct Chip {
     pub rev: u32,
     pub mac: [u8; 6],
     pub version: String,
+    /// From the NIC capability's PHY element.
+    pub antenna_mask: u8,
+    pub has_5g: bool,
+    /// Frames and events seen outside a command's reply, for the report.
+    pub stray: usize,
+    scan_seq: u8,
 }
 
 fn dma(size: usize, contiguous: bool) -> Result<(Dma, *mut u8), String> {
@@ -321,20 +331,31 @@ impl Chip {
         }
     }
 
-    /// The next received buffer on RX0 or RX4, reposting its slot.
-    fn rx_take(&mut self) -> Option<Vec<u8>> {
-        for k in 0..2 {
-            let mut r =
-                core::mem::replace(if k == 0 { &mut self.rx0 } else { &mut self.rx4 }, dummy());
-            let mut got = None;
+    /// The next received buffer on ring `k` (0 RX0, 1 RX4, 2 RX2),
+    /// reposting its slot. Frames over several buffers are dropped.
+    fn rx_ring(&mut self, k: usize) -> Option<Vec<u8>> {
+        loop {
+            let slot = match k {
+                0 => &mut self.rx0,
+                1 => &mut self.rx4,
+                _ => &mut self.rx2,
+            };
+            let mut r = core::mem::replace(slot, dummy());
             let t = r.tail;
             let ctrl = self.d32(&r, t, 1);
-            if ctrl & desc::DMA_DONE != 0 {
+            let mut got = None;
+            let empty = ctrl & desc::DMA_DONE == 0;
+            if !empty {
                 fence(Ordering::SeqCst);
                 let len = desc::len0(ctrl).min(RX_BUF);
                 let va = self.rx_bufs[k].1;
                 let data = unsafe { core::slice::from_raw_parts(va.add(t * RX_BUF), len) };
-                if ctrl & desc::RX_DROP == 0 {
+                let last = ctrl & desc::LAST_SEC0 != 0;
+                if r.cont {
+                    r.cont = !last;
+                } else if !last {
+                    r.cont = true;
+                } else if ctrl & desc::RX_DROP == 0 {
                     got = Some(data.to_vec());
                 }
                 r.tail = (t + 1) % r.n;
@@ -342,16 +363,20 @@ impl Chip {
                 fence(Ordering::SeqCst);
                 self.wr(r.reg + 8, r.head as u32);
             }
-            if k == 0 {
-                self.rx0 = r;
-            } else {
-                self.rx4 = r;
+            match k {
+                0 => self.rx0 = r,
+                1 => self.rx4 = r,
+                _ => self.rx2 = r,
             }
-            if got.is_some() {
+            if got.is_some() || empty {
                 return got;
             }
         }
-        None
+    }
+
+    /// The next buffer on the event rings (RX0, RX4).
+    fn rx_take(&mut self) -> Option<Vec<u8>> {
+        self.rx_ring(0).or_else(|| self.rx_ring(1))
     }
 
     /// Sends an MCU command on TX17; with `wait`, returns the reply
@@ -359,6 +384,33 @@ impl Chip {
     fn mcu(&mut self, cid: u8, kind: Kind, payload: &[u8], wait: bool) -> Result<Vec<u8>, String> {
         let seq = self.seq.take();
         let m = mtfw::command(cid, kind, seq, payload);
+        let label = match kind {
+            Kind::Ext(e) => format!("EXT 0x{:02x}", e),
+            _ => format!("0x{:02x}", cid),
+        };
+        self.send(&m, seq, &label, wait)
+    }
+
+    /// A UNI command; checks the reply's status.
+    fn uni(&mut self, cid: u16, payload: &[u8]) -> Result<(), String> {
+        let seq = self.seq.take();
+        let m = mtfw::uni_command(cid, seq, payload);
+        let r = self.send(&m, seq, &format!("UNI 0x{:02x}", cid), true)?;
+        if r.len() < 0x2C || r[0x24] as u16 != cid & 0xFF {
+            return Err(format!(
+                "UNI 0x{:02x}: unexpected reply ({} bytes)",
+                cid,
+                r.len()
+            ));
+        }
+        let status = u32::from_le_bytes([r[0x28], r[0x29], r[0x2A], r[0x2B]]);
+        if status != 0 {
+            return Err(format!("UNI 0x{:02x} failed: status 0x{:x}", cid, status));
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, m: &[u8], seq: u8, label: &str, wait: bool) -> Result<Vec<u8>, String> {
         if m.len() > MSG_SLOT {
             return Err("MCU command too long".into());
         }
@@ -382,6 +434,10 @@ impl Chip {
                 let Some(e) = Event::parse(&b) else { continue };
                 if !e.is_mcu_event() || e.unsolicited() {
                     other += 1;
+                    self.stray += 1;
+                    if e.is_mcu_event() && e.eid == sc::EVENT_COREDUMP {
+                        return Err("the firmware crashed (coredump event)".into());
+                    }
                     continue;
                 }
                 if e.seq == seq {
@@ -391,8 +447,8 @@ impl Chip {
             }
             if time::ticks() >= end {
                 return Err(format!(
-                    "no reply to MCU command 0x{:02x} (seq {}; {} other buffers; MISC 0x{:08x}, TX17 CPU {} DMA {})",
-                    cid,
+                    "no reply to MCU command {} (seq {}; {} other buffers; MISC 0x{:08x}, TX17 CPU {} DMA {})",
+                    label,
                     seq,
                     other,
                     self.crd(addr::CONN_ON_MISC),
@@ -568,8 +624,232 @@ impl Chip {
             }
         }
         self.mac = cap.mac.ok_or("the firmware gave no MAC address")?;
+        if let Some((_, phy)) = cap.elements.iter().find(|(t, d)| *t == 8 && d.len() >= 11) {
+            let nss = phy[4].clamp(1, 4);
+            self.antenna_mask = ((1u16 << nss) - 1) as u8;
+            self.has_5g = phy[10] & 2 != 0;
+        }
         Ok(())
     }
+}
+
+impl Chip {
+    /// The MAC's own registers (mt7921_mac_init), band 0 and band 1.
+    fn mac_init(&mut self) -> Result<(), String> {
+        let rmw = |c: &Chip, a: u32, clear: u32, set: u32| {
+            let o = c.creg(a);
+            c.wr(o, (c.rd(o) & !clear) | set);
+        };
+        rmw(self, 0x820C_D004, 0xFFF8, 1536 << 3); // MDP_DCR1: max RX length
+        rmw(self, 0x820C_D000, 0, 1 << 15);
+        rmw(self, 0x820C_D000, 0, 1 << 19); // RX header translation (data)
+        for idx in 0..20 {
+            self.wtbl_clear(idx)?;
+        }
+        for band in [0u32, 0x10000] {
+            rmw(self, 0x820E_40F4 + band, 0x3F, 0x3F);
+            rmw(self, 0x820E_40F4 + band, 0, (1 << 18) | (1 << 17));
+            rmw(self, 0x820E_53C4 + band, 0, 1 << 30);
+            rmw(self, 0x820E_5380 + band, 0, 1 << 30);
+            rmw(self, 0x820E_D004 + band, 0, 1 << 8);
+            rmw(self, 0x820E_D004 + band, 0, 1 << 9);
+            rmw(self, 0x820E_7000 + band, 0xFFF8, 1536 << 3);
+            rmw(self, 0x820E_7000 + band, 1 << 23, 0); // no group 5 in RXDs
+            rmw(self, 0x820E_9008 + band, 0xC300_0000, 0x0300_0000);
+        }
+        Ok(())
+    }
+
+    fn wtbl_clear(&mut self, idx: u32) -> Result<(), String> {
+        let o = self.creg(0x820D_4230);
+        self.wr(o, (self.rd(o) & !0x3FF) | idx | (1 << 12));
+        if !wait_ms(20, || self.rd(o) & (1 << 31) == 0) {
+            return Err(format!("WTBL clear {} did not finish", idx));
+        }
+        Ok(())
+    }
+
+    /// Everything between "firmware running" and "ready to scan", as
+    /// Linux's mt7921 init, start and add_interface do it.
+    pub fn radio_up(&mut self) -> Result<(), String> {
+        self.mcu(
+            0,
+            Kind::Ext(cmd::EXT_EFUSE_BUFFER_MODE),
+            &sc::EFUSE_MODE,
+            true,
+        )?;
+        self.mac_init()?;
+        self.mcu(
+            0,
+            Kind::Ext(cmd::EXT_PROTECT_CTRL),
+            &sc::rts_threshold(),
+            true,
+        )?;
+        // Polled driver: no deep sleep, ever.
+        self.mcu(
+            cmd::CHIP_CONFIG,
+            Kind::CeSet,
+            &sc::chip_config("KeepFullPwr 1"),
+            false,
+        )?;
+        self.mcu(0, Kind::Ext(cmd::EXT_MAC_INIT_CTRL), &sc::MAC_ENABLE, true)?;
+        self.mcu(
+            cmd::SET_CHAN_DOMAIN,
+            Kind::CeSet,
+            &sc::chan_domain(self.has_5g),
+            false,
+        )?;
+        self.mcu(
+            0,
+            Kind::Ext(cmd::EXT_SET_RX_PATH),
+            &sc::rx_path(self.antenna_mask),
+            true,
+        )?;
+        let mut bands = alloc::vec![false];
+        if self.has_5g {
+            bands.push(true);
+        }
+        let last_band = *bands.last().unwrap_or(&false);
+        for five in bands {
+            for m in sc::txpower_messages(five, 40, five == last_band) {
+                self.mcu(cmd::SET_RATE_TX_POWER, Kind::CeSet, &m, false)?;
+                // Linux reads a register after each one: pacing for the PSE.
+                self.mcu(
+                    cmd::REG_READ,
+                    Kind::CeQuery,
+                    &sc::reg_read(0x820C_8000),
+                    true,
+                )?;
+            }
+        }
+        self.wtbl_clear(sc::STA_WCID as u32)?;
+        self.uni(cmd::UNI_DEV_INFO_UPDATE, &sc::dev_info(self.mac))?;
+        self.uni(cmd::UNI_BSS_INFO_UPDATE, &sc::bss_info_basic())?;
+        self.mcu(cmd::SET_RX_FILTER, Kind::CeSet, &sc::rx_filter(), false)?;
+        println!(
+            "wifi: radio on ({} antennas, {}), interface {} ready",
+            self.antenna_mask.count_ones(),
+            if self.has_5g {
+                "2.4 and 5 GHz"
+            } else {
+                "2.4 GHz"
+            },
+            mac_text(&self.mac)
+        );
+        Ok(())
+    }
+
+    /// A firmware scan of every world channel; the networks heard.
+    pub fn scan(&mut self, active: bool) -> Result<ScanList, String> {
+        self.scan_seq = (self.scan_seq % 0x7F) + 1;
+        let seq = self.scan_seq;
+        let req = sc::hw_scan(seq, active, self.has_5g);
+        self.mcu(cmd::START_HW_SCAN, Kind::CeSet, &req, false)?;
+        println!(
+            "wifi: scanning ({}, {} channels)...",
+            if active { "active" } else { "passive" },
+            if self.has_5g { 38 } else { 13 }
+        );
+        let mut list = ScanList::default();
+        let (mut frames, mut beacons, mut events) = (0usize, 0usize, 0usize);
+        let mut done: Option<sc::ScanDone> = None;
+        let mut drain_until = 0u64;
+        let end = time::ticks() + 2500; // 25 s
+        loop {
+            let mut any = false;
+            for k in [2usize, 0, 1] {
+                while let Some(b) = self.rx_ring(k) {
+                    any = true;
+                    if sc::is_frame(&b) {
+                        frames += 1;
+                        if let Some(f) = sc::rx_frame(&b)
+                            && !f.translated
+                            && let Some(bss) = wlan::parse_beacon(f.frame)
+                        {
+                            beacons += 1;
+                            list.add(bss, f.rssi.unwrap_or(-100));
+                        }
+                        continue;
+                    }
+                    let Some(e) = Event::parse(&b) else { continue };
+                    if !e.is_mcu_event() {
+                        continue;
+                    }
+                    events += 1;
+                    if e.eid == sc::EVENT_COREDUMP {
+                        return Err("the firmware crashed during the scan (coredump event)".into());
+                    }
+                    if e.eid == sc::EVENT_SCAN_DONE && done.is_none() {
+                        done = Some(
+                            sc::scan_done(b.get(mtfw::RXD_LEN..).unwrap_or(&[])).unwrap_or(
+                                sc::ScanDone {
+                                    seq,
+                                    beacons: 0,
+                                    beacons_2g: 0,
+                                    beacons_5g: 0,
+                                    channels: 0,
+                                },
+                            ),
+                        );
+                        drain_until = time::ticks() + 30;
+                    }
+                }
+            }
+            let now = time::ticks();
+            if done.is_some() && now >= drain_until {
+                break;
+            }
+            if now >= end {
+                let _ = self.mcu(cmd::CANCEL_HW_SCAN, Kind::CeSet, &[seq, 0, 0, 0], false);
+                println!(
+                    "wifi: (no scan-done event after 25 s; {} frames, {} events, RX2 CPU {} DMA {})",
+                    frames,
+                    events,
+                    self.rx2.head,
+                    self.rd(self.rx2.reg + 0xC)
+                );
+                break;
+            }
+            if !any {
+                time::sleep_ticks(1);
+            }
+        }
+        if let Some(d) = &done {
+            println!(
+                "wifi: scan done: the firmware heard {} beacons ({} at 2.4 GHz, {} at 5 GHz); {} frames received, {} beacons parsed",
+                d.beacons, d.beacons_2g, d.beacons_5g, frames, beacons
+            );
+        }
+        Ok(list)
+    }
+}
+
+/// `net wifi scan [--active]`: stage 2.
+pub fn scan(active: bool) -> Result<(), String> {
+    let mut c = open()?;
+    c.radio_up()?;
+    let list = c.scan(active)?;
+    let nets = list.sorted();
+    if nets.is_empty() {
+        println!("wifi: no networks heard");
+        return Ok(());
+    }
+    println!("wifi: {} networks:", nets.len());
+    println!("wifi:   signal   ch  security    name");
+    for (b, rssi) in nets {
+        let ch = match b.channel {
+            Some(c) => format!("{}", c),
+            None => "?".into(),
+        };
+        println!(
+            "wifi:   {:>4} dBm {:>3}  {:<10}  {}",
+            rssi,
+            ch,
+            b.security.name(),
+            b.ssid_text()
+        );
+    }
+    Ok(())
 }
 
 fn dummy() -> Ring {
@@ -579,6 +859,7 @@ fn dummy() -> Ring {
         at: 0,
         head: 0,
         tail: 0,
+        cont: false,
     }
 }
 
@@ -619,6 +900,7 @@ pub fn open() -> Result<Chip, String> {
             at,
             head: 0,
             tail: 0,
+            cont: false,
         };
         at += n * 16;
         r
@@ -656,6 +938,10 @@ pub fn open() -> Result<Chip, String> {
         rev: 0,
         mac: [0; 6],
         version: String::new(),
+        antenna_mask: 0x3,
+        has_5g: true,
+        stray: 0,
+        scan_seq: 0,
     };
     c.power_up()?;
     c.dma_init()?;

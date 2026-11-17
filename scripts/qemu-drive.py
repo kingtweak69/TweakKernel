@@ -70,6 +70,7 @@ SCRIPT = [
     ("rm /Users/test-ca.pem", None),
     # Wi-Fi: QEMU has no MT7922; the command is there and says so.
     ("net wifi", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),
+    ("net wifi scan", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),
     # 0.20.0: the time zone and a local-time hardware clock (CLOCK_ADJUST),
     # then back to UTC so the later boots' checks are unchanged.
     ("clock zone America/New_York", ["America/New_York", "hardware clock: UTC"]),

@@ -9,6 +9,7 @@
 //!                               followed); prints the start of the body, or
 //!                               saves all of it to FILE
 //!   net wifi                    start the MT7922 Wi-Fi chip: firmware, MAC
+//!   net wifi scan [--active]    list the Wi-Fi networks around
 //!   net config                  show the saved address settings
 //!   net config --ip A.B.C.D/N --gw G [--dns D[,D2]]
 //!                               save a static address (used instead of DHCP
@@ -660,7 +661,7 @@ fn main() -> i32 {
     let mut dns: Option<Vec<Ipv4Address>> = None;
     let mut ip: Option<Ipv4Cidr> = None;
     let mut gw: Option<Ipv4Address> = None;
-    let usage = "usage: net | net wifi | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
+    let usage = "usage: net | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
                  (every command also takes --dns IP[,IP2], --ip A.B.C.D/N and --gw IP)";
     let mut i = 1;
     while i < args.len() {
@@ -707,7 +708,12 @@ fn main() -> i32 {
         }
     }
     if pos.first().copied() == Some("wifi") {
-        return match mt7922::status() {
+        let r = match pos.get(1).copied() {
+            None => mt7922::status(),
+            Some("scan") => mt7922::scan(args.contains(&"--active")),
+            Some(_) => Err("usage: net wifi [scan [--active]]".into()),
+        };
+        return match r {
             Ok(()) => 0,
             Err(e) => {
                 println!("wifi: stopped: {}", e);

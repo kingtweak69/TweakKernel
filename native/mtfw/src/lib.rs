@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+pub mod scan;
 pub mod wlan;
 
 use alloc::string::String;
@@ -440,8 +441,24 @@ pub mod cmd {
     pub const PATCH_FINISH_REQ: u8 = 0x07;
     pub const PATCH_SEM_CONTROL: u8 = 0x10;
     pub const FW_SCATTER: u8 = 0xEE;
-    /// CE command.
+    /// CE commands.
     pub const GET_NIC_CAPAB: u8 = 0x8A;
+    pub const START_HW_SCAN: u8 = 0x03;
+    pub const SET_RX_FILTER: u8 = 0x0A;
+    pub const SET_CHAN_DOMAIN: u8 = 0x0F;
+    pub const CANCEL_HW_SCAN: u8 = 0x1B;
+    pub const SET_RATE_TX_POWER: u8 = 0x5D;
+    pub const REG_READ: u8 = 0xC0;
+    pub const FWLOG_2_HOST: u8 = 0xC5;
+    pub const CHIP_CONFIG: u8 = 0xCA;
+    /// EXT commands (cid 0xED, this extended id).
+    pub const EXT_EFUSE_BUFFER_MODE: u8 = 0x21;
+    pub const EXT_PROTECT_CTRL: u8 = 0x3E;
+    pub const EXT_MAC_INIT_CTRL: u8 = 0x46;
+    pub const EXT_SET_RX_PATH: u8 = 0x4E;
+    /// UNI commands.
+    pub const UNI_DEV_INFO_UPDATE: u16 = 0x01;
+    pub const UNI_BSS_INFO_UPDATE: u16 = 0x02;
 }
 
 /// PATCH_SEM_CONTROL replies.
@@ -470,12 +487,14 @@ impl Seq {
     }
 }
 
-/// Kind of a command: plain (legacy), or CE (set, or query).
+/// Kind of a command: plain (legacy), CE (set, or query), or EXT (cid
+/// 0xED with this extended id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Legacy,
     CeSet,
     CeQuery,
+    Ext(u8),
 }
 
 pub const TXD_LEN: usize = 64;
@@ -489,15 +508,37 @@ pub fn command(cid: u8, kind: Kind, seq: u8, payload: &[u8]) -> Vec<u8> {
     m[4..8].copy_from_slice(&0x8001_0000u32.to_le_bytes());
     m[0x20..0x22].copy_from_slice(&((total - 32) as u16).to_le_bytes());
     m[0x22..0x24].copy_from_slice(&0x8000u16.to_le_bytes());
-    m[0x24] = cid;
+    m[0x24] = if let Kind::Ext(_) = kind { 0xED } else { cid };
     m[0x25] = 0xA0;
     m[0x26] = match kind {
         Kind::Legacy => 3,
-        Kind::CeSet => 1,
+        Kind::CeSet | Kind::Ext(_) => 1,
         Kind::CeQuery => 0,
     };
     m[0x27] = seq;
+    if let Kind::Ext(ext) = kind {
+        m[0x29] = ext;
+        m[0x2B] = 1;
+    }
     m[TXD_LEN..].copy_from_slice(payload);
+    m
+}
+
+pub const UNI_TXD_LEN: usize = 48;
+
+/// A UNI command with its 48-byte TXD (struct mt76_connac2_mcu_uni_txd).
+pub fn uni_command(cid: u16, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let total = UNI_TXD_LEN + payload.len();
+    let mut m = alloc::vec![0u8; total];
+    let txd0 = (total as u32 & 0xFFFF) | (2 << 23) | (0x20 << 25);
+    m[0..4].copy_from_slice(&txd0.to_le_bytes());
+    m[4..8].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+    m[0x20..0x22].copy_from_slice(&((total - 32) as u16).to_le_bytes());
+    m[0x22..0x24].copy_from_slice(&cid.to_le_bytes());
+    m[0x25] = 0xA0;
+    m[0x27] = seq;
+    m[0x2B] = 0x07; // ACK | UNI | SET
+    m[UNI_TXD_LEN..].copy_from_slice(payload);
     m
 }
 

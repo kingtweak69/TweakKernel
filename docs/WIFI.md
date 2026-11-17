@@ -49,3 +49,22 @@ in `/TweakOS/Firmware/mediatek` on the stick whenever they are there.
 
 `net wifi` prints each step; on a failure it prints `wifi: stopped:` with
 the registers that tell where.
+
+### Stage 2: the scan (`net wifi scan [--active]`)
+
+After the firmware is up, as Linux's mt7921 init, start and add_interface:
+EFUSE_BUFFER_MODE (calibration from the eFuse), the MAC registers
+(mt7921_mac_init: RX length 1536, no RXD group 5), the RTS threshold,
+"KeepFullPwr 1" (no deep sleep: the driver is polled), MAC_INIT_CTRL (band
+0 on), the world channel domain, SET_RX_PATH (channel 1, the antennas the
+PHY capability reports), TX power tables for both bands (each message
+followed by a register read, as Linux paces them), then the station
+interface (UNI DEV_INFO and BSS_INFO basic, 48-byte UNI header) and the RX
+filter.
+
+START_HW_SCAN lists the 13 2.4 GHz and 25 5 GHz world channels; passive by
+default (listening for beacons), `--active` also sends probe requests.
+Frames come in on RX2: the RXD (with groups 4, 1, 2, 3 when present) is
+parsed by `mtfw::scan::rx_frame`, beacons and probe responses by
+`mtfw::wlan`. The scan ends with the SCAN_DONE event (0x0D), whose beacon
+counts are printed next to what the host received.
