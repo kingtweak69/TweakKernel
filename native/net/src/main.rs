@@ -10,6 +10,8 @@
 //!                               saves all of it to FILE
 //!   net wifi                    start the MT7922 Wi-Fi chip: firmware, MAC
 //!   net wifi scan [--active]    list the Wi-Fi networks around
+//!   net wifi connect NAME --password PASSWORD
+//!                               join a WPA2 network
 //!   net config                  show the saved address settings
 //!   net config --ip A.B.C.D/N --gw G [--dns D[,D2]]
 //!                               save a static address (used instead of DHCP
@@ -711,7 +713,19 @@ fn main() -> i32 {
         let r = match pos.get(1).copied() {
             None => mt7922::status(),
             Some("scan") => mt7922::scan(args.contains(&"--active")),
-            Some(_) => Err("usage: net wifi [scan [--active]]".into()),
+            Some("connect") => {
+                let pw = args
+                    .iter()
+                    .position(|a| *a == "--password")
+                    .and_then(|i| args.get(i + 1).copied());
+                match (pos.get(2).copied(), pw) {
+                    (Some(name), Some(pw)) if name != "--password" => mt7922::connect(name, pw),
+                    _ => Err("usage: net wifi connect NAME --password PASSWORD".into()),
+                }
+            }
+            Some(_) => {
+                Err("usage: net wifi [scan [--active] | connect NAME --password PASSWORD]".into())
+            }
         };
         return match r {
             Ok(()) => 0,

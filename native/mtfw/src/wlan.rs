@@ -45,6 +45,12 @@ pub struct Bss {
     pub channel: Option<u8>,
     pub security: Security,
     pub beacon_interval: u16,
+    /// Supported and extended rates as sent (500 kb/s units, 0x80 = basic).
+    pub rates: Vec<u8>,
+    /// The DTIM period from the TIM element (1 when absent).
+    pub dtim: u8,
+    /// The AP does WMM (QoS).
+    pub wmm: bool,
 }
 
 impl Bss {
@@ -133,6 +139,9 @@ pub fn parse_beacon(f: &[u8]) -> Option<Bss> {
     let mut channel = None;
     let mut rsn: Option<Vec<u8>> = None;
     let mut wpa1 = false;
+    let mut rates = Vec::new();
+    let mut dtim = 1;
+    let mut wmm = false;
     for (id, d) in elements(&body[12..]) {
         match id {
             0 => ssid = d.to_vec(),
@@ -140,6 +149,9 @@ pub fn parse_beacon(f: &[u8]) -> Option<Bss> {
             61 if !d.is_empty() && channel.is_none() => channel = Some(d[0]),
             48 => rsn = Some(rsn_akms(d)),
             221 if d.len() >= 4 && d[..3] == OUI_MS && d[3] == 1 => wpa1 = true,
+            221 if d.len() >= 4 && d[..3] == OUI_MS && d[3] == 2 => wmm = true,
+            1 | 50 => rates.extend_from_slice(d),
+            5 if d.len() >= 2 && d[1] != 0 => dtim = d[1],
             _ => {}
         }
     }
@@ -169,6 +181,9 @@ pub fn parse_beacon(f: &[u8]) -> Option<Bss> {
         channel,
         security,
         beacon_interval,
+        rates,
+        dtim,
+        wmm,
     })
 }
 

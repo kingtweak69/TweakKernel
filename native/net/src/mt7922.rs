@@ -10,6 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
+use mtfw::conn as cn;
 use mtfw::scan as sc;
 use mtfw::wlan::{self, ScanList};
 use mtfw::{Event, Kind, Reg, Seq, addr, cmd, desc, sem, wfdma};
@@ -74,6 +75,10 @@ pub struct Chip {
     /// Frames and events seen outside a command's reply, for the report.
     pub stray: usize,
     scan_seq: u8,
+    /// TX0 frame slots, the next one, and the last TX-free status per slot.
+    txb: Option<(Dma, *mut u8)>,
+    tx_next: usize,
+    tx_status: [Option<u8>; TX_SLOTS],
 }
 
 fn dma(size: usize, contiguous: bool) -> Result<(Dma, *mut u8), String> {
@@ -852,6 +857,390 @@ pub fn scan(active: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// TX0 slots for frames: the 64-byte TXWI, then the frame, in one page.
+const TX_SLOTS: usize = 64;
+const TX_SLOT: usize = 4096;
+
+/// What a receive ring delivered.
+enum Rx {
+    /// An 802.11 frame (raw, not translated).
+    Frame(Vec<u8>),
+    /// TX-free: (token, status) per frame.
+    TxFree(Vec<(u16, u8)>),
+    /// An MCU event (36-byte header first).
+    Event(Vec<u8>, Event),
+}
+
+impl Chip {
+    /// The next thing received on any ring (RX2 first).
+    fn rx_next(&mut self) -> Option<Rx> {
+        for k in [2usize, 0, 1] {
+            while let Some(b) = self.rx_ring(k) {
+                if sc::is_frame(&b) {
+                    if let Some(f) = sc::rx_frame(&b)
+                        && !f.translated
+                    {
+                        return Some(Rx::Frame(f.frame.to_vec()));
+                    }
+                    continue;
+                }
+                let free = cn::tx_free(&b);
+                if !free.is_empty() {
+                    return Some(Rx::TxFree(free));
+                }
+                if let Some(e) = Event::parse(&b)
+                    && e.is_mcu_event()
+                {
+                    return Some(Rx::Event(b, e));
+                }
+            }
+        }
+        None
+    }
+
+    /// Sends a frame on TX0: a host-built 802.11 management frame
+    /// (`mgmt` = its subtype) or an 802.3 data frame. Returns its token.
+    fn tx_frame(
+        &mut self,
+        frame: &[u8],
+        mgmt: Option<u8>,
+        channel: u8,
+        protect: bool,
+    ) -> Result<u16, String> {
+        if self.txb.is_none() {
+            self.txb = Some(dma(TX_SLOTS * TX_SLOT, false)?);
+        }
+        if frame.len() > TX_SLOT - cn::TXWI_LEN {
+            return Err("frame too long".into());
+        }
+        let slot = self.tx_next % TX_SLOTS;
+        self.tx_next += 1;
+        let token = slot as u16;
+        let (txb, va) = self
+            .txb
+            .as_ref()
+            .map(|(d, v)| (d.phys(slot * TX_SLOT), *v))
+            .unwrap();
+        let frame_phys = (txb + cn::TXWI_LEN as u64) as u32;
+        let txwi = match mgmt {
+            Some(sub) => cn::txwi_mgmt(frame.len(), cn::WCID_AP, sub, channel, token, frame_phys),
+            None => cn::txwi_data(frame.len(), cn::WCID_AP, protect, token, frame_phys),
+        };
+        unsafe {
+            let p = va.add(slot * TX_SLOT);
+            core::ptr::copy_nonoverlapping(txwi.as_ptr(), p, cn::TXWI_LEN);
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), p.add(cn::TXWI_LEN), frame.len());
+        }
+        let mut r = core::mem::replace(&mut self.tx0, dummy());
+        let res = self.tx_room(&r, "TX0");
+        if res.is_ok() {
+            self.tx_post(&mut r, txb, cn::TXWI_LEN);
+        }
+        self.tx0 = r;
+        res.map(|_| token)
+    }
+
+    /// A UNI command without waiting for its reply.
+    fn uni_nowait(&mut self, cid: u16, payload: &[u8]) -> Result<(), String> {
+        let seq = self.seq.take();
+        let m = mtfw::uni_command(cid, seq, payload);
+        self.send(&m, seq, &format!("UNI 0x{:02x}", cid), false)
+            .map(|_| ())
+    }
+
+    /// Waits up to `ms` for something `f` accepts (Some), handling the rest
+    /// (TX-free statuses are kept in `self.tx_status`).
+    fn wait_for<T>(
+        &mut self,
+        ms: u64,
+        mut f: impl FnMut(&mut Chip, &Rx) -> Option<T>,
+    ) -> Option<T> {
+        let end = time::ticks() + ms.div_ceil(10);
+        loop {
+            while let Some(item) = self.rx_next() {
+                if let Rx::TxFree(list) = &item {
+                    for &(token, status) in list {
+                        if (token as usize) < TX_SLOTS {
+                            self.tx_status[token as usize] = Some(status);
+                        }
+                    }
+                }
+                if let Rx::Event(_, e) = &item
+                    && e.eid == sc::EVENT_COREDUMP
+                {
+                    println!("wifi: the firmware crashed (coredump event)");
+                    return None;
+                }
+                if let Some(v) = f(self, &item) {
+                    return Some(v);
+                }
+            }
+            if time::ticks() >= end {
+                return None;
+            }
+            time::sleep_ticks(1);
+        }
+    }
+
+    /// Sends a management frame and waits for the AP's answer of `want`.
+    fn exchange(
+        &mut self,
+        frame: &[u8],
+        subtype: u8,
+        want: u8,
+        bssid: [u8; 6],
+        channel: u8,
+        tries: usize,
+    ) -> Result<Vec<u8>, String> {
+        let own = self.mac;
+        for attempt in 0..tries {
+            let token = self.tx_frame(frame, Some(subtype), channel, false)?;
+            self.tx_status[token as usize] = None;
+            let got = self.wait_for(700, |_, item| match item {
+                Rx::Frame(f) => match cn::mgmt_from(f, &own, &bssid) {
+                    Some((st, body)) if st == want => Some(body.to_vec()),
+                    Some((st, body)) if st == cn::SUBTYPE_DEAUTH || st == cn::SUBTYPE_DISASSOC => {
+                        let reason = u16::from_le_bytes([
+                            body.first().copied().unwrap_or(0),
+                            body.get(1).copied().unwrap_or(0),
+                        ]);
+                        println!(
+                            "wifi: the AP sent {} (reason {})",
+                            if st == cn::SUBTYPE_DEAUTH {
+                                "deauth"
+                            } else {
+                                "disassoc"
+                            },
+                            reason
+                        );
+                        None
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(b) = got {
+                return Ok(b);
+            }
+            let st = self.tx_status[token as usize];
+            println!(
+                "wifi: (no answer, try {}; TX status {})",
+                attempt + 1,
+                match st {
+                    Some(0) => "acked".into(),
+                    Some(s) => format!("{} (not acked)", s),
+                    None => "none reported".into(),
+                }
+            );
+        }
+        Err("the AP did not answer".into())
+    }
+
+    /// Joins `bss` with WPA2-PSK `pmk`: auth, association, 4-way handshake,
+    /// keys. On return the link is up (W4 sends data over it).
+    pub fn join(&mut self, bss: &wlan::Bss, rssi: i8, pmk: [u8; 32]) -> Result<u16, String> {
+        let channel = bss.channel.ok_or("the AP did not say its channel")?;
+        let bssid = bss.bssid;
+        let (basic_rates, supp_rates) = cn::rate_bitmaps(channel, &bss.rates);
+        let mut ap = cn::ApSta {
+            mac: bssid,
+            channel,
+            aid: 0,
+            basic_rates,
+            supp_rates,
+            rssi,
+        };
+        // The AP's table entry, then the radio on its channel.
+        self.wtbl_clear(cn::WCID_AP as u32)?;
+        self.uni(cn::UNI_STA_REC_UPDATE, &cn::sta_rec_ap(&ap, cn::STATE_NONE))?;
+        let token = 1u8;
+        self.uni_nowait(cn::UNI_ROC, &cn::roc_acquire(token, channel, 4000))?;
+        let grant = self.wait_for(1500, |_, item| match item {
+            Rx::Event(b, e) if e.eid == cn::EVENT_ROC && e.option & 0x02 != 0 => cn::roc_grant(b),
+            _ => None,
+        });
+        match grant {
+            Some((t, status, ms)) => println!(
+                "wifi: on channel {} (grant token {} status {}, {} ms)",
+                channel, t, status, ms
+            ),
+            None => return Err("the firmware did not grant the AP's channel (ROC)".into()),
+        }
+        let result = self.join_on_channel(&mut ap, bss, pmk);
+        let _ = self.uni_nowait(cn::UNI_ROC, &cn::roc_abort(token));
+        result
+    }
+
+    fn join_on_channel(
+        &mut self,
+        ap: &mut cn::ApSta,
+        bss: &wlan::Bss,
+        pmk: [u8; 32],
+    ) -> Result<u16, String> {
+        let (channel, bssid, own) = (ap.channel, ap.mac, self.mac);
+        // Open System authentication.
+        let body = self.exchange(
+            &cn::auth_frame(&bssid, &own),
+            cn::SUBTYPE_AUTH,
+            cn::SUBTYPE_AUTH,
+            bssid,
+            channel,
+            3,
+        )?;
+        match cn::auth_status(&body) {
+            Some(0) => println!("wifi: authenticated"),
+            Some(s) => {
+                return Err(format!(
+                    "authentication refused: status {} {}",
+                    s,
+                    cn::status_text(s)
+                ));
+            }
+            None => return Err("odd authentication reply".into()),
+        }
+        // Association: legacy rates and WPA2-PSK CCMP.
+        let rsn = mtfw::wpa::rsn_ie_psk_ccmp();
+        let req = cn::assoc_req(&bssid, &own, &bss.ssid, &bss.rates, &rsn);
+        let body = self.exchange(
+            &req,
+            cn::SUBTYPE_ASSOC_REQ,
+            cn::SUBTYPE_ASSOC_RESP,
+            bssid,
+            channel,
+            3,
+        )?;
+        let (status, aid) = cn::assoc_resp(&body).ok_or("odd association reply")?;
+        if status != 0 {
+            return Err(format!(
+                "association refused: status {} {}",
+                status,
+                cn::status_text(status)
+            ));
+        }
+        println!("wifi: associated (AID {})", aid);
+        ap.aid = aid;
+        // The firmware's view of the association.
+        self.uni(
+            mtfw::cmd::UNI_BSS_INFO_UPDATE,
+            &cn::bss_info_assoc(&bssid, channel, bss.beacon_interval, bss.dtim, false),
+        )?;
+        self.uni(
+            mtfw::cmd::UNI_BSS_INFO_UPDATE,
+            &cn::bss_info_rlm(channel, self.antenna_mask),
+        )?;
+        self.wtbl_clear(cn::WCID_AP as u32)?;
+        self.uni(cn::UNI_STA_REC_UPDATE, &cn::sta_rec_ap(ap, cn::STATE_ASSOC))?;
+        self.uni(cn::UNI_STA_REC_UPDATE, &cn::sta_rec_own(&bssid))?;
+        self.uni(mtfw::cmd::UNI_BSS_INFO_UPDATE, &cn::bss_info_ps_awake())?;
+        // The 4-way handshake.
+        let mut snonce = [0u8; 32];
+        getrandom::getrandom(&mut snonce).map_err(|_| "no random numbers (RDRAND)")?;
+        let mut sup = mtfw::wpa::Supplicant::new(pmk, bssid, own, snonce);
+        let end = time::ticks() + 1000; // 10 s
+        loop {
+            if time::ticks() >= end {
+                return Err("no WPA handshake from the AP (EAPOL) within 10 s".into());
+            }
+            let eapol = self.wait_for(500, |_, item| match item {
+                Rx::Frame(f) => match cn::data_payload(f, &bssid) {
+                    Some((0x888E, p, _)) => Some(p.to_vec()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            let Some(e) = eapol else { continue };
+            match sup.handle(&e).map_err(String::from)? {
+                mtfw::wpa::Step::Ignore => {}
+                mtfw::wpa::Step::Send(m2) => {
+                    let f = cn::ethernet(&bssid, &own, 0x888E, &m2);
+                    self.tx_frame(&f, None, channel, false)?;
+                    println!("wifi: WPA handshake: message 2 sent");
+                }
+                mtfw::wpa::Step::Done { msg4, tk, gtk } => {
+                    let f = cn::ethernet(&bssid, &own, 0x888E, &msg4);
+                    let t = self.tx_frame(&f, None, channel, false)? as usize;
+                    self.tx_status[t] = None;
+                    // Install the keys only once message 4 is out.
+                    let _ = self.wait_for(300, |c, _| c.tx_status[t].map(|_| ()));
+                    self.uni(
+                        cn::UNI_STA_REC_UPDATE,
+                        &cn::sta_rec_key(cn::WCID_AP, 0, 0, &tk),
+                    )?;
+                    let gtk_note = match gtk {
+                        Some((idx, key)) if key.len() == 16 => {
+                            let mut k = [0u8; 16];
+                            k.copy_from_slice(&key);
+                            self.uni(
+                                cn::UNI_STA_REC_UPDATE,
+                                &cn::sta_rec_key(cn::WCID_OWN, cn::MUAR_OWN, idx, &k),
+                            )?;
+                            format!("group key {}", idx)
+                        }
+                        Some((_, key)) => {
+                            format!("(group key of {} bytes not installed)", key.len())
+                        }
+                        None => "(no group key sent)".into(),
+                    };
+                    println!(
+                        "wifi: WPA handshake done: pairwise key and {} installed",
+                        gtk_note
+                    );
+                    return Ok(ap.aid);
+                }
+            }
+        }
+    }
+}
+
+/// `net wifi connect NAME --password PASSWORD`: stage 3.
+pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
+    if password.len() < 8 || password.len() > 63 {
+        return Err("a WPA2 password is 8 to 63 characters".into());
+    }
+    let mut c = open()?;
+    c.radio_up()?;
+    let list = c.scan(false)?;
+    let found: Vec<_> = list
+        .sorted()
+        .into_iter()
+        .filter(|(b, _)| b.ssid == ssid.as_bytes())
+        .collect();
+    let Some((bss, rssi)) = found.first().map(|(b, r)| (b.clone(), *r)) else {
+        return Err(format!(
+            "no network named \"{}\" was heard ({} networks heard)",
+            ssid,
+            list.entries.len()
+        ));
+    };
+    println!(
+        "wifi: {} at {} dBm on channel {} ({}), {} access point(s) with this name",
+        ssid,
+        rssi,
+        bss.channel.unwrap_or(0),
+        bss.security.name(),
+        found.len()
+    );
+    match bss.security {
+        wlan::Security::Wpa2Psk | wlan::Security::Wpa2Wpa3 => {}
+        s => {
+            return Err(format!(
+                "{} uses {}; TweakOS connects to WPA2 networks for now",
+                ssid,
+                s.name()
+            ));
+        }
+    }
+    let pmk = mtfw::wpa::psk(password.as_bytes(), ssid.as_bytes());
+    let aid = c.join(&bss, rssi, pmk)?;
+    println!(
+        "wifi: connected to {} ({}), AID {} (internet over Wi-Fi comes next)",
+        ssid,
+        mac_text(&bss.bssid),
+        aid
+    );
+    Ok(())
+}
+
 fn dummy() -> Ring {
     Ring {
         reg: 0,
@@ -942,6 +1331,9 @@ pub fn open() -> Result<Chip, String> {
         has_5g: true,
         stray: 0,
         scan_seq: 0,
+        txb: None,
+        tx_next: 0,
+        tx_status: [None; TX_SLOTS],
     };
     c.power_up()?;
     c.dma_init()?;

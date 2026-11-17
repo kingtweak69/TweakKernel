@@ -71,3 +71,26 @@ counts are printed next to what the host received.
 
 Result on the laptop (0.20.0): the passive scan lists the networks around,
 with signal, channel and security. Stage 2 works on the MT7922.
+
+### Stage 3: connecting (`net wifi connect NAME --password PASSWORD`)
+
+As Linux's mt7921 + mac80211 do it for a station, trimmed to a legacy
+(non-HT) WPA2-PSK association:
+
+1. Scan, pick the strongest access point with that name; WPA2 or
+   WPA2/WPA3 only (WPA3-only needs SAE, not written yet).
+2. The AP's WLAN table entry (wcid 1, UNI STA_REC, state none), then the
+   radio on its channel (UNI ROC JOIN, waiting for the grant event).
+3. Open System authentication and the association request (SSID, the AP's
+   rates, our RSN element) as host-built 802.11 frames on TX0: a 64-byte
+   TXWI (TXD + TXP with a token) per frame, fixed lowest basic rate, the
+   ALTX0 queue; completion by TX-free notifications.
+4. After the association response: BSS_INFO (BSSID, beacon interval,
+   DTIM, connected) and RLM (channel), the AP's STA_REC in state assoc, our
+   own group entry (wcid 19), power save off.
+5. The 4-way handshake in `mtfw::wpa`: EAPOL arrives as raw 802.11 data
+   (RX header translation off), goes out as 802.3 with hardware header
+   translation; message 4 unencrypted, then the pairwise key (wcid 1, key
+   0) and the group key (wcid 19, its index) as STA_REC KEY_V2.
+
+Every step prints; refusals print the 802.11 status code and what it means.

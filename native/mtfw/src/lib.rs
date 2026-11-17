@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+pub mod conn;
 pub mod scan;
 pub mod wlan;
 pub mod wpa;
