@@ -263,6 +263,9 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
 # M16: the TweakOS Native USB stick (EFI partition + TweakFS root).
+# MediaTek Wi-Fi firmware (redistributable), when scripts/fetch-mediatek-firmware.sh
+# has put it in build/firmware/mediatek.
+WIFI_FW_ITEMS := $(foreach f,$(wildcard $(BUILD)/firmware/mediatek/*),"TweakOS/Firmware/mediatek/$(notdir $(f))=$(f)")
 $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/mbr.bin $(BUILD)/stage2.bin $(NATIVE_OUT)/.built $(PE_IMAGES) \
 		scripts/mkusb.py scripts/mkimage.py scripts/mkdata.py scripts/tweakfs.py
 	$(PYTHON) $(ROOT)/scripts/mkusb.py $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $@ \
@@ -273,7 +276,8 @@ $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/mbr.
 		"TweakOS/System/net=$(NATIVE_OUT)/net" \
 		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
-		"Games/Hello World.exe=$(PE_DIR)/hello.exe"
+		"Games/Hello World.exe=$(PE_DIR)/hello.exe" \
+		$(WIFI_FW_ITEMS)
 .PHONY: usb
 usb: $(BUILD)/tweakos-usb.img
 
