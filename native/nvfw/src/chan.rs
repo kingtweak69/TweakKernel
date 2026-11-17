@@ -25,6 +25,8 @@ pub const BLACKWELL_DMA_COPY_B: u32 = 0xCAB5;
 
 // Controls.
 pub const CTRL_DMA_SET_PAGE_DIRECTORY: u32 = 0x0080_1813; // on the device
+/// NV0080_CTRL_CMD_DMA_INVALIDATE_TLB: {hVASpace, flags (bit 0: ALL)}.
+pub const CTRL_DMA_INVALIDATE_TLB: u32 = 0x0080_180C; // on the device
 pub const CTRL_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112; // on a subdevice
 pub const CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2A08; // on a subdevice
 pub const CTRL_CHANNEL_BIND: u32 = 0xA06F_0104; // on the channel

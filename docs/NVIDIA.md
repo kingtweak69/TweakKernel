@@ -316,3 +316,13 @@ Unproven, from the spec's open questions:
 - the copy engine and runlist numbering on GB207, which are read at run
   time;
 - the one-launch versus two-launch semaphore.
+
+### Stage 5, first run on the laptop
+
+The page tables were built (root 0x20000000, 8 tables). RM accepted the
+externally owned VA space and `SET_PAGE_DIRECTORY`. Then the TLB
+invalidate register (BAR0 0xb830b0) never cleared its trigger bit, which
+stopped the run. With GSP-RM the CPU may not own that register. The
+driver now waits 2 s, prints what the register reads, asks RM instead
+(`NV0080_CTRL_CMD_DMA_INVALIDATE_TLB`, 0x80180c, {hVASpace, ALL}), and
+goes on even if that fails: a fresh address space has nothing cached.

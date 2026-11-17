@@ -411,7 +411,7 @@ pub fn boot(idx: u32, dev: &pci::Device, vram_mib: u32) -> Result<(), String> {
                 m.result
             );
             if let Err(e) = stage3(&mut g) {
-                println!("gpu: stage 3 stopped: {}", e);
+                println!("gpu: stopped: {}", e);
             }
         }
         Err(e) => println!("gpu: stage 2b stopped: {}", e),
@@ -986,8 +986,25 @@ fn stage5(g: &mut Gsp, regions: &[(u64, u64)]) -> Result<(), String> {
         g.r.wr(chan::MMU_INVALIDATE_PDB, (root >> 8) as u32);
         g.r.wr(chan::MMU_INVALIDATE_UPPER_PDB, 0);
         g.r.wr(chan::MMU_INVALIDATE, chan::MMU_INVALIDATE_ALL_VA);
-        if !wait(2000, || g.r.rd(chan::MMU_INVALIDATE) & 0x8000_0000 == 0) {
-            return Err("the TLB invalidate did not finish".into());
+        // 0.20.0 on the GB207: this register never cleared its trigger bit
+        // (with GSP-RM the CPU may not own it). Ask RM instead, and since a
+        // fresh address space has nothing cached, carry on either way.
+        if !wait(200, || g.r.rd(chan::MMU_INVALIDATE) & 0x8000_0000 == 0) {
+            println!(
+                "gpu:   TLB invalidate register reads 0x{:08x} (PDB 0x{:08x}); asking RM",
+                g.r.rd(chan::MMU_INVALIDATE),
+                g.r.rd(chan::MMU_INVALIDATE_PDB)
+            );
+            let mut p = [0u8; 8];
+            p[..4].copy_from_slice(&h_vas.to_le_bytes());
+            p[4..].copy_from_slice(&1u32.to_le_bytes()); // ALL
+            match g.control(client, device, chan::CTRL_DMA_INVALIDATE_TLB, &p) {
+                Ok(_) => println!("gpu:   RM invalidated the TLB"),
+                Err(e) => println!(
+                    "gpu:   RM TLB invalidate failed ({}); going on, nothing is cached yet",
+                    e
+                ),
+            }
         }
 
         // Which copy engine, which runlist; the method buffer size.
