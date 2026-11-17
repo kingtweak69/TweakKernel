@@ -635,8 +635,11 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
 
 static int map_device(VmSpace *vm, u64 phys, u64 size, u64 *out, int uncached) {
     size = (size + PAGE - 1) & ~(PAGE - 1);
-    if (size == 0 || (phys & (PAGE - 1)) || vm->count >= VM_REGION_MAX) {
+    if (size == 0 || (phys & (PAGE - 1))) {
         return -TWEAK_ERR_INVAL;
+    }
+    if (vm->count >= VM_REGION_MAX) {
+        return -TWEAK_ERR_NOMEM;
     }
     u64 at = 0;
     if (image_fit(vm, size, &at)) {
@@ -671,8 +674,11 @@ int vm_map_frames(VmSpace *vm, const u64 *base, const u64 *pages, u32 nchunks, u
     for (u32 c = 0; c < nchunks; c++) {
         total += pages[c];
     }
-    if (total == 0 || vm->count >= VM_REGION_MAX) {
+    if (total == 0) {
         return -TWEAK_ERR_INVAL;
+    }
+    if (vm->count >= VM_REGION_MAX) {
+        return -TWEAK_ERR_NOMEM;
     }
     u64 at = 0;
     if (image_fit(vm, total * PAGE, &at)) {

@@ -314,7 +314,7 @@ pages. Allowed range is `[0x10000, 0x7FFFFFFF0000)`; the legacy windows
 overlap for placement, INVAL for COMMIT/DECOMMIT/PROTECT/RELEASE). A range
 that is not inside one reservation is FAULT. Protections: 0 none, 1 R, 3 RW,
 5 RX (4 X is accepted and reported as RX); 6/7 INVAL. PROTECT requires every
-page committed (FAULT, nothing changed). The table holds 64 regions per
+page committed (FAULT, nothing changed). The table holds 256 regions per
 process including the two fixed ones (NOMEM). Kernel copies refuse
 inaccessible and uncommitted pages with FAULT.
 
