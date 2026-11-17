@@ -2482,6 +2482,19 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = ns ? (i64)ns : -TWEAK_ERR_STATE;
         break;
     }
+    case TWEAK_SYS_CLOCK_ADJUST: {
+        /* At most a day either way: time zones, not arbitrary setting. */
+        const i64 delta = (i64)a0;
+        if (delta < -86400 || delta > 86400) {
+            ret = -TWEAK_ERR_INVAL;
+        } else if (clock_adjust(delta)) {
+            ret = -TWEAK_ERR_STATE;
+        } else {
+            ret = (i64)clock_now();
+            klog("clock: moved %d s by pid=%u\n", (int)delta, (unsigned)p->pid);
+        }
+        break;
+    }
     default:
         ret = -TWEAK_ERR_NOSYS;
         break;

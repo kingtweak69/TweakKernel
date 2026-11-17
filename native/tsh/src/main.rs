@@ -652,6 +652,8 @@ impl Shell {
             .line("  log [word]      the kernel log (lines with <word>; e.g. log gpu)");
         self.con
             .line("  sleep <s>       wait up to 60 seconds (keys typed meanwhile are kept)");
+        self.con
+            .line("  clock [zone <Area/City> | rtc local|utc | zones]   time zone, hardware clock");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -682,6 +684,100 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// `clock`: the time zone and whether the hardware clock holds local
+    /// time (as Windows keeps it). Changes apply at once and at every boot.
+    fn clock(&mut self, args: &[&str]) {
+        use tweak_rt::tz;
+        let old = tweak_rt::time::clock_config();
+        let mut new = old.clone();
+        match args {
+            [] => {}
+            ["zones"] => {
+                for (name, std, _) in tz::ZONES {
+                    out!(&mut self.con, "  {:<20} UTC{:+}\n", name, std / 3600);
+                }
+                return;
+            }
+            ["zone", z] => match tz::canonical(z) {
+                Some(c) => new.zone = Some(c.into()),
+                None => {
+                    out!(
+                        &mut self.con,
+                        "clock: unknown zone {} (clock zones lists them)\n",
+                        z
+                    );
+                    return;
+                }
+            },
+            ["rtc", "local"] => new.rtc_local = true,
+            ["rtc", "utc"] => new.rtc_local = false,
+            _ => {
+                self.con
+                    .line("usage: clock [zone <Area/City> | rtc local|utc | zones]");
+                return;
+            }
+        }
+        if new != old {
+            if let Err(e) =
+                fs::File::create(tz::CONFIG).and_then(|mut f| f.write_at(new.text().as_bytes(), 0))
+            {
+                out!(&mut self.con, "clock: {}: {}\n", tz::CONFIG, e.as_str());
+                return;
+            }
+            // What the hardware clock read, then UTC from it the new way.
+            if let Some(ns) = tweak_rt::time::wall_ns() {
+                let w = (ns / 1_000_000_000) as i64;
+                let reading = if old.rtc_local {
+                    old.zone
+                        .as_deref()
+                        .and_then(|z| tz::offset(z, w))
+                        .map(|o| w + o)
+                        .unwrap_or(w)
+                } else {
+                    w
+                };
+                let delta = reading + new.rtc_correction(reading) - w;
+                if delta != 0
+                    && let Err(e) = tweak_rt::time::adjust(delta)
+                {
+                    out!(
+                        &mut self.con,
+                        "clock: could not move the clock: {}\n",
+                        e.as_str()
+                    );
+                }
+            }
+        }
+        match (tweak_rt::time::local_now(), tweak_rt::time::wall_ns()) {
+            (Some(((y, mo, d, h, mi, sec), zone)), Some(ns)) => {
+                let (_, _, _, uh, um, _) = tweak_rt::time::utc(ns / 1_000_000_000);
+                out!(
+                    &mut self.con,
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}  (UTC {:02}:{:02})\n",
+                    y,
+                    mo,
+                    d,
+                    h,
+                    mi,
+                    sec,
+                    zone,
+                    uh,
+                    um
+                );
+            }
+            _ => self.con.line("clock: no clock was readable at boot"),
+        }
+        out!(
+            &mut self.con,
+            "hardware clock: {}\n",
+            if new.rtc_local {
+                "local time (as Windows keeps it)"
+            } else {
+                "UTC"
+            }
+        );
     }
 
     fn snap(&mut self, args: &[&str]) {
@@ -988,6 +1084,7 @@ impl Shell {
                     t % tweak_rt::time::HZ
                 );
             }
+            "clock" => self.clock(rest),
             "date" => match tweak_rt::time::wall_ns() {
                 Some(ns) => {
                     let (y, mo, d, h, mi, s) = tweak_rt::time::utc(ns / 1_000_000_000);

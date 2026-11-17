@@ -145,6 +145,22 @@ fn main() -> i32 {
             v.bytes >> 20
         );
     }
+    // A hardware clock in local time (Windows keeps it so): move the wall
+    // clock to UTC as /TweakOS/Config/clock says.
+    if let Some(ns) = tweak_rt::time::wall_ns() {
+        let c = tweak_rt::time::clock_config();
+        let fix = c.rtc_correction((ns / 1_000_000_000) as i64);
+        if fix != 0 {
+            match tweak_rt::time::adjust(fix) {
+                Ok(_) => log!(
+                    "init: hardware clock is local time ({}): moved {} s to UTC",
+                    c.zone.as_deref().unwrap_or("?"),
+                    fix
+                ),
+                Err(e) => log!("init: clock adjust failed: {}", e.as_str()),
+            }
+        }
+    }
     match tweak_rt::time::wall_ns() {
         Some(ns) => {
             let (y, mo, d, h, mi, s) = tweak_rt::time::utc(ns / 1_000_000_000);

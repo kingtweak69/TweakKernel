@@ -890,3 +890,18 @@ not own is `PERM`, and an index past the last device is `NOENT`. Drivers need
 it to walk capability lists, for example to find a modern VirtIO device's
 registers (`net`'s virtio-net driver). Writing configuration space stays
 the kernel's job (`PCI_COMMAND`).
+
+## 0.20.0: the hardware clock in local time (still ABI 2)
+
+| Number | Name | Arguments | Result |
+|---|---|---|---|
+| 107 | `CLOCK_ADJUST` | signed seconds | the wall clock afterwards, seconds since 1970 UTC |
+
+The kernel reads the PC's hardware clock at boot as UTC. Windows keeps it
+in local time instead, so on a laptop that also runs Windows TweakOS's
+clock is off by the time zone. `init` reads `/TweakOS/Config/clock`
+(`rtc=local` and `zone=...`, written by TweakShell's `clock` command) and
+moves the wall clock to UTC with this call. The kernel never writes the
+hardware clock, so Windows' time is left alone. `delta` is at most a day
+either way (INVAL otherwise); STATE when there is no clock or the result
+would be before 1970.

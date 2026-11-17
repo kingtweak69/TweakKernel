@@ -48,6 +48,7 @@ pub const ROLLBACK_AT_BOOT: u64 = 1;
 pub const ROLLBACK_TRIAL: u64 = 2;
 pub const FS_BOOT_CONFIRM: u64 = 96;
 pub const CLOCK_WALL: u64 = 97;
+pub const CLOCK_ADJUST: u64 = 107;
 pub const INPUT_INFO: u64 = 98;
 pub const KLOG_READ: u64 = 99;
 pub const PCI_INFO: u64 = 100;

@@ -19,6 +19,14 @@ u64 clock_now_ns(void) {
     return g_boot_epoch * 1000000000ull + (timer_ticks() - g_boot_ticks) * (1000000000ull / HZ);
 }
 
+int clock_adjust(i64 delta) {
+    if (!g_boot_epoch || (delta < 0 && (u64)(-delta) >= g_boot_epoch)) {
+        return -1;
+    }
+    g_boot_epoch = (u64)((i64)g_boot_epoch + delta);
+    return 0;
+}
+
 u64 clock_now(void) {
     return g_boot_epoch ? g_boot_epoch + (timer_ticks() - g_boot_ticks) / HZ : 0;
 }

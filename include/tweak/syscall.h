@@ -132,7 +132,8 @@
 #define TWEAK_SYS_DMA_ALLOC 104u   /* 0.18.1: size, flags (1 contiguous) -> user address */
 #define TWEAK_SYS_DMA_PHYS 105u    /* address, u64* out, max pages -> pages in the region */
 #define TWEAK_SYS_PCI_CONFIG_READ 106u /* 0.20.0: index, offset (dword-aligned, < 256) -> the dword */
-#define TWEAK_SYS_COUNT 107u
+#define TWEAK_SYS_CLOCK_ADJUST 107u  /* 0.20.0: signed seconds -> the new wall clock in seconds */
+#define TWEAK_SYS_COUNT 108u
 
 #define TWEAK_ABI_VERSION 2u
 

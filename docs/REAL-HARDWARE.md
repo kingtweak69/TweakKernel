@@ -248,3 +248,18 @@ Contabo steps. On a PC with no DHCP server, `net config --ip A.B.C.D/N
   sectors.
 - **Plug in before power-on.** A stick plugged in after boot is
   recognised but not mounted.
+
+## The clock on a laptop that also runs Windows (0.20.0)
+
+Windows keeps the PC's hardware clock in local time; TweakOS reads it as
+UTC, so its clock is off by the time zone. Tell TweakOS once, in TweakShell:
+
+    clock zone America/New_York
+    clock rtc local
+
+`clock` alone shows the local time, UTC and the setting; `clock zones` lists
+the zones TweakOS knows. The setting is saved in `/TweakOS/Config/clock`;
+`init` applies it at every boot (`CLOCK_ADJUST`) and the desktop's clock
+shows that zone. TweakOS never writes the hardware clock, so Windows' time
+is left alone. TweakDesktop's `usb.sh` writes the setting into a stick
+image with `TWEAKOS_CLOCK_ZONE=America/New_York TWEAKOS_RTC_LOCAL=1`.

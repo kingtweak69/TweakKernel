@@ -446,6 +446,14 @@ test-sanitize-gpu:
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-gpu-host $(GPU_HOST_SRCS)
 	$(BUILD)/san-gpu-host
 
+# tweak-rt's pure modules (time zones), on the host.
+.PHONY: test-rt-host
+test-rt-host:
+	mkdir -p $(BUILD)
+	rustc --edition 2024 --test -o $(BUILD)/rt-host-tests $(ROOT)/native/tweak-rt/hosttest/tz_test.rs
+	$(BUILD)/rt-host-tests -q
+test: test-rt-host
+
 # MediaTek MT7922 Wi-Fi formats (native/mtfw), on the host. Uses MediaTek's
 # files when scripts/fetch-mediatek-firmware.sh has downloaded them.
 .PHONY: test-mtfw

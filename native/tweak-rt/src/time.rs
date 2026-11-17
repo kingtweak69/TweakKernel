@@ -26,6 +26,37 @@ pub fn wall_ns() -> Option<u64> {
     if r > 0 { Some(r as u64) } else { None }
 }
 
+/// Moves the wall clock by `delta` seconds (`CLOCK_ADJUST`, 0.20.0; at
+/// most a day either way). Returns the new wall clock in seconds.
+pub fn adjust(delta: i64) -> crate::Result<u64> {
+    let r = unsafe { sys::call(sys::CLOCK_ADJUST, delta as u64, 0, 0) };
+    crate::error::check(r).map(|v| v as u64)
+}
+
+/// The clock setting, from `/TweakOS/Config/clock` (default when absent).
+pub fn clock_config() -> crate::tz::ClockConfig {
+    crate::fs::read_to_string(crate::tz::CONFIG)
+        .map(|t| crate::tz::ClockConfig::parse(&t))
+        .unwrap_or_default()
+}
+
+/// A calendar time: (year, month 1-12, day 1-31, hour, minute, second).
+pub type Civil = (u64, u32, u32, u32, u32, u32);
+
+/// Local calendar time now in the configured zone, and the zone's name
+/// ("UTC" when none is set or it is unknown).
+pub fn local_now() -> Option<(Civil, alloc::string::String)> {
+    let secs = (wall_ns()? / 1_000_000_000) as i64;
+    let c = clock_config();
+    let zone = c
+        .zone
+        .as_deref()
+        .and_then(crate::tz::canonical)
+        .unwrap_or("UTC");
+    let off = crate::tz::offset(zone, secs).unwrap_or(0);
+    Some((utc((secs + off).max(0) as u64), zone.into()))
+}
+
 /// A UTC calendar time: (year, month 1-12, day 1-31, hour, minute, second).
 pub fn utc(secs: u64) -> (u64, u32, u32, u32, u32, u32) {
     let days = secs / 86400;

@@ -316,7 +316,16 @@ static void test_syscalls(void) {
     sim_ticks += 250;
     CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)(1761436800ULL * 1000000000ULL + 2500000000ULL));
     CHECK(clock_now() == 1761436802ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 107);
+    /* 0.20.0 CLOCK_ADJUST: a local-time hardware clock moved to UTC. */
+    CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, 18000, 0, 0, 0, 0, 0) == (i64)(1761436802ULL + 18000));
+    CHECK(sys6(TWEAK_SYS_CLOCK_WALL, 0, 0, 0, 0, 0, 0) == (i64)((1761436800ULL + 18000) * 1000000000ULL + 2500000000ULL));
+    CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, (u64)-18000, 0, 0, 0, 0, 0) == (i64)1761436802ULL);
+    CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, 86401, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, (u64)-86401, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    clock_set_boot(0);
+    CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, 60, 0, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
+    clock_set_boot(1761436800ULL);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 108);
     /* INPUT_INFO: the input drivers' counters (none in the simulation). */
     TweakInputInfo ii;
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);

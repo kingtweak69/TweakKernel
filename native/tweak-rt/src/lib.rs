@@ -22,6 +22,7 @@ pub mod process;
 pub mod start;
 pub mod sys;
 pub mod time;
+pub mod tz;
 
 pub use error::{Error, Result};
 
