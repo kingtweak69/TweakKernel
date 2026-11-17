@@ -445,6 +445,13 @@ test-sanitize-gpu:
 	$(CC) $(HOST_CFLAGS) $(SAN_FLAGS) -o $(BUILD)/san-gpu-host $(GPU_HOST_SRCS)
 	$(BUILD)/san-gpu-host
 
+# MediaTek MT7922 Wi-Fi formats (native/mtfw), on the host. Uses MediaTek's
+# files when scripts/fetch-mediatek-firmware.sh has downloaded them.
+.PHONY: test-mtfw
+test-mtfw:
+	cd $(ROOT)/native && $(CARGO) test --locked -q -p mtfw --target x86_64-unknown-linux-gnu --target-dir $(BUILD)/mtfw-target
+test: test-mtfw
+
 # 0.18.0: NVIDIA firmware parsing (native/nvfw), on the host. Uses NVIDIA's
 # files when scripts/fetch-nvidia-firmware.sh has downloaded them.
 .PHONY: test-nvfw

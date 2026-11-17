@@ -68,6 +68,8 @@ SCRIPT = [
      ["tsh| net: TLS handshake done, certificate valid for tweakos.test", "tsh| net| chunked hello from the QEMU host"]),
     ("?dns net dns nosuch.test --dns 10.0.2.2", "tsh| net: DNS: Failed"),
     ("rm /Users/test-ca.pem", None),
+    # Wi-Fi: QEMU has no MT7922; the command is there and says so.
+    ("net wifi", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),
     # M12: this boot has a USB keyboard (M13: behind a USB hub) and a USB
     # mouse; everything is typed on the USB keyboard, and the mouse moves
     # and clicks.

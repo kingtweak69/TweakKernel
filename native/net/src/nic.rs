@@ -19,7 +19,7 @@ pub trait Nic {
 const RING: usize = 32;
 const BUF: usize = 2048;
 
-fn wait_ms<F: FnMut() -> bool>(ms: u64, mut done: F) -> bool {
+pub(crate) fn wait_ms<F: FnMut() -> bool>(ms: u64, mut done: F) -> bool {
     let end = time::ticks() + ms.div_ceil(10);
     loop {
         if done() {

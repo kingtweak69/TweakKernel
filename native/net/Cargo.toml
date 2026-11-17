@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 tweak-rt.workspace = true
+mtfw = { path = "../mtfw" }
 smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dns"] }
 # HTTPS: rustls on ring. ring is named only to pick its getrandom feature
 # (our getrandom is RDSEED/RDRAND, src/entropy.rs).
