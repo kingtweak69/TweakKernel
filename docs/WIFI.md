@@ -68,3 +68,6 @@ Frames come in on RX2: the RXD (with groups 4, 1, 2, 3 when present) is
 parsed by `mtfw::scan::rx_frame`, beacons and probe responses by
 `mtfw::wlan`. The scan ends with the SCAN_DONE event (0x0D), whose beacon
 counts are printed next to what the host received.
+
+Result on the laptop (0.20.0): the passive scan lists the networks around,
+with signal, channel and security. Stage 2 works on the MT7922.
