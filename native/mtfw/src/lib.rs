@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod scan;
 pub mod wlan;
+pub mod wpa;
 
 use alloc::string::String;
 use alloc::vec::Vec;
