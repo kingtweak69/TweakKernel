@@ -6,6 +6,12 @@ Linux's mt76 driver does (mt7921e; BSD-3-Clause-Clear). The pure parts
 (register map, firmware files, MCU messages) are in `native/mtfw` with host
 tests; the chip itself is in `native/net/src/mt7922.rs`.
 
+## Licence
+
+The register map and layouts derived from mt76 keep its copyright notice
+and 3-clause BSD licence: `native/mtfw/LICENSE-mt76`, which `make usb` also
+puts on the stick as `/TweakOS/Share/Licenses/mt76.txt`.
+
 ## Firmware
 
 MediaTek's firmware, from linux-firmware:

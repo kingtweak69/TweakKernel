@@ -3,7 +3,8 @@
 //! RAM firmware, and ask the firmware for the MAC address.
 //!
 //! The sequence is Linux mt76's mt7921e probe path for an MT7922
-//! (BSD-3-Clause-Clear); the byte layouts are in the mtfw crate.
+//! (BSD-3-Clause-Clear; notice in native/mtfw/LICENSE-mt76); the byte
+//! layouts are in the mtfw crate.
 
 use alloc::format;
 use alloc::string::String;

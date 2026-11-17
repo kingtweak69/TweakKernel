@@ -275,6 +275,7 @@ $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/mbr.
 		"TweakOS/System/gpu=$(NATIVE_OUT)/gpu" \
 		"TweakOS/System/net=$(NATIVE_OUT)/net" \
 		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
+		"TweakOS/Share/Licenses/mt76.txt=$(ROOT)/native/mtfw/LICENSE-mt76" \
 		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \
 		"Games/Hello World.exe=$(PE_DIR)/hello.exe" \
 		$(WIFI_FW_ITEMS)

@@ -4,8 +4,10 @@
 //! drives the chip with these; the host tests run them on MediaTek's real
 //! files (scripts/fetch-mediatek-firmware.sh).
 //!
-//! Layouts follow Linux's mt76 driver (mt7921/, mt792x_*, mt76_connac*;
-//! BSD-3-Clause-Clear).
+//! Layouts follow the mt76 driver (mt7921/, mt792x_*, mt76_connac*); the
+//! register map and definitions derived from it are Copyright (C) 2020, 2023
+//! MediaTek Inc. and (C) 2016 Felix Fietkau, under the 3-clause BSD licence
+//! in LICENSE-mt76 (installed as /TweakOS/Share/Licenses/mt76.txt).
 
 #![cfg_attr(not(test), no_std)]
 
