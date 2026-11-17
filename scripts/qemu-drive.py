@@ -51,7 +51,9 @@ SCRIPT = [
     ("net get 10.0.2.2:18080/redirect", ["tsh| net: HTTP/1.1 302 Found", "tsh| net: redirected to http://10.0.2.2:18080/tweakos.txt",
                                           "tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
     ("net get http://10.0.2.2:18080/chunked", "tsh| net| chunked hello from the QEMU host"),
-    ("net get http://10.0.2.2:18080/big.bin -o /Users/big.bin", ["tsh| net: 2 MiB", f"tsh| net: saved {len(NET_BIG)} bytes to /Users/big.bin"]),
+    # A kernel log line can land inside a progress line on serial, so match
+    # the progress without its "tsh| " prefix.
+    ("net get http://10.0.2.2:18080/big.bin -o /Users/big.bin", ["net: 2 MiB", f"tsh| net: saved {len(NET_BIG)} bytes to /Users/big.bin"]),
     ("sum /Users/big.bin", f"tsh| {NET_BIG_CRC}  /Users/big.bin"),
     ("rm /Users/big.bin", None),
     # HTTPS: the host's certificate is from a test CA, so it fails until the
