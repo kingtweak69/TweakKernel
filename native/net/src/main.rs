@@ -800,6 +800,23 @@ fn main() -> i32 {
     }
     match pos.first().copied() {
         Some("service") => return service::serve(),
+        Some("remote") if args.contains(&"--token-url") => {
+            // The service downloads the token file (it owns the network).
+            let i = args.iter().position(|a| *a == "--token-url").unwrap();
+            let Some(url) = args.get(i + 1).copied() else {
+                println!("net: usage: net remote --token-url URL [--repo OWNER/NAME]");
+                return 2;
+            };
+            let repo = args
+                .iter()
+                .position(|a| *a == "--repo")
+                .and_then(|j| args.get(j + 1).copied());
+            let mut req = alloc::vec!["remote-token-url", url];
+            if let Some(r) = repo {
+                req.push(r);
+            }
+            return service::request(&req);
+        }
         Some("remote") => {
             let rest: Vec<&str> = args
                 .iter()

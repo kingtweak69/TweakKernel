@@ -75,7 +75,11 @@ SCRIPT = [
      "tsh| net: remote link: polling test/remote"),
     ("sleep 15", None),
     ("cat /TweakOS/Config/remote.last", "tsh| t1"),
-    ("net remote off", "tsh| net: the remote link is off"),
+    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: up on the"]),
+    # The token from a file (the VNC console cannot paste).
+    ("net remote --token-url http://10.0.2.2:18080/remote-token.txt",
+     ["tsh| net: token saved; you can delete the file now", "tsh| net: remote link: polling kingtweak69/TweakOS-remote"]),
+    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: up on the"]),
     ("rm /Users/test-ca.pem", None),
     # Wi-Fi: QEMU has no MT7922; the command is there and says so.
     ("net down", "tsh| net: network service stopped"),

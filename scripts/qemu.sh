@@ -111,6 +111,7 @@ WWW="$BUILD/www"
 mkdir -p "$WWW"
 echo "hello from the QEMU host" >"$WWW/tweakos.txt"
 printf 't1\necho remote works\nvols\n' >"$WWW/remote-cmd.txt"
+printf 'github_pat_TESTONLY0123456789\n' >"$WWW/remote-token.txt"
 python3 -c 'import sys; sys.stdout.buffer.write(bytes((i * 13 + (i >> 11)) & 0xFF for i in range(2 << 20)))' >"$WWW/big.bin"
 python3 "$ROOT/scripts/qemu-netserve.py" "$WWW" 18080 18443 >"$BUILD/netserve.log" 2>&1 &
 WWW_PID=$!

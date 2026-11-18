@@ -160,6 +160,10 @@ pub fn serve() -> i32 {
                     1
                 }
             };
+            // A remote link set up by this request starts now.
+            if remote.is_none() {
+                remote = crate::remote::Remote::new();
+            }
             a32(base, EXIT).store(code, Ordering::Release);
             a32(base, RESP_SEQ).store(req, Ordering::Release);
         }
@@ -210,6 +214,7 @@ fn handle(n: &mut crate::Net, args: &[&str]) -> Result<(), String> {
             Ok(())
         }
         (Some("dns"), Some(name)) => n.resolve(name).map(|_| ()),
+        (Some("remote-token-url"), Some(url)) => token_from_url(n, url, pos.get(2).copied()),
         (Some("get"), Some(url)) => crate::get(n, url, &opts),
         _ => Err(
             "usage: net | net up | net down | net dns NAME | net get URL [-o FILE] [--ca FILE]"
@@ -218,6 +223,38 @@ fn handle(n: &mut crate::Net, args: &[&str]) -> Result<(), String> {
     };
     n.dns_servers = saved_dns;
     r
+}
+
+/// `net remote --token-url URL`: the token from a file (on the user's own
+/// web space), so nobody types 93 characters into a VNC console. The file
+/// should be deleted once this has run.
+fn token_from_url(n: &mut crate::Net, url: &str, repo: Option<&str>) -> Result<(), String> {
+    const TMP: &str = "/TweakOS/Config/remote.token.tmp";
+    let opts = crate::GetOptions {
+        out: Some(String::from(TMP)),
+        ca: None,
+    };
+    let got = crate::get(n, url, &opts);
+    let text = fs::read_to_string(TMP).unwrap_or_default();
+    let _ = fs::remove(TMP);
+    got?;
+    let token = text.trim();
+    if !(token.starts_with("github_pat_") || token.starts_with("ghp_"))
+        || token.contains(char::is_whitespace)
+    {
+        return Err(
+            "that file does not hold a GitHub token (it should be just the token, github_pat_...)"
+                .into(),
+        );
+    }
+    let mut args = alloc::vec!["--token", token];
+    if let Some(r) = repo {
+        args.push("--repo");
+        args.push(r);
+    }
+    crate::remote::setup(&args)?;
+    println!("net: token saved; you can delete the file now");
+    Ok(())
 }
 
 fn status(n: &mut crate::Net) {

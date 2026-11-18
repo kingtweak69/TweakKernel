@@ -9,7 +9,8 @@
 //!   @fetch <repo path> <file>   download a file from the repository (an
 //!                               update: written beside, then renamed over)
 //!
-//! Set up with `net remote --token TOKEN [--repo OWNER/NAME]`; the token
+//! Set up with `net remote --token TOKEN [--repo OWNER/NAME]`, or
+//! `net remote --token-url URL` (a file holding just the token); the token
 //! (a fine-grained GitHub token for that one repository, Contents read and
 //! write) is kept in /TweakOS/Config/remote.conf. `net remote off` stops it.
 
@@ -93,7 +94,7 @@ pub fn setup(args: &[&str]) -> Result<(), String> {
                 Ok(())
             }
             None => {
-                Err("usage: net remote --token TOKEN [--repo OWNER/NAME] | net remote off".into())
+                Err("usage: net remote --token TOKEN | --token-url URL [--repo OWNER/NAME] | net remote off".into())
             }
         };
     };
