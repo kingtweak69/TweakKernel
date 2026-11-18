@@ -238,6 +238,13 @@ VPS = [
     ("net config --ip 10.0.2.15/24 --gw 10.0.2.2 --dns 10.0.2.3", "tsh| net: saved to /TweakOS/Config/net.conf"),
     ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: static address 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
                                             "tsh| net| hello from the QEMU host"]),
+    # --gw auto (Contabo shows no gateway): the address alone, the gateway
+    # found by trying, then saved.
+    ("net config --ip 10.0.2.15 --gw auto --dns 10.0.2.3", "tsh| net: saved to /TweakOS/Config/net.conf"),
+    ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: looking for the gateway",
+                                            "tsh| net: gateway 10.0.2.2 answers; saved address 10.0.2.15/24 gateway 10.0.2.2",
+                                            "tsh| net| hello from the QEMU host"]),
+    ("net config", "tsh| net: static address 10.0.2.15/24 gateway 10.0.2.2"),
     ("net config dhcp", "tsh| net: DHCP from now on"),
     # 0.20.0: the VNC console's mouse is a PS/2 mouse (with a wheel).
     ("mouse", "tsh| move the mouse and click"),

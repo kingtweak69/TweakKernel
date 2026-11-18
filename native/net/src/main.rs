@@ -189,6 +189,25 @@ impl Net {
                 a.clear();
                 let _ = a.push(IpCidr::Ipv4(addr));
             });
+            if st.gw_auto {
+                let (cidr, g) = net.find_gateway(addr)?;
+                net.gateway = Some(g);
+                // Remember it: later starts need no search.
+                let found = Static {
+                    ip: cidr,
+                    gw: Some(g),
+                    dns: st.dns.clone(),
+                    gw_auto: false,
+                };
+                if let Err(e) = save_conf(&found) {
+                    println!("net: (could not save the gateway: {})", e);
+                }
+                println!(
+                    "net: gateway {} answers; saved address {} gateway {}",
+                    g, cidr, g
+                );
+                return Ok(net);
+            }
             if let Some(g) = st.gw {
                 if !addr.contains_addr(&g) {
                     println!("net: warning: gateway {} is outside {}", g, addr);
@@ -277,6 +296,148 @@ impl Net {
         let r = self.lookup(dns, host, false);
         self.sockets.remove(dns);
         r
+    }
+
+    /// `--gw auto`: tries the first (and for /24 the last) address of the
+    /// address's network at the usual sizes, pinging 1.1.1.1 and 8.8.8.8
+    /// through each; the first that answers is the gateway.
+    fn find_gateway(&mut self, addr: Ipv4Cidr) -> Result<(Ipv4Cidr, Ipv4Address), String> {
+        let ip = u32::from_be_bytes(addr.address().octets());
+        let mut tried = Vec::new();
+        let mut candidates: Vec<(u8, u32)> = Vec::new();
+        // The usual sizes (Contabo: /18), the given one first: the first
+        // address of each, and for /24 also .254 and .2 (QEMU's).
+        for prefix in [addr.prefix_len(), 24, 18, 22, 20, 16] {
+            if !(8..=30).contains(&prefix) {
+                continue;
+            }
+            let mask = u32::MAX << (32 - prefix);
+            let base = ip & mask;
+            let mut gs = alloc::vec![base + 1];
+            if prefix == 24 {
+                gs.push((base | !mask) - 1);
+                gs.push(base + 2);
+            }
+            for g in gs {
+                if g != ip && !candidates.iter().any(|c| c.1 == g) {
+                    candidates.push((prefix, g));
+                }
+            }
+        }
+        println!(
+            "net: looking for the gateway ({} candidates)...",
+            candidates.len()
+        );
+        // Pass 1: the internet through each candidate (only a real gateway
+        // forwards it; a neighbour that merely answers pings does not).
+        // Pass 2, for networks that block outside pings: the candidate itself.
+        for pass in 0..2 {
+            for &(prefix, g) in &candidates {
+                let cidr = Ipv4Cidr::new(addr.address(), prefix);
+                let gw = Ipv4Address::from_bits(g);
+                self.iface.update_ip_addrs(|a| {
+                    a.clear();
+                    let _ = a.push(IpCidr::Ipv4(cidr));
+                });
+                self.iface.routes_mut().remove_default_ipv4_route();
+                let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                let answered = if pass == 0 {
+                    self.ping(Ipv4Address::new(1, 1, 1, 1), 150)
+                } else {
+                    self.ping(gw, 40)
+                };
+                if answered {
+                    if pass == 1 {
+                        println!(
+                            "net: (no pings through any candidate; {} answers itself)",
+                            gw
+                        );
+                    }
+                    return Ok((cidr, gw));
+                }
+                if pass == 0 {
+                    tried.push(format!("{}", gw));
+                }
+            }
+        }
+        self.iface.routes_mut().remove_default_ipv4_route();
+        Err(format!(
+            "no gateway answered (tried {}); ask the host for the gateway and use --gw",
+            tried.join(" ")
+        ))
+    }
+
+    /// One ICMP echo to `to`; true if it answers within `ticks`.
+    fn ping(&mut self, to: Ipv4Address, ticks: u64) -> bool {
+        use smoltcp::socket::icmp;
+        let rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 512]);
+        let tx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 512]);
+        let h = self.sockets.add(icmp::Socket::new(rx, tx));
+        let ident = 0x7457u16;
+        let mut ok = false;
+        if self
+            .sockets
+            .get_mut::<icmp::Socket>(h)
+            .bind(icmp::Endpoint::Ident(ident))
+            .is_ok()
+        {
+            // Echo request: type 8, code 0, checksum, ident, sequence, data.
+            let mut pkt = [
+                8u8,
+                0,
+                0,
+                0,
+                (ident >> 8) as u8,
+                ident as u8,
+                0,
+                1,
+                b'T',
+                b'w',
+                b'e',
+                b'a',
+                b'k',
+                b'O',
+                b'S',
+                b'!',
+            ];
+            let mut sum: u32 = 0;
+            for c in pkt.chunks(2) {
+                sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+            }
+            while sum > 0xFFFF {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let ck = !(sum as u16);
+            pkt[2] = (ck >> 8) as u8;
+            pkt[3] = ck as u8;
+            // Resent every 0.15 s: the first one is dropped while the stack
+            // looks up the next hop's hardware address (ARP).
+            let end = time::ticks() + ticks;
+            let mut next_send = 0;
+            while time::ticks() < end && !ok {
+                if time::ticks() >= next_send {
+                    let _ = self
+                        .sockets
+                        .get_mut::<icmp::Socket>(h)
+                        .send_slice(&pkt, IpAddress::Ipv4(to));
+                    next_send = time::ticks() + 15;
+                }
+                self.poll();
+                let s = self.sockets.get_mut::<icmp::Socket>(h);
+                while let Ok((data, from)) = s.recv() {
+                    if from == IpAddress::Ipv4(to)
+                        && data.len() >= 8
+                        && data[0] == 0
+                        && data[4..6] == pkt[4..6]
+                    {
+                        ok = true;
+                    }
+                }
+                time::sleep_ticks(1);
+            }
+        }
+        self.sockets.remove(h);
+        ok
     }
 
     /// As resolve, without printing (the remote link's polling).
@@ -640,6 +801,8 @@ struct Static {
     ip: Ipv4Cidr,
     gw: Option<Ipv4Address>,
     dns: Vec<Ipv4Address>,
+    /// `--gw auto`: find the gateway (and the network size) by trying.
+    gw_auto: bool,
 }
 
 const NET_CONF: &str = "/TweakOS/Config/net.conf";
@@ -659,7 +822,7 @@ fn load_conf() -> Result<Option<Static>, String> {
     let Ok(text) = fs::read_to_string(NET_CONF) else {
         return Ok(None);
     };
-    let (mut ip, mut gw, mut dns) = (None, None, Vec::new());
+    let (mut ip, mut gw, mut dns, mut gw_auto) = (None, None, Vec::new(), false);
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
@@ -672,6 +835,7 @@ fn load_conf() -> Result<Option<Static>, String> {
                         .map_err(|_| format!("{}: bad ip= {}", NET_CONF, v))?,
                 )
             }
+            "gw" if v == "auto" => gw_auto = true,
             "gw" => {
                 gw = Some(
                     v.parse::<Ipv4Address>()
@@ -682,12 +846,19 @@ fn load_conf() -> Result<Option<Static>, String> {
             _ => {}
         }
     }
-    Ok(ip.map(|ip| Static { ip, gw, dns }))
+    Ok(ip.map(|ip| Static {
+        ip,
+        gw,
+        dns,
+        gw_auto,
+    }))
 }
 
 fn save_conf(st: &Static) -> Result<(), String> {
     let mut text = format!("ip={}\n", st.ip);
-    if let Some(g) = st.gw {
+    if st.gw_auto {
+        text.push_str("gw=auto\n");
+    } else if let Some(g) = st.gw {
         text.push_str(&format!("gw={}\n", g));
     }
     if !st.dns.is_empty() {
@@ -715,6 +886,7 @@ fn main() -> i32 {
     let mut dns: Option<Vec<Ipv4Address>> = None;
     let mut ip: Option<Ipv4Cidr> = None;
     let mut gw: Option<Ipv4Address> = None;
+    let mut gw_auto = false;
     let usage = "usage: net | net up | net down | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
                  (every command also takes --dns IP[,IP2], --ip A.B.C.D/N and --gw IP)";
     let mut i = 1;
@@ -731,6 +903,10 @@ fn main() -> i32 {
                     "--ca" => opts.ca = Some(v.into()),
                     "--ip" => match v.parse::<Ipv4Cidr>() {
                         Ok(a) => ip = Some(a),
+                        // A bare address: /24 to start (--gw auto tries others).
+                        Err(_) if v.parse::<Ipv4Address>().is_ok() => {
+                            ip = Some(Ipv4Cidr::new(v.parse().unwrap(), 24))
+                        }
                         Err(_) => {
                             println!(
                                 "net: --ip needs an address with its prefix length, like 203.0.113.5/24"
@@ -738,10 +914,11 @@ fn main() -> i32 {
                             return 2;
                         }
                     },
+                    "--gw" if v == "auto" => gw_auto = true,
                     "--gw" => match v.parse() {
                         Ok(a) => gw = Some(a),
                         Err(_) => {
-                            println!("net: --gw needs an IPv4 address");
+                            println!("net: --gw needs an IPv4 address (or auto)");
                             return 2;
                         }
                     },
@@ -863,13 +1040,18 @@ fn main() -> i32 {
                     ip,
                     gw,
                     dns: dns.clone().unwrap_or_default(),
+                    gw_auto,
                 };
                 save_conf(&st).map(|_| {
                     println!(
                         "net: saved to {}: address {} gateway {}",
                         NET_CONF,
                         st.ip,
-                        st.gw.map(|g| format!("{}", g)).unwrap_or("none".into())
+                        if st.gw_auto {
+                            String::from("auto (found when the network starts)")
+                        } else {
+                            st.gw.map(|g| format!("{}", g)).unwrap_or("none".into())
+                        }
                     )
                 })
             }
@@ -908,6 +1090,7 @@ fn main() -> i32 {
             ip,
             gw,
             dns: Vec::new(),
+            gw_auto,
         }),
         None => match load_conf() {
             Ok(s) => s,
