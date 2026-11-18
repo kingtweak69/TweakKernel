@@ -114,3 +114,9 @@ setting. Each `net` command joins afresh (a few seconds).
 
 Not yet: CCMP replay checking (the PN in RXD group 1), group-key rekeys,
 power save, HT/VHT rates (the link is legacy 802.11a/g, up to 54 Mbit/s).
+
+Stage 4 result on the laptop: `net get https://example.com/` over Wi-Fi:
+DHCP 192.168.1.155/24 from the Fios router, DNS, TLS (certificate valid),
+HTTP/1.1 200 OK. TweakOS is on the internet through its own Wi-Fi driver.
+Joining now rescans (actively) up to twice when a passive scan misses the
+network.
