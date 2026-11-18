@@ -111,6 +111,7 @@ pub fn serve() -> i32 {
     beat(base);
 
     let mut net: Option<crate::Net> = None;
+    let mut remote: Option<crate::remote::Remote> = None;
     loop {
         beat(base);
         if a32(base, QUIT).load(Ordering::Acquire) != 0 {
@@ -126,6 +127,9 @@ pub fn serve() -> i32 {
                     net = Some(n);
                     a32(base, STATE).store(READY, Ordering::Release);
                     println!("net: connected; the connection stays up (net down stops it)");
+                    if remote.is_none() {
+                        remote = crate::remote::Remote::new();
+                    }
                 }
                 Err(e) => {
                     println!("net: {}", e);
@@ -158,6 +162,9 @@ pub fn serve() -> i32 {
             };
             a32(base, EXIT).store(code, Ordering::Release);
             a32(base, RESP_SEQ).store(req, Ordering::Release);
+        }
+        if let Some(r) = remote.as_mut() {
+            r.tick(n);
         }
         if !n.phy.nic.link().0 {
             println!("net: the link is down; reconnecting");

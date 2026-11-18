@@ -69,6 +69,13 @@ SCRIPT = [
     ("?dns net get https://tweakos.test:18443/chunked --ca /Users/test-ca.pem --dns 10.0.2.2",
      ["tsh| net: TLS handshake done, certificate valid for tweakos.test", "tsh| net| chunked hello from the QEMU host"]),
     ("?dns net dns nosuch.test --dns 10.0.2.2", "tsh| net: DNS: Failed"),
+    # The remote link against the host's stand-in for GitHub's API: it runs
+    # remote-cmd.txt's commands and uploads the output (qemu.sh checks it).
+    ("net remote --token test-token --repo test/remote --api 10.0.2.2:18443 --ca /Users/test-ca.pem",
+     "tsh| net: remote link: polling test/remote"),
+    ("sleep 15", None),
+    ("cat /TweakOS/Config/remote.last", "tsh| t1"),
+    ("net remote off", "tsh| net: the remote link is off"),
     ("rm /Users/test-ca.pem", None),
     # Wi-Fi: QEMU has no MT7922; the command is there and says so.
     ("net down", "tsh| net: network service stopped"),

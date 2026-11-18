@@ -36,6 +36,7 @@ mod entropy;
 mod http;
 mod mt7922;
 mod nic;
+mod remote;
 mod service;
 mod tls;
 mod virtio;
@@ -273,12 +274,36 @@ impl Net {
         let dns = self.sockets.add(dns::Socket::new(&servers, vec![None]));
         // The socket goes when the lookup is done: the network service
         // makes many lookups in one stack.
-        let r = self.lookup(dns, host);
+        let r = self.lookup(dns, host, false);
         self.sockets.remove(dns);
         r
     }
 
-    fn lookup(&mut self, dns: SocketHandle, host: &str) -> Result<Ipv4Address, String> {
+    /// As resolve, without printing (the remote link's polling).
+    fn resolve_quiet(&mut self, host: &str) -> Result<Ipv4Address, String> {
+        if let Ok(a) = host.parse::<Ipv4Address>() {
+            return Ok(a);
+        }
+        let servers: Vec<IpAddress> = self
+            .dns_servers
+            .iter()
+            .map(|&a| IpAddress::Ipv4(a))
+            .collect();
+        if servers.is_empty() {
+            return Err("no DNS server".into());
+        }
+        let dns = self.sockets.add(dns::Socket::new(&servers, vec![None]));
+        let r = self.lookup(dns, host, true);
+        self.sockets.remove(dns);
+        r
+    }
+
+    fn lookup(
+        &mut self,
+        dns: SocketHandle,
+        host: &str,
+        quiet: bool,
+    ) -> Result<Ipv4Address, String> {
         let q = {
             let (s, cx) = (
                 self.sockets.get_mut::<dns::Socket>(dns),
@@ -296,7 +321,9 @@ impl Net {
                     let Some(IpAddress::Ipv4(v4)) = addrs.first().copied() else {
                         return Err(format!("DNS: no IPv4 address for {}", host));
                     };
-                    println!("net: {} is {}", host, v4);
+                    if !quiet {
+                        println!("net: {} is {}", host, v4);
+                    }
                     return Ok(v4);
                 }
                 Err(dns::GetQueryResultError::Pending) => {}
@@ -773,6 +800,28 @@ fn main() -> i32 {
     }
     match pos.first().copied() {
         Some("service") => return service::serve(),
+        Some("remote") => {
+            let rest: Vec<&str> = args
+                .iter()
+                .skip_while(|a| **a != "remote")
+                .skip(1)
+                .copied()
+                .collect();
+            return match remote::setup(&rest) {
+                Ok(()) => {
+                    // The service picks the setting up when it starts.
+                    if !rest.is_empty() {
+                        service::stop(false);
+                        return service::request(&["up"]);
+                    }
+                    0
+                }
+                Err(e) => {
+                    println!("net: {}", e);
+                    1
+                }
+            };
+        }
         Some("down") => {
             service::stop(true);
             return 0;

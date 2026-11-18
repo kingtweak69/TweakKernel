@@ -56,8 +56,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             for part in (b"chunked ", b"hello ", b"from the QEMU host\n"):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             self.wfile.write(b"0\r\n\r\n")
+        elif self.path == "/repos/test/remote/contents/cmd/next.txt":
+            # The remote link's command file (net remote's acceptance step).
+            body = open(os.path.join(WWW, "remote-cmd.txt"), "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             super().do_GET()
+
+    def do_PUT(self):
+        # The remote link's output upload, in GitHub's contents API shape.
+        import base64
+        import json
+        prefix = "/repos/test/remote/contents/out/"
+        n = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(n)
+        if not self.path.startswith(prefix):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        name = os.path.basename(self.path[len(prefix):])
+        content = base64.b64decode(json.loads(data)["content"])
+        with open(os.path.join(WWW, "remote-out-" + name), "wb") as f:
+            f.write(content)
+        self.send_response(201)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
 
 
 def make_certs(d):

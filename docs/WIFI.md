@@ -139,3 +139,25 @@ The channel is userspace only: a named shared section `net.service`
 client at a time); stdout of the service goes into the ring through
 tweak-rt's stdout hook. Both sides poll every tick; a client gives up when
 the service's heartbeat stops (5 s while serving, 90 s while connecting).
+
+## The remote link (`net remote`)
+
+The network service can poll a private GitHub repository for commands:
+`cmd/next.txt` holds an id line and then TweakShell command lines; the
+service runs them in `tsh --stdio` (without blocking its other work),
+uploads the output and exit status as `out/<id>.txt` through GitHub's
+contents API, and remembers the id (`/TweakOS/Config/remote.last`) so a
+command never runs twice. `@fetch <repo path> <file>` downloads a file
+from the repository and renames it over `<file>`: programs update without
+a new stick.
+
+    net remote --token TOKEN [--repo OWNER/NAME]   (default kingtweak69/TweakOS-remote)
+    net remote                                     show the setting
+    net remote off
+
+The token is a fine-grained GitHub token for that one repository
+(Contents: read and write), kept in `/TweakOS/Config/remote.conf`. Anyone
+who can write to the repository can run commands on the machine while the
+service runs: keep the repository private and the token limited to it.
+The QEMU acceptance runs the link against the host's stand-in for the API
+(`qemu-netserve.py`) and checks the uploaded output.

@@ -110,6 +110,7 @@ boot() {
 WWW="$BUILD/www"
 mkdir -p "$WWW"
 echo "hello from the QEMU host" >"$WWW/tweakos.txt"
+printf 't1\necho remote works\nvols\n' >"$WWW/remote-cmd.txt"
 python3 -c 'import sys; sys.stdout.buffer.write(bytes((i * 13 + (i >> 11)) & 0xFF for i in range(2 << 20)))' >"$WWW/big.bin"
 python3 "$ROOT/scripts/qemu-netserve.py" "$WWW" 18080 18443 >"$BUILD/netserve.log" 2>&1 &
 WWW_PID=$!
@@ -425,6 +426,11 @@ esac
 case "$HELLO_OUT" in
     *"[exit"*) echo "TweakFS: the shell's status line leaked into a redirected file" >&2; fail=1 ;;
 esac
+# 0.20.0: the remote link ran the command file and uploaded its output.
+if ! grep -q "remote works" "$WWW/remote-out-t1.txt" 2>/dev/null || ! grep -q "exit 0" "$WWW/remote-out-t1.txt"; then
+    echo "remote link: no uploaded output with the command's result ($WWW/remote-out-t1.txt)" >&2
+    fail=1
+fi
 if python3 "$ROOT/scripts/tweakfs.py" ls "$RUNDATA" --offset "$TFS_LBA" Users/test | grep -q big.bin; then
     echo "TweakFS: the removed file is still there" >&2
     fail=1
