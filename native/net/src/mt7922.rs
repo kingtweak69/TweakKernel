@@ -79,6 +79,8 @@ pub struct Chip {
     txb: Option<(Dma, *mut u8)>,
     tx_next: usize,
     tx_status: [Option<u8>; TX_SLOTS],
+    /// The last received frame's cipher mode and whether it had errors.
+    rx_sec: (u8, bool),
 }
 
 fn dma(size: usize, contiguous: bool) -> Result<(Dma, *mut u8), String> {
@@ -858,7 +860,7 @@ pub fn scan(active: bool) -> Result<(), String> {
 }
 
 /// TX0 slots for frames: the 64-byte TXWI, then the frame, in one page.
-const TX_SLOTS: usize = 64;
+const TX_SLOTS: usize = 256;
 const TX_SLOT: usize = 4096;
 
 /// What a receive ring delivered.
@@ -880,6 +882,9 @@ impl Chip {
                     if let Some(f) = sc::rx_frame(&b)
                         && !f.translated
                     {
+                        // RXD1: cipher (20:16); cipher mismatch, ICV and MIC errors (26:23).
+                        let rxd1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                        self.rx_sec = (((rxd1 >> 16) & 0x1F) as u8, rxd1 & (0xF << 23) != 0);
                         return Some(Rx::Frame(f.frame.to_vec()));
                     }
                     continue;
@@ -1192,13 +1197,70 @@ impl Chip {
     }
 }
 
-/// `net wifi connect NAME --password PASSWORD`: stage 3.
+/// `net wifi connect NAME --password PASSWORD`: joins and saves the
+/// network (its key, not the password) for `net` to use.
 pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
     if password.len() < 8 || password.len() > 63 {
         return Err("a WPA2 password is 8 to 63 characters".into());
     }
+    let pmk = mtfw::wpa::psk(password.as_bytes(), ssid.as_bytes());
     let mut c = open()?;
     c.radio_up()?;
+    join_named(&mut c, ssid, pmk)?;
+    save_network(ssid, &pmk)?;
+    println!(
+        "wifi: saved: net, net dns and net get now use {} when there is no cable",
+        ssid
+    );
+    Ok(())
+}
+
+/// The saved Wi-Fi network: its name and pre-shared key (the PMK, not the
+/// password), in /TweakOS/Config/wifi.conf.
+pub const WIFI_CONF: &str = "/TweakOS/Config/wifi.conf";
+
+fn save_network(ssid: &str, pmk: &[u8; 32]) -> Result<(), String> {
+    let hex: String = pmk.iter().map(|b| format!("{:02x}", b)).collect();
+    let text = format!("ssid={}\npsk={}\n", ssid, hex);
+    fs::File::create(WIFI_CONF)
+        .and_then(|mut f| f.write_at(text.as_bytes(), 0))
+        .map_err(|e| format!("{}: {}", WIFI_CONF, e.as_str()))
+}
+
+fn saved_network() -> Option<(String, [u8; 32])> {
+    let text = fs::read_to_string(WIFI_CONF).ok()?;
+    let mut ssid = None;
+    let mut pmk = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ssid=") {
+            ssid = Some(String::from(v));
+        } else if let Some(v) = line.strip_prefix("psk=") {
+            let v = v.trim();
+            if v.len() == 64 {
+                let mut k = [0u8; 32];
+                for (i, b) in k.iter_mut().enumerate() {
+                    *b = u8::from_str_radix(&v[2 * i..2 * i + 2], 16).ok()?;
+                }
+                pmk = Some(k);
+            }
+        }
+    }
+    Some((ssid?, pmk?))
+}
+
+/// `net wifi forget`.
+pub fn forget() -> Result<(), String> {
+    match fs::remove(WIFI_CONF) {
+        Ok(()) | Err(tweak_rt::Error::NoEnt) => {
+            println!("wifi: no saved network now");
+            Ok(())
+        }
+        Err(e) => Err(format!("{}: {}", WIFI_CONF, e.as_str())),
+    }
+}
+
+/// Scans for `ssid` and joins it with `pmk`.
+fn join_named(c: &mut Chip, ssid: &str, pmk: [u8; 32]) -> Result<(wlan::Bss, u16), String> {
     let list = c.scan(false)?;
     let found: Vec<_> = list
         .sorted()
@@ -1230,15 +1292,112 @@ pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
             ));
         }
     }
-    let pmk = mtfw::wpa::psk(password.as_bytes(), ssid.as_bytes());
     let aid = c.join(&bss, rssi, pmk)?;
     println!(
-        "wifi: connected to {} ({}), AID {} (internet over Wi-Fi comes next)",
+        "wifi: connected to {} ({}), AID {}",
         ssid,
         mac_text(&bss.bssid),
         aid
     );
-    Ok(())
+    Ok((bss, aid))
+}
+
+/// Wi-Fi as a network chip for `net`: Ethernet frames out (the chip adds
+/// the 802.11 header and encrypts), decrypted data frames in.
+pub struct WifiNic {
+    chip: Chip,
+    bssid: [u8; 6],
+    channel: u8,
+    rxq: alloc::collections::VecDeque<Vec<u8>>,
+    up: bool,
+}
+
+impl WifiNic {
+    /// Moves what the rings hold into the receive queue.
+    fn pump(&mut self) {
+        let own = self.chip.mac;
+        while let Some(item) = self.chip.rx_next() {
+            match item {
+                Rx::Frame(f) => {
+                    if let Some((st, _)) = cn::mgmt_from(&f, &own, &self.bssid)
+                        && (st == cn::SUBTYPE_DEAUTH || st == cn::SUBTYPE_DISASSOC)
+                    {
+                        println!("wifi: the access point disconnected us");
+                        self.up = false;
+                        continue;
+                    }
+                    let (sec_mode, bad) = self.chip.rx_sec;
+                    if let Some((et, payload, sa)) = cn::data_payload(&f, &self.bssid) {
+                        // Only frames the chip decrypted (EAPOL rekeys aside).
+                        if (sec_mode == 0 && et != 0x888E) || bad {
+                            continue;
+                        }
+                        let mut da = [0u8; 6];
+                        da.copy_from_slice(&f[4..10]);
+                        if self.rxq.len() < 256 {
+                            self.rxq.push_back(cn::ethernet(&da, &sa, et, payload));
+                        }
+                    }
+                }
+                Rx::TxFree(list) => {
+                    for (token, status) in list {
+                        if (token as usize) < TX_SLOTS {
+                            self.chip.tx_status[token as usize] = Some(status);
+                        }
+                    }
+                }
+                Rx::Event(_, e) => {
+                    if e.eid == sc::EVENT_COREDUMP {
+                        println!("wifi: the firmware crashed");
+                        self.up = false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl crate::nic::Nic for WifiNic {
+    fn name(&self) -> &'static str {
+        "MediaTek MT7922 Wi-Fi"
+    }
+    fn mac(&self) -> [u8; 6] {
+        self.chip.mac
+    }
+    fn link(&mut self) -> (bool, u32) {
+        self.pump();
+        (self.up, 0)
+    }
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if !self.up || frame.len() < 14 {
+            return false;
+        }
+        self.chip.tx_frame(frame, None, self.channel, true).is_ok()
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.rxq.is_empty() {
+            self.pump();
+        }
+        let f = self.rxq.pop_front()?;
+        let n = f.len().min(buf.len());
+        buf[..n].copy_from_slice(&f[..n]);
+        Some(n)
+    }
+}
+
+/// For `net` with no cable: the saved Wi-Fi network, joined.
+pub fn open_saved() -> Result<WifiNic, String> {
+    let (ssid, pmk) = saved_network().ok_or("no network cable chip, and no saved Wi-Fi network (net wifi connect NAME --password PASSWORD)")?;
+    let mut chip = open()?;
+    chip.radio_up()?;
+    let (bss, _) = join_named(&mut chip, &ssid, pmk)?;
+    Ok(WifiNic {
+        chip,
+        bssid: bss.bssid,
+        channel: bss.channel.unwrap_or(0),
+        rxq: alloc::collections::VecDeque::new(),
+        up: true,
+    })
 }
 
 fn dummy() -> Ring {
@@ -1250,6 +1409,16 @@ fn dummy() -> Ring {
         tail: 0,
         cont: false,
     }
+}
+
+/// Whether there is an MT7922.
+pub fn present() -> bool {
+    pci::list()
+        .map(|d| {
+            d.iter()
+                .any(|(_, d)| d.vendor == 0x14C3 && matches!(d.device, 0x0616 | 0x7922))
+        })
+        .unwrap_or(false)
 }
 
 /// Finds, claims and starts the MT7922: firmware running, MAC address read.
@@ -1334,6 +1503,7 @@ pub fn open() -> Result<Chip, String> {
         txb: None,
         tx_next: 0,
         tx_status: [None; TX_SLOTS],
+        rx_sec: (0, false),
     };
     c.power_up()?;
     c.dma_init()?;

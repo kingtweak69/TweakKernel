@@ -364,6 +364,18 @@ impl Nic for Rtl8168 {
 
 /// The first network chip there is a driver for, claimed and started.
 pub fn open() -> Result<Box<dyn Nic>, String> {
+    match open_wired() {
+        Ok(n) => Ok(n),
+        // No cable chip: the saved Wi-Fi network, on a laptop with an MT7922.
+        Err(wired) if crate::mt7922::present() => {
+            tweak_rt::println!("net: {}; trying Wi-Fi", wired);
+            Ok(Box::new(crate::mt7922::open_saved()?))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn open_wired() -> Result<Box<dyn Nic>, String> {
     let devs = pci::list().map_err(|e| format!("no device list: {:?}", e))?;
     let (idx, d) = devs
         .iter()

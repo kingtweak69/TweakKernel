@@ -94,3 +94,23 @@ As Linux's mt7921 + mac80211 do it for a station, trimmed to a legacy
    0) and the group key (wcid 19, its index) as STA_REC KEY_V2.
 
 Every step prints; refusals print the 802.11 status code and what it means.
+
+Stage 3 result on the laptop: joined a Verizon Fios router (WPA2,
+channel 6): authenticated, associated, 4-way handshake done, pairwise and
+group keys installed, on the first run.
+
+### Stage 4: internet over Wi-Fi
+
+`net wifi connect` saves the network in `/TweakOS/Config/wifi.conf`: its
+name and its pre-shared key (the PMK derived from the password, never the
+password itself). When `net` finds no network cable chip and the laptop
+has an MT7922, it joins the saved network and uses it as its network chip
+(`WifiNic`): Ethernet frames go out on TX0 with the hardware's 802.3 to
+802.11 translation and CCMP encryption (wcid 1's pairwise key); data frames
+from the AP come in decrypted, and are turned back into Ethernet frames for
+smoltcp. Frames the chip did not decrypt (other than EAPOL) and frames with
+cipher, ICV or MIC errors are dropped. `net wifi forget` deletes the
+setting. Each `net` command joins afresh (a few seconds).
+
+Not yet: CCMP replay checking (the PN in RXD group 1), group-key rekeys,
+power save, HT/VHT rates (the link is legacy 802.11a/g, up to 54 Mbit/s).

@@ -11,7 +11,8 @@
 //!   net wifi                    start the MT7922 Wi-Fi chip: firmware, MAC
 //!   net wifi scan [--active]    list the Wi-Fi networks around
 //!   net wifi connect NAME --password PASSWORD
-//!                               join a WPA2 network
+//!                               join a WPA2 network and save it: with no
+//!                               network cable, net uses it (net wifi forget)
 //!   net config                  show the saved address settings
 //!   net config --ip A.B.C.D/N --gw G [--dns D[,D2]]
 //!                               save a static address (used instead of DHCP
@@ -713,6 +714,7 @@ fn main() -> i32 {
         let r = match pos.get(1).copied() {
             None => mt7922::status(),
             Some("scan") => mt7922::scan(args.contains(&"--active")),
+            Some("forget") => mt7922::forget(),
             Some("connect") => {
                 let pw = args
                     .iter()
