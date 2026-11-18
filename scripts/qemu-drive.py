@@ -48,6 +48,8 @@ SCRIPT = [
     ("gpu dmatest 1", ["tsh| gpu: dma 16 pages", "tsh| gpu: dma ok"]),
     # 0.19.0: the e1000, DHCP from QEMU's user network, then HTTP from the host.
     ("net", ["tsh| net: Intel e1000 mac 52:54:00:12:34:56", "tsh| net: link up", "tsh| net: DHCP address 10.0.2.15/24"]),
+    # 0.20.0: the network service keeps the connection: no new DHCP.
+    ("net", "tsh| net: up on the Intel e1000: address 10.0.2.15 gateway 10.0.2.2"),
     ("net get 10.0.2.2:18080/redirect", ["tsh| net: HTTP/1.1 302 Found", "tsh| net: redirected to http://10.0.2.2:18080/tweakos.txt",
                                           "tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
     ("net get http://10.0.2.2:18080/chunked", "tsh| net| chunked hello from the QEMU host"),
@@ -69,6 +71,7 @@ SCRIPT = [
     ("?dns net dns nosuch.test --dns 10.0.2.2", "tsh| net: DNS: Failed"),
     ("rm /Users/test-ca.pem", None),
     # Wi-Fi: QEMU has no MT7922; the command is there and says so.
+    ("net down", "tsh| net: network service stopped"),
     ("net wifi", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),
     ("net wifi scan", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),
     ("net wifi connect Home --password correcthorse", "wifi: stopped: no MediaTek MT7922 Wi-Fi chip"),

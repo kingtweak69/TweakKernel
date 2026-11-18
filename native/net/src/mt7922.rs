@@ -1197,19 +1197,19 @@ impl Chip {
     }
 }
 
-/// `net wifi connect NAME --password PASSWORD`: joins and saves the
-/// network (its key, not the password) for `net` to use.
+/// `net wifi connect NAME --password PASSWORD`: saves the network (its
+/// key, not the password); the network service then joins it.
 pub fn connect(ssid: &str, password: &str) -> Result<(), String> {
     if password.len() < 8 || password.len() > 63 {
         return Err("a WPA2 password is 8 to 63 characters".into());
     }
+    if !present() {
+        return Err("no MediaTek MT7922 Wi-Fi chip".into());
+    }
     let pmk = mtfw::wpa::psk(password.as_bytes(), ssid.as_bytes());
-    let mut c = open()?;
-    c.radio_up()?;
-    join_named(&mut c, ssid, pmk)?;
     save_network(ssid, &pmk)?;
     println!(
-        "wifi: saved: net, net dns and net get now use {} when there is no cable",
+        "wifi: saved {}; the network service connects to it now and at every boot",
         ssid
     );
     Ok(())

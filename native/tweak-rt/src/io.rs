@@ -25,9 +25,21 @@ pub fn write_slot(slot: usize, bytes: &[u8]) {
 pub struct Stdout;
 pub struct Stderr;
 
+/// Where stdout goes instead of slot 1, when set: a service sends its
+/// output to the client it is serving (single-threaded programs only).
+static mut STDOUT_HOOK: Option<fn(&[u8])> = None;
+
+/// Sends stdout to `hook` (None: back to slot 1).
+pub fn set_stdout_hook(hook: Option<fn(&[u8])>) {
+    unsafe { STDOUT_HOOK = hook };
+}
+
 impl fmt::Write for Stdout {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_slot(1, s.as_bytes());
+        match unsafe { STDOUT_HOOK } {
+            Some(h) => h(s.as_bytes()),
+            None => write_slot(1, s.as_bytes()),
+        }
         Ok(())
     }
 }

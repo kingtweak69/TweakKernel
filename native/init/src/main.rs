@@ -185,6 +185,21 @@ fn main() -> i32 {
         return 1;
     }
     log!("init: self-test ok");
+    // A saved Wi-Fi network: start the network service, which connects and
+    // stays connected (net, net get use it).
+    let wifi = alloc::format!("{}:/TweakOS/Config/wifi.conf", tweak_rt::fs::root_volume());
+    if tweak_rt::fs::stat(&wifi).is_ok() {
+        let net = alloc::format!("{}:/TweakOS/System/net", tweak_rt::fs::root_volume());
+        let root = alloc::format!("TWEAKOS_ROOT={}", tweak_rt::fs::root_volume());
+        match tweak_rt::process::Command::new(&net)
+            .arg("service")
+            .env(&root)
+            .spawn()
+        {
+            Ok(_) => log!("init: network service started (saved Wi-Fi network)"),
+            Err(e) => log!("init: network service: {}", e.as_str()),
+        }
+    }
     let config = alloc::format!("{}:/TweakOS/Config/session", tweak_rt::fs::root_volume());
     let setting = tweak_rt::fs::read_to_string(&config).unwrap_or_default();
     let mut words = setting.lines().next().unwrap_or("").split_whitespace();

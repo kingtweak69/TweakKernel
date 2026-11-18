@@ -120,3 +120,22 @@ DHCP 192.168.1.155/24 from the Fios router, DNS, TLS (certificate valid),
 HTTP/1.1 200 OK. TweakOS is on the internet through its own Wi-Fi driver.
 Joining now rescans (actively) up to twice when a passive scan misses the
 network.
+
+## The network service: staying connected (0.20.0)
+
+The connection lives in one long-running program, `net service`, as on any
+other OS: it owns the network chip (the cable, or the saved Wi-Fi network
+when there is no cable link) and the TCP/IP stack, keeps DHCP renewed,
+and reconnects when the link drops. `init` starts it at boot when a Wi-Fi
+network is saved; otherwise the first `net` command starts it. `net`,
+`net up`, `net dns` and `net get` are clients: they hand the command to the
+service and print what it says, so only the first one after boot waits
+for the connection. `net down` stops it; `net config` and `net wifi ...`
+stop it while they change settings or use the chip (`net wifi connect`
+saves the network, then brings the service up on it).
+
+The channel is userspace only: a named shared section `net.service`
+(header, request, 252 KiB output ring) and a named mutex `net.client` (one
+client at a time); stdout of the service goes into the ring through
+tweak-rt's stdout hook. Both sides poll every tick; a client gives up when
+the service's heartbeat stops (5 s while serving, 90 s while connecting).

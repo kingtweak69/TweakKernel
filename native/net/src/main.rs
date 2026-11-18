@@ -2,7 +2,9 @@
 //! device access). A wired network chip, polled, with the smoltcp TCP/IP
 //! stack (0BSD) on top, and rustls for HTTPS.
 //!
-//!   net                         the chip, the link, and an address by DHCP
+//!   net, net up                 the connection (the network service starts it
+//!                               and keeps it up between commands)
+//!   net down                    stop the network service
 //!   net dns NAME [--dns IP]     look a name up
 //!   net get URL [-o FILE] [--ca FILE] [--dns IP]
 //!                               download http:// or https:// URL (redirects
@@ -34,6 +36,7 @@ mod entropy;
 mod http;
 mod mt7922;
 mod nic;
+mod service;
 mod tls;
 mod virtio;
 
@@ -120,6 +123,7 @@ struct Net {
 
 impl Net {
     fn poll(&mut self) {
+        service::beat();
         self.iface.poll(now(), &mut self.phy, &mut self.sockets);
     }
 
@@ -267,6 +271,14 @@ impl Net {
             .map(|&a| IpAddress::Ipv4(a))
             .collect();
         let dns = self.sockets.add(dns::Socket::new(&servers, vec![None]));
+        // The socket goes when the lookup is done: the network service
+        // makes many lookups in one stack.
+        let r = self.lookup(dns, host);
+        self.sockets.remove(dns);
+        r
+    }
+
+    fn lookup(&mut self, dns: SocketHandle, host: &str) -> Result<Ipv4Address, String> {
         let q = {
             let (s, cx) = (
                 self.sockets.get_mut::<dns::Socket>(dns),
@@ -676,7 +688,7 @@ fn main() -> i32 {
     let mut dns: Option<Vec<Ipv4Address>> = None;
     let mut ip: Option<Ipv4Cidr> = None;
     let mut gw: Option<Ipv4Address> = None;
-    let usage = "usage: net | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
+    let usage = "usage: net | net up | net down | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
                  (every command also takes --dns IP[,IP2], --ip A.B.C.D/N and --gw IP)";
     let mut i = 1;
     while i < args.len() {
@@ -723,6 +735,8 @@ fn main() -> i32 {
         }
     }
     if pos.first().copied() == Some("wifi") {
+        // The service owns the chip: stop it for these commands.
+        let was_running = service::stop(false);
         let r = match pos.get(1).copied() {
             None => mt7922::status(),
             Some("scan") => mt7922::scan(args.contains(&"--active")),
@@ -733,7 +747,12 @@ fn main() -> i32 {
                     .position(|a| *a == "--password")
                     .and_then(|i| args.get(i + 1).copied());
                 match (pos.get(2).copied(), pw) {
-                    (Some(name), Some(pw)) if name != "--password" => mt7922::connect(name, pw),
+                    (Some(name), Some(pw)) if name != "--password" => {
+                        match mt7922::connect(name, pw) {
+                            Ok(()) => return service::request(&["up"]),
+                            Err(e) => Err(e),
+                        }
+                    }
                     _ => Err("usage: net wifi connect NAME --password PASSWORD".into()),
                 }
             }
@@ -741,6 +760,9 @@ fn main() -> i32 {
                 Err("usage: net wifi [scan [--active] | connect NAME --password PASSWORD]".into())
             }
         };
+        if was_running && pos.get(1).copied() != Some("forget") {
+            println!("wifi: (the network service was stopped for this; net brings it back)");
+        }
         return match r {
             Ok(()) => 0,
             Err(e) => {
@@ -749,7 +771,19 @@ fn main() -> i32 {
             }
         };
     }
+    match pos.first().copied() {
+        Some("service") => return service::serve(),
+        Some("down") => {
+            service::stop(true);
+            return 0;
+        }
+        _ => {}
+    }
     if pos.first().copied() == Some("config") {
+        // New settings take effect when the service next starts.
+        if pos.get(1).is_some() || ip.is_some() {
+            service::stop(false);
+        }
         let r = match (pos.get(1).copied(), ip) {
             (Some("dhcp"), _) => match fs::remove(NET_CONF) {
                 Ok(()) | Err(tweak_rt::Error::NoEnt) => {
@@ -825,6 +859,12 @@ fn main() -> i32 {
             n
         })
     };
+    // The connection lives in the network service; --ip/--gw for one run
+    // still bring the chip up here.
+    if ip.is_none() && gw.is_none() {
+        return service::request(&args[1..]);
+    }
+    service::stop(false);
     let result = match (pos.first().copied(), pos.get(1).copied()) {
         (None, _) => up().map(|_| ()),
         (Some("dns"), Some(name)) => up().and_then(|mut n| n.resolve(name).map(|_| ())),

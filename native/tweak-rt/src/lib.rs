@@ -19,6 +19,7 @@ pub mod io;
 pub mod pci;
 pub mod pipe;
 pub mod process;
+pub mod shm;
 pub mod start;
 pub mod sys;
 pub mod time;
