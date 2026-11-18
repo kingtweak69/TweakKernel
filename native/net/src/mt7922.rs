@@ -1261,7 +1261,19 @@ pub fn forget() -> Result<(), String> {
 
 /// Scans for `ssid` and joins it with `pmk`.
 fn join_named(c: &mut Chip, ssid: &str, pmk: [u8; 32]) -> Result<(wlan::Bss, u16), String> {
-    let list = c.scan(false)?;
+    // A passive scan can miss a beacon: up to two more tries, active.
+    let mut list = c.scan(false)?;
+    for attempt in 0..2 {
+        if list.entries.iter().any(|(b, _)| b.ssid == ssid.as_bytes()) {
+            break;
+        }
+        println!(
+            "wifi: {} not heard yet; scanning again ({})",
+            ssid,
+            attempt + 2
+        );
+        list = c.scan(true)?;
+    }
     let found: Vec<_> = list
         .sorted()
         .into_iter()
