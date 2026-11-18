@@ -138,12 +138,24 @@ impl Net {
             mac[4],
             mac[5]
         );
-        let end = time::ticks() + 600;
+        // With a saved Wi-Fi network, give a cable 3 s, then use Wi-Fi.
+        let wifi = n.name() != mt7922::NAME && mt7922::present() && mt7922::has_saved();
+        let end = time::ticks() + if wifi { 300 } else { 600 };
         let mut link = n.link();
         while !link.0 && time::ticks() < end {
             time::sleep_ticks(10);
             link = n.link();
         }
+        let (n, mac, link) = if !link.0 && wifi {
+            println!("net: no cable on the {}; using Wi-Fi", n.name());
+            drop(n);
+            let mut w: Box<dyn nic::Nic> = Box::new(mt7922::open_saved()?);
+            let mac = w.mac();
+            let link = w.link();
+            (w, mac, link)
+        } else {
+            (n, mac, link)
+        };
         if !link.0 {
             return Err("no link: is the cable plugged in (and the other end on)?".into());
         }

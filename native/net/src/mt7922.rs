@@ -1359,7 +1359,7 @@ impl WifiNic {
 
 impl crate::nic::Nic for WifiNic {
     fn name(&self) -> &'static str {
-        "MediaTek MT7922 Wi-Fi"
+        NAME
     }
     fn mac(&self) -> [u8; 6] {
         self.chip.mac
@@ -1409,6 +1409,14 @@ fn dummy() -> Ring {
         tail: 0,
         cont: false,
     }
+}
+
+/// WifiNic's name.
+pub const NAME: &str = "MediaTek MT7922 Wi-Fi";
+
+/// Whether a Wi-Fi network has been saved.
+pub fn has_saved() -> bool {
+    saved_network().is_some()
 }
 
 /// Whether there is an MT7922.
