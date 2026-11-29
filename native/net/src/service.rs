@@ -79,8 +79,16 @@ pub fn beat() {
     }
 }
 
-/// `net service`: runs until `net down`.
-pub fn serve() -> i32 {
+/// Where a first boot finds the remote link's token: a URL (the image
+/// carries this, never the token itself). Fetched, saved to remote.conf,
+/// then this file goes.
+pub const TOKEN_URL: &str = "/TweakOS/Config/remote.tokenurl";
+const RETRY_TICKS: u64 = 3000; // 30 s
+
+/// `net service`: runs until `net down`. With `retry` (started at boot) a
+/// failed connection is tried again every 30 s instead of ending the
+/// service: an unattended server comes online when its network does.
+pub fn serve(retry: bool) -> i32 {
     let _mutex = match Mutex::create(MUTEX) {
         Ok(m) => m,
         Err(tweak_rt::Error::State) => {
@@ -112,6 +120,7 @@ pub fn serve() -> i32 {
 
     let mut net: Option<crate::Net> = None;
     let mut remote: Option<crate::remote::Remote> = None;
+    let mut token_try = 0u64;
     loop {
         beat(base);
         if a32(base, QUIT).load(Ordering::Acquire) != 0 {
@@ -130,6 +139,19 @@ pub fn serve() -> i32 {
                     if remote.is_none() {
                         remote = crate::remote::Remote::new();
                     }
+                }
+                Err(e) if retry => {
+                    println!("net: {}; trying again in 30 s", e);
+                    a32(base, STATE).store(FAILED, Ordering::Release);
+                    let end = time::ticks() + RETRY_TICKS;
+                    while time::ticks() < end {
+                        beat(base);
+                        if a32(base, QUIT).load(Ordering::Acquire) != 0 {
+                            break;
+                        }
+                        time::sleep_ticks(5);
+                    }
+                    continue;
                 }
                 Err(e) => {
                     println!("net: {}", e);
@@ -169,6 +191,22 @@ pub fn serve() -> i32 {
         }
         if let Some(r) = remote.as_mut() {
             r.tick(n);
+        } else if time::ticks() >= token_try
+            && let Ok(url) = fs::read_to_string(TOKEN_URL)
+        {
+            // First boot of an image set up for the remote link.
+            token_try = time::ticks() + RETRY_TICKS;
+            let url = url.trim();
+            match token_from_url(n, url, None) {
+                Ok(()) => {
+                    let _ = fs::remove(TOKEN_URL);
+                    remote = crate::remote::Remote::new();
+                }
+                Err(e) => println!(
+                    "net: remote link: token from {}: {}; trying again in 30 s",
+                    url, e
+                ),
+            }
         }
         if !n.phy.nic.link().0 {
             println!("net: the link is down; reconnecting");

@@ -185,18 +185,26 @@ fn main() -> i32 {
         return 1;
     }
     log!("init: self-test ok");
-    // A saved Wi-Fi network: start the network service, which connects and
-    // stays connected (net, net get use it).
-    let wifi = alloc::format!("{}:/TweakOS/Config/wifi.conf", tweak_rt::fs::root_volume());
-    if tweak_rt::fs::stat(&wifi).is_ok() {
+    // Saved network settings (a Wi-Fi network, a static address such as a
+    // VPS's) or a remote link: start the network service, which connects,
+    // stays connected (net, net get use it) and keeps trying while the
+    // network is not there yet.
+    let saved = ["wifi.conf", "net.conf", "remote.conf", "remote.tokenurl"]
+        .iter()
+        .find(|f| {
+            let p = alloc::format!("{}:/TweakOS/Config/{}", tweak_rt::fs::root_volume(), f);
+            tweak_rt::fs::stat(&p).is_ok()
+        });
+    if let Some(why) = saved {
         let net = alloc::format!("{}:/TweakOS/System/net", tweak_rt::fs::root_volume());
         let root = alloc::format!("TWEAKOS_ROOT={}", tweak_rt::fs::root_volume());
         match tweak_rt::process::Command::new(&net)
             .arg("service")
+            .arg("--retry")
             .env(&root)
             .spawn()
         {
-            Ok(_) => log!("init: network service started (saved Wi-Fi network)"),
+            Ok(_) => log!("init: network service started ({})", why),
             Err(e) => log!("init: network service: {}", e.as_str()),
         }
     }

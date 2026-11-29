@@ -976,7 +976,7 @@ fn main() -> i32 {
         };
     }
     match pos.first().copied() {
-        Some("service") => return service::serve(),
+        Some("service") => return service::serve(args.contains(&"--retry")),
         Some("remote") if args.contains(&"--token-url") => {
             // The service downloads the token file (it owns the network).
             let i = args.iter().position(|a| *a == "--token-url").unwrap();
