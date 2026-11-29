@@ -228,7 +228,7 @@ PE_IMAGES := $(PE_DIR)/hello.exe $(PE_DIR)/imports.exe $(PE_DIR)/tkldr.dll $(PE_
 # M8: TweakOS Native userland (native/, Rust no_std for x86_64-unknown-none).
 # cargo picks the pinned toolchain from native/rust-toolchain.toml.
 CARGO := cargo
-NATIVE_BINS := init tsh hello gpu net
+NATIVE_BINS := init tsh hello gpu net nc
 # net is built apart: ring (the cryptography under rustls) refuses to
 # compile unless cfg says SSE2 is on, because many -none kernels do not save
 # SIMD registers. TweakKernel does, and ring's C and assembly (which use SSE)
@@ -259,6 +259,7 @@ $(BUILD)/data.img: $(PE_IMAGES) $(NATIVE_OUT)/.built scripts/mkdata.py scripts/t
 		"3:/TweakOS/System/hello=$(NATIVE_OUT)/hello" \
 		"3:/TweakOS/System/gpu=$(NATIVE_OUT)/gpu" \
 		"3:/TweakOS/System/net=$(NATIVE_OUT)/net" \
+		"3:/TweakOS/System/nc=$(NATIVE_OUT)/nc" \
 		"3:/TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"3:/TweakOS/System/version.txt=$(ROOT)/native/VERSION"
 
@@ -274,6 +275,7 @@ $(BUILD)/tweakos-usb.img: $(BUILD)/BOOTX64.EFI $(BUILD)/kernel.elf $(BUILD)/mbr.
 		"TweakOS/System/hello=$(NATIVE_OUT)/hello" \
 		"TweakOS/System/gpu=$(NATIVE_OUT)/gpu" \
 		"TweakOS/System/net=$(NATIVE_OUT)/net" \
+		"TweakOS/System/nc=$(NATIVE_OUT)/nc" \
 		"TweakOS/System/tkldr.dll=$(PE_DIR)/tkldr.dll" \
 		"TweakOS/Share/Licenses/mt76.txt=$(ROOT)/native/mtfw/LICENSE-mt76" \
 		"TweakOS/System/version.txt=$(ROOT)/native/VERSION" \

@@ -122,6 +122,9 @@ pub fn serve(retry: bool) -> i32 {
     let mut remote: Option<crate::remote::Remote> = None;
     let mut token_try = 0u64;
     let mut sshd: Option<crate::sshd::Sshd> = None;
+    // Other programs' TCP connections (tweak_rt::sock): the section exists
+    // as long as the service, so a client never waits on a missing name.
+    let mut sockd = crate::sockd::Sockd::new();
     let mut sshd_try = 0u64;
     loop {
         beat(base);
@@ -212,6 +215,9 @@ pub fn serve(retry: bool) -> i32 {
                 ),
             }
         }
+        if let Some(sd) = sockd.as_mut() {
+            sd.tick(n);
+        }
         // The SSH server, once authorized_keys exists (checked every 30 s).
         match sshd.as_mut() {
             Some(s) => s.tick(n),
@@ -232,6 +238,9 @@ pub fn serve(retry: bool) -> i32 {
         if !n.phy.nic.link().0 {
             println!("net: the link is down; reconnecting");
             sshd = None;
+            if let Some(sd) = sockd.as_mut() {
+                sd.network_lost();
+            }
             net = None;
             continue;
         }

@@ -38,6 +38,7 @@ mod mt7922;
 mod nic;
 mod remote;
 mod service;
+mod sockd;
 mod sshd;
 mod tls;
 mod virtio;

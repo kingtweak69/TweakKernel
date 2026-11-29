@@ -136,6 +136,13 @@ name = "mtfw"
 version = "0.1.0"
 
 [[package]]
+name = "nc"
+version = "0.1.0"
+dependencies = [
+ "tweak-rt",
+]
+
+[[package]]
 name = "net"
 version = "0.1.0"
 dependencies = [

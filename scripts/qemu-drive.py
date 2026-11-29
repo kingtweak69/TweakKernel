@@ -245,6 +245,11 @@ VPS = [
                                             "tsh| net: gateway 10.0.2.2 answers; saved address 10.0.2.15/24 gateway 10.0.2.2",
                                             "tsh| net| hello from the QEMU host"]),
     ("net config", "tsh| net: static address 10.0.2.15/24 gateway 10.0.2.2"),
+    # 0.20.1: another program's TCP connection through the network service's
+    # sockets (tweak_rt::sock): HTTP by hand, a name lookup, a refusal.
+    ('nc 10.0.2.2 18080 "GET /tweakos.txt HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n"',
+     ["tsh| nc: connected to 10.0.2.2:18080", "tsh| HTTP/1.1 200 OK", "tsh| hello from the QEMU host", "bytes received"]),
+    ("nc 10.0.2.2 1", "tsh| nc: 10.0.2.2:1: connection refused"),
     ("net config dhcp", "tsh| net: DHCP from now on"),
     # 0.20.0: the VNC console's mouse is a PS/2 mouse (with a wheel).
     ("mouse", "tsh| move the mouse and click"),
