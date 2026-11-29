@@ -174,6 +174,7 @@ typedef struct {
     TfsList allocs;      /* allocated in this txn, bitmap not yet updated */
     TfsList frees;       /* committed blocks released by this txn */
     u64 alloc_hint;
+    u64 grown;           /* blocks this txn adds to the volume (tfs_grow) */
     /* read cache: the last few committed blocks */
     u64 cache_blk[4];
     u8 *cache_data[4];
@@ -195,6 +196,9 @@ typedef struct {
 } TfsStat;
 
 int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base_lba, u64 sectors, int writable);
+/* Grows a mounted volume to `sectors` (its grown partition); 0 when there
+ * was nothing to do. *old_blocks: the size before. */
+int tfs_grow(TfsVol *v, u64 sectors, u64 *old_blocks);
 void tfs_unmount(TfsVol *v);
 /* Resolves a volume-relative path ("" or "/" is the root). */
 int tfs_lookup(TfsVol *v, const char *path, u64 len, TfsStat *out);

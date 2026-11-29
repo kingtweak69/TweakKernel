@@ -838,6 +838,83 @@ static void watchdog(int sig) {
     _exit(2);
 }
 
+/* A volume written onto a bigger disk grows to fill it (0.20.1): the new
+ * space is a hole in the bitmap, the counts go up, everything still checks,
+ * and the new space really holds data. A power cut at every write of the
+ * grow leaves the old size or the new one, never a broken volume. */
+static void test_grow(void) {
+    u64 small = g_disk.bytes;
+    u64 big = small * 5 + 12345 * 512; /* not a whole bitmap block */
+    Disk d = {calloc(1, big), big, -1, 0, 0, 0};
+    memcpy(d.img, g_disk.img, small);
+    TfsDev dev = dev_of(&d);
+    TfsVol *v = calloc(1, sizeof(TfsVol));
+    CHECK(tfs_mount(v, &dev, 0, big / 512, 1) == 0);
+    u64 ob = v->blocks, ofree = v->sb.free_blocks, was = 0;
+    CHECK(ob == small / 4096);
+    CHECK(tfs_grow(v, big / 512, &was) == 0 && was == ob && v->blocks == big / 4096);
+    CHECK(v->sb.free_blocks == ofree + (big / 4096 - ob));
+    CHECK(fsck_ok(v, "grow"));
+    u64 again = 0;
+    CHECK(tfs_grow(v, big / 512, &again) == 0 && again == v->blocks); /* nothing to do */
+    /* More than the old volume held, so it must land in the new space. */
+    u64 n = small + (1 << 20);
+    u8 *buf = malloc(n);
+    for (u64 i = 0; i < n; i++) buf[i] = pat(i, 7);
+    TfsStat st;
+    CHECK(tfs_create(v, "Users/big.bin", 13, TFS_FILE, 0, &st) == 0);
+    int wok = 1;
+    for (u64 off = 0; off < n && wok; off += 1 << 20) {
+        u64 len = n - off < (1 << 20) ? n - off : (1 << 20);
+        wok = tfs_write(v, st.ino, off, buf + off, len) == (i64)len;
+    }
+    CHECK(wok && fsck_ok(v, "filling the grown space"));
+    tfs_unmount(v);
+    CHECK(tfs_mount(v, &dev, 0, big / 512, 1) == 0 && v->blocks == big / 4096 && fsck_ok(v, "remount"));
+    u8 *back = malloc(n);
+    TfsStat bs;
+    CHECK(tfs_lookup(v, "Users/big.bin", 13, &bs) == 0 && tfs_read(v, bs.ino, 0, back, n) == (i64)n &&
+          memcmp(back, buf, n) == 0);
+    tfs_unmount(v);
+    free(back);
+    free(buf);
+    /* Power cuts. */
+    Disk ref = {calloc(1, big), big, -1, 0, 0, 0};
+    memcpy(ref.img, g_disk.img, small);
+    TfsDev rd = dev_of(&ref);
+    CHECK(tfs_mount(v, &rd, 0, big / 512, 1) == 0 && tfs_grow(v, big / 512, &was) == 0);
+    long total = ref.writes;
+    tfs_unmount(v);
+    int olds = 0, news = 0, bad = 0;
+    for (long cut = 0; cut <= total; cut++) {
+        memset(d.img, 0, big);
+        memcpy(d.img, g_disk.img, small);
+        d.budget = cut;
+        d.writes = 0;
+        if (tfs_mount(v, &dev, 0, big / 512, 1) != 0) {
+            bad++;
+            continue;
+        }
+        tfs_grow(v, big / 512, &was);
+        tfs_unmount(v);
+        d.budget = -1;
+        if (tfs_mount(v, &dev, 0, big / 512, 0) != 0 || !fsck_ok(v, "a cut grow")) {
+            bad++;
+            continue;
+        }
+        if (v->blocks == ob) olds++;
+        else if (v->blocks == big / 4096) news++;
+        else bad++;
+        tfs_unmount(v);
+    }
+    printf("  grow %lu -> %lu blocks, %ld cut points: %d old, %d new, %d bad\n", (unsigned long)ob,
+           (unsigned long)(big / 4096), total + 1, olds, news, bad);
+    CHECK(bad == 0 && olds > 0 && news > 0);
+    free(ref.img);
+    free(d.img);
+    free(v);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         printf("usage: %s in.img out.img\n", argv[0]);
@@ -866,6 +943,7 @@ int main(int argc, char **argv) {
     test_crash();
     tfs_unmount(&g_v);
     test_mount_and_corruption();
+    test_grow();
     CHECK(tfs_mount(&g_v, &dev, 0, g_disk.bytes / 512, 1) == 0);
     CHECK(put(&g_v, "Users/written-by-c.txt", "written by the C implementation\n", 32) == 0);
     tfs_unmount(&g_v);

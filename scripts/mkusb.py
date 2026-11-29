@@ -11,7 +11,9 @@ from its TweakFS partition, so nothing has to be installed on the machine.
 BIOS boot (0.20.0): when mbr.bin and stage2.bin sit next to BOOTX64.EFI
 (the TweakKernel build directory), the image also boots on PC BIOS
 machines and VPSes. The protective MBR gets the boot code, and a BIOS boot
-partition after the root holds stage 2 and a copy of the kernel.
+partition holds stage 2 and a copy of the kernel. Since 0.20.1 it sits
+between the EFI partition and the root, so the root is the last partition
+and the kernel can grow it to fill a bigger disk (a VPS).
 """
 
 import struct
@@ -26,7 +28,8 @@ import tweakfs  # noqa: E402
 SECTOR = 512
 ESP_LBA, ESP_SECTORS = 2048, 65536          # 32 MiB FAT16
 import os  # noqa: E402
-ROOT_LBA = 2048 + 65536
+BIOS_LBA = 2048 + 65536                      # the BIOS boot partition
+ROOT_LBA = BIOS_LBA + 8192                   # 75776: the TweakFS root, last
 ROOT_MIB = int(os.environ.get("TWEAK_ROOT_MIB", "192"))  # TweakFS root (smaller for tests)
 ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 BIOS_TYPE = "21686148-6449-6E6F-744E-656564454649"  # "Hah!IdontNeedEFI": BIOS boot
@@ -82,14 +85,12 @@ def main() -> None:
     root = tweakfs.mkfs(ROOT_MIB * 256, "TWEAKOS", items)
 
     bios = bios_parts(sys.argv[1], kernel)
-    bios_lba = ROOT_LBA + ROOT_MIB * 2048
-    parts = [
-        (ESP_LBA, ESP_SECTORS, "EFI system", ESP_TYPE),
-        (ROOT_LBA, ROOT_MIB * 2048, "TweakOS", mkdata.TWEAKFS_TYPE),
-    ]
+    bios_lba = BIOS_LBA
+    parts = [(ESP_LBA, ESP_SECTORS, "EFI system", ESP_TYPE)]
     if bios:
         parts.append((bios_lba, BIOS_SECTORS, "BIOS boot", BIOS_TYPE))
-    disk_sectors = bios_lba + (BIOS_SECTORS if bios else 0) + 34
+    parts.append((ROOT_LBA, ROOT_MIB * 2048, "TweakOS", mkdata.TWEAKFS_TYPE))
+    disk_sectors = ROOT_LBA + ROOT_MIB * 2048 + 34
     img = bytearray(disk_sectors * SECTOR)
     mbr, primary, entries, backup = mkdata.gpt(disk_sectors, parts)
     img[0:SECTOR] = mbr

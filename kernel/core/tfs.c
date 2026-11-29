@@ -195,7 +195,8 @@ static int bitmap_get(TfsVol *v, u64 blk, int *set) {
         return rc;
     }
     if (!bb) {
-        return TFS_E_CORRUPT;
+        *set = 0; /* a hole: never written, all free (see tfs_grow) */
+        return 0;
     }
     const u8 *d;
     rc = get_block(v, bb, &d);
@@ -1040,6 +1041,7 @@ static void txn_clear(TfsVol *v) {
         v->dirty[h] = 0;
     }
     v->ndirty = 0;
+    v->grown = 0;
     list_clear(&v->frees);
     v->in_txn = 0;
 }
@@ -1130,7 +1132,7 @@ static int commit(TfsVol *v) {
     return abort_txn(v, TFS_E_CORRUPT);
 settled:
     v->sb.generation = v->committed.generation + 1;
-    v->sb.free_blocks = v->committed.free_blocks - v->ndirty + freed;
+    v->sb.free_blocks = v->committed.free_blocks - v->ndirty + freed + v->grown;
     for (u32 h = 0; h < TFS_HASH; h++) {
         for (TfsBuf *b = v->dirty[h]; b; b = b->next) {
             cache_forget(v, b->blk);
@@ -1162,6 +1164,58 @@ settled:
 
 static int finish(TfsVol *v, int rc) {
     return rc ? abort_txn(v, rc) : commit(v);
+}
+
+/* Grows the volume to fill `sectors` (its partition, after the partition
+ * table was grown). One transaction: the bitmap (and the held map) get
+ * longer, the new part as a hole, which reads as free; the total and the
+ * free count go up. Nothing is written for the new space, so growing to
+ * hundreds of GiB is instant. */
+int tfs_grow(TfsVol *v, u64 sectors, u64 *old_blocks) {
+    u64 nb = sectors / TFS_SECTORS_PER_BLOCK;
+    u64 ob = v->sb.blocks;
+    *old_blocks = ob;
+    if (nb <= ob) {
+        return 0;
+    }
+    /* Pointers per file: (12 + 512 + 512^2 + 512^3) blocks of bits. */
+    if (nb / BITS_PER_BLOCK >= 12 + 512 + 512ull * 512 + 512ull * 512 * 512) {
+        nb = (12 + 512 + 512ull * 512) * (u64)BITS_PER_BLOCK;
+    }
+    int rc = begin(v);
+    if (rc) {
+        return rc;
+    }
+    /* Bits past the old end in the bitmap's last block must be clear. */
+    u64 pad_end = (ob + BITS_PER_BLOCK - 1) / BITS_PER_BLOCK * BITS_PER_BLOCK;
+    if (pad_end > nb) {
+        pad_end = nb;
+    }
+    for (u64 b = ob; !rc && b < pad_end && b / 8 < v->sb.bmap.size; b++) {
+        int set = 0;
+        rc = bitmap_get(v, b, &set);
+        if (!rc && set) {
+            rc = bitmap_set(v, b, 0);
+        }
+    }
+    if (rc) {
+        return abort_txn(v, rc);
+    }
+    u64 bytes = (nb + 7) / 8;
+    if (bytes > v->sb.bmap.size) {
+        v->sb.bmap.size = bytes;
+    }
+    if (v->sb.held.type == TFS_FILE) {
+        v->sb.held.size = v->sb.bmap.size;
+    }
+    v->sb.blocks = nb;
+    v->blocks = nb;
+    v->grown = nb - ob;
+    rc = commit(v);
+    if (rc) {
+        v->blocks = ob;
+    }
+    return rc;
 }
 
 /* ----------------------------------------------------------- mutations */

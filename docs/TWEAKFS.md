@@ -95,7 +95,17 @@ The **inode table** is a file of 256-byte inodes; inode *n* is at byte
 table grows a block (16 inodes) at a time.
 
 The **bitmap** is a file with one bit per block, LSB first: bit *b* is set when
-block *b* is in use. Blocks 0 and 1 count as used.
+block *b* is in use. Blocks 0 and 1 count as used. A hole in the bitmap
+reads as zeros: those blocks are free.
+
+**Growing** (0.20.1): when the partition is larger than the volume (an
+image written onto a bigger VPS disk; the kernel first grows the GPT, see
+`part_gpt_grow`), the kernel grows the volume at mount in one transaction:
+the bitmap (and the held map) get longer, the new part as a hole, any bits
+past the old end in the old last bitmap block are cleared, and the total
+and free counts go up. Nothing is written for the new space, so growing to
+hundreds of GiB takes no time. The host tests cut the power after every
+write of a grow.
 
 ### Directories
 

@@ -77,7 +77,26 @@ u32 volume_scan(BlockDev *dev, u32 dev_index) {
         v->dev_index = dev_index;
         v->part = parts[i];
         int is_tfs = parts[i].scheme == PART_GPT && tweak_memcmp(parts[i].type, k_tfs_type, 16) == 0;
+        /* An image written onto a bigger disk (a VPS): the TweakFS root, as
+         * the last partition, grows to fill it. */
+        u64 grown_sectors = 0;
+        if (is_tfs && dev->write) {
+            int g = part_gpt_grow(dev_read, dev_write, dev_flush, dev, dev->sectors, parts[i].index, &grown_sectors);
+            if (g == 1) {
+                klog("vol: %s part %u grown to %u MiB (the disk is bigger than the image)\n", dev->name,
+                     parts[i].index, (unsigned)(grown_sectors / 2048));
+                v->part.sectors = parts[i].sectors = grown_sectors;
+            } else if (g < 0) {
+                klog("vol: %s partition table not grown\n", dev->name);
+            }
+        }
         int rc = is_tfs ? mount_tfs(v, dev, &parts[i]) : fat_mount(&v->fat, dev_read, dev, parts[i].lba, parts[i].sectors);
+        if (rc == 0 && is_tfs && v->tfs->writable && v->tfs->blocks < parts[i].sectors / TFS_SECTORS_PER_BLOCK) {
+            u64 old_blocks = 0;
+            int g = tfs_grow(v->tfs, parts[i].sectors, &old_blocks);
+            klog("vol: %s part %u tweakfs grown from %u to %u MiB: %s\n", dev->name, parts[i].index,
+                 (unsigned)(old_blocks / 256), (unsigned)(v->tfs->blocks / 256), g ? tfs_strerror(g) : "done");
+        }
         if (rc != 0) {
             klog("vol: %s part %u not mountable (%s %d)\n", dev->name, parts[i].index, is_tfs ? "tweakfs" : "fat", rc);
             continue;

@@ -79,3 +79,16 @@ i440fx machine with SeaBIOS, a virtio-scsi disk and a virtio-net card.
 - **CPU.** One CPU, polled drivers: correct, not fast.
 - **Devices.** Legacy-only virtio-net (no PCI capabilities, from very old
   hypervisors) is not supported; `net` says so.
+
+## The whole disk (0.20.1)
+
+The image is small (a 192 MiB TweakOS root), and the VPS disk is not
+(Contabo: 400 GB). On the first boot the kernel notices the disk is bigger
+than the image: it moves the GPT's backup copy to the end of the disk,
+extends the TweakOS partition (the last one; since 0.20.1 the BIOS boot
+partition sits before it) to the end, and grows TweakFS to fill it. The
+serial log says `vol: vscsi0 part 3 grown to ... MiB` and `tweakfs grown
+from 192 to ... MiB: done`. Nothing has to be done by hand, and it takes
+no time: the new space is only marked free, not written. The acceptance
+run's VPS boot does this on a 2 GiB disk and checks the result with
+`tweakfs.py check` and `scripts/gptcheck.py`.

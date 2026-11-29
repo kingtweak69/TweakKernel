@@ -156,3 +156,108 @@ int part_scan(FatReadFn read, void *ctx, u64 disk, PartInfo *out, u32 cap) {
     }
     return (int)n;
 }
+
+static void wr32(u8 *p, u32 v) {
+    p[0] = (u8)v, p[1] = (u8)(v >> 8), p[2] = (u8)(v >> 16), p[3] = (u8)(v >> 24);
+}
+static void wr64(u8 *p, u64 v) {
+    wr32(p, (u32)v);
+    wr32(p + 4, (u32)(v >> 32));
+}
+
+#define GROW_ENTRY_BYTES (128u * 128u) /* the usual 128 entries of 128 bytes */
+static u8 g_grow_entries[GROW_ENTRY_BYTES];
+
+int part_gpt_grow(FatReadFn read, PartWriteFn write, PartFlushFn flush, void *ctx, u64 disk, u32 index,
+                  u64 *sectors) {
+    u8 h[SECTOR];
+    if (!write || disk < 128 || read(ctx, 1, 1, h) != 0 || tweak_memcmp(h, "EFI PART", 8) != 0) {
+        return -1;
+    }
+    u32 hsize = rd32(h + 12);
+    if (hsize < 92 || hsize > SECTOR) {
+        return -1;
+    }
+    u32 want = rd32(h + 16);
+    wr32(h + 16, 0);
+    if (part_crc32(h, hsize) != want) {
+        return -1;
+    }
+    u64 first_usable = rd64(h + 40), last_usable = rd64(h + 48), entries = rd64(h + 72);
+    u32 count = rd32(h + 80), esize = rd32(h + 84);
+    u64 bytes = (u64)count * esize;
+    u32 esectors = (u32)((bytes + SECTOR - 1) / SECTOR);
+    if (count == 0 || esize < 128 || esize > SECTOR || bytes > GROW_ENTRY_BYTES || index == 0 || index > count ||
+        entries < 2 || last_usable < first_usable || last_usable >= disk) {
+        return -1;
+    }
+    u64 new_last = disk - 1 - esectors - 1;
+    if (new_last <= last_usable) {
+        return 0; /* already fills the disk */
+    }
+    for (u32 i = 0; i < esectors; i++) {
+        if (read(ctx, entries + i, 1, g_grow_entries + (u64)i * SECTOR) != 0) {
+            return -1;
+        }
+    }
+    if (part_crc32(g_grow_entries, bytes) != rd32(h + 88)) {
+        return -1;
+    }
+    u8 *e = g_grow_entries + (u64)(index - 1) * esize;
+    u64 lo = rd64(e + 32), hi = rd64(e + 40);
+    if (is_zero(e, 16) || hi < lo) {
+        return -1;
+    }
+    for (u32 i = 0; i < count; i++) { /* it must be the last partition */
+        const u8 *o = g_grow_entries + (u64)i * esize;
+        if (i != index - 1 && !is_zero(o, 16) && rd64(o + 40) > hi) {
+            return 0;
+        }
+    }
+    wr64(e + 40, new_last);
+    u32 ecrc = part_crc32(g_grow_entries, bytes);
+    /* Backup: entries, then the header at the disk's last sector. */
+    u64 bentries = disk - 1 - esectors;
+    u8 b[SECTOR];
+    tweak_memcpy(b, h, SECTOR);
+    wr64(b + 24, disk - 1);    /* my LBA */
+    wr64(b + 32, 1);           /* alternate */
+    wr64(b + 48, new_last);
+    wr64(b + 72, bentries);
+    wr32(b + 88, ecrc);
+    wr32(b + 16, 0);
+    wr32(b + 16, part_crc32(b, hsize));
+    for (u32 i = 0; i < esectors; i++) {
+        if (write(ctx, bentries + i, 1, g_grow_entries + (u64)i * SECTOR) != 0) {
+            return -1;
+        }
+    }
+    if (write(ctx, disk - 1, 1, b) != 0 || (flush && flush(ctx) != 0)) {
+        return -1;
+    }
+    /* Primary. */
+    wr64(h + 32, disk - 1);
+    wr64(h + 48, new_last);
+    wr32(h + 88, ecrc);
+    wr32(h + 16, 0);
+    wr32(h + 16, part_crc32(h, hsize));
+    for (u32 i = 0; i < esectors; i++) {
+        if (write(ctx, entries + i, 1, g_grow_entries + (u64)i * SECTOR) != 0) {
+            return -1;
+        }
+    }
+    if (write(ctx, 1, 1, h) != 0) {
+        return -1;
+    }
+    /* The protective MBR's 0xEE entry covers the disk (capped at 2 TiB). */
+    u8 m[SECTOR];
+    if (read(ctx, 0, 1, m) == 0 && m[510] == 0x55 && m[511] == 0xAA && m[0x1BE + 4] == 0xEE) {
+        wr32(m + 0x1BE + 12, disk - 1 > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)(disk - 1));
+        write(ctx, 0, 1, m);
+    }
+    if (flush && flush(ctx) != 0) {
+        return -1;
+    }
+    *sectors = new_last - lo + 1;
+    return 1;
+}

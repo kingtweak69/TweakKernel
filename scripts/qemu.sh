@@ -660,7 +660,7 @@ for needle in \
     "xhci: 2 controllers, 2 running" \
     "usb: devices=3 keyboards=1 mice=1 hubs=0" \
     "usb: usb0 QEMU     QEMU HARDDISK" \
-    "vol: 2 usb0 part 2 tweakfs label=TWEAKOS" \
+    "vol: 2 usb0 part 3 tweakfs label=TWEAKOS" \
     "native: starting init" \
     "init: tsh --stdio ok" \
     "tsh| TweakOS from USB ok"
@@ -682,11 +682,11 @@ if [ "$RC6" -ne 0 ] || [ "$RC7" -ne 0 ]; then
     echo "USB root boots: the session script failed (drive $RC6, $RC7)" >&2
     fail=1
 fi
-if ! python3 "$ROOT/scripts/tweakfs.py" check "$STICK" --offset 67584 >/dev/null; then
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$STICK" --offset 75776 >/dev/null; then
     echo "TweakFS on the stick does not check after two boots" >&2
     fail=1
 fi
-if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$STICK" --offset 67584 Users/me/note.txt)" != "written to the stick" ]; then
+if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$STICK" --offset 75776 Users/me/note.txt)" != "written to the stick" ]; then
     echo "the stick does not hold what the session wrote" >&2
     fail=1
 fi
@@ -731,7 +731,7 @@ RUNDATA="$SAVED_RUNDATA"
 for needle in \
     "tweakboot: Ventoy image /TweakOS/tweakos-usb.img" \
     "ventoy: /TweakOS/tweakos-usb.img on usb1 as vtoy0, 229 MiB in 3 regions" \
-    "vtoy0 part 2 tweakfs label=TWEAKOS" \
+    "vtoy0 part 3 tweakfs label=TWEAKOS" \
     "tsh| TweakOS Native from Ventoy ok"
 do
     if ! grep -qF "$needle" "$LOG8"; then
@@ -742,7 +742,7 @@ done
 for needle in \
     "tweakboot: Ventoy memdisk test image (VTOYRAM.IMG)" \
     "ventoy: memdisk mode, the image is a copy in memory" \
-    "vtoyram part 2 tweakfs label=TWEAKOS" \
+    "vtoyram part 3 tweakfs label=TWEAKOS" \
     "tsh| TweakOS Native from Ventoy memdisk ok"
 do
     if ! grep -qF "$needle" "$LOG9"; then
@@ -759,8 +759,8 @@ if [ "$RC8" -ne 0 ] || [ "$RC9" -ne 0 ]; then
     fail=1
 fi
 python3 "$ROOT/scripts/mkventoy.py" --extract "$VDISK" "$BUILD/run-vtoy-image.img"
-if ! python3 "$ROOT/scripts/tweakfs.py" check "$BUILD/run-vtoy-image.img" --offset 67584 >/dev/null ||
-    [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$BUILD/run-vtoy-image.img" --offset 67584 Users/me/note.txt)" != "written through ventoy" ]; then
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$BUILD/run-vtoy-image.img" --offset 75776 >/dev/null ||
+    [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$BUILD/run-vtoy-image.img" --offset 75776 Users/me/note.txt)" != "written through ventoy" ]; then
     echo "the image inside the Ventoy stick does not hold what the session wrote" >&2
     fail=1
 fi
@@ -783,6 +783,9 @@ fi
 LOG10="$BUILD/serial-vps.log"
 VPSIMG="$BUILD/run-vps.img"
 cp "$BUILD/tweakos-usb.img" "$VPSIMG"
+# 0.20.1: the VPS's disk is bigger than the image (Contabo's are hundreds
+# of GiB); the kernel grows the GPT and the TweakFS root to fill it.
+truncate -s 2G "$VPSIMG"
 python3 "$ROOT/scripts/qemu-netserve.py" "$WWW" 18080 18443 >"$BUILD/netserve-vps.log" 2>&1 &
 WWW_PID=$!
 for _ in $(seq 100); do
@@ -809,7 +812,9 @@ for needle in \
     "firmware: PC BIOS" \
     "virtio: vscsi0 at" \
     "storage: nvme=0 virtio=1 usb=0 disks=1 volumes=2" \
-    "vscsi0 part 2 tweakfs label=TWEAKOS" \
+    "vol: vscsi0 part 3 grown to 2010 MiB (the disk is bigger than the image)" \
+    "vol: vscsi0 part 3 tweakfs grown from 192 to 2010 MiB: done" \
+    "vscsi0 part 3 tweakfs label=TWEAKOS" \
     "tsh| TweakOS on a VPS ok"
 do
     if ! grep -qF "$needle" "$LOG10"; then
@@ -825,8 +830,18 @@ if [ "$RC10" -ne 0 ]; then
     echo "VPS boot: the session script failed (drive $RC10)" >&2
     fail=1
 fi
-if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$VPSIMG" --offset 67584 Users/vps.txt 2>/dev/null)" != "written on the vps" ]; then
+if [ "$(python3 "$ROOT/scripts/tweakfs.py" cat "$VPSIMG" --offset 75776 Users/vps.txt 2>/dev/null)" != "written on the vps" ]; then
     echo "the VPS disk does not hold what the session wrote" >&2
+    fail=1
+fi
+# The grown root checks clean, and both GPT headers are valid with the
+# backup at the end of the disk.
+if ! python3 "$ROOT/scripts/tweakfs.py" check "$VPSIMG" --offset 75776 >"$BUILD/vps-check.txt" 2>&1; then
+    echo "the grown VPS root does not check clean: $(cat "$BUILD/vps-check.txt")" >&2
+    fail=1
+fi
+if ! python3 "$ROOT/scripts/gptcheck.py" "$VPSIMG" 3 >"$BUILD/vps-gpt.txt" 2>&1; then
+    echo "the grown VPS partition table is wrong: $(cat "$BUILD/vps-gpt.txt")" >&2
     fail=1
 fi
 rm -f "$VPSIMG"
