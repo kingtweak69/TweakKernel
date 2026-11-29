@@ -12,6 +12,7 @@ usage: mkdata.py OUT.img NAME=HOSTFILE ...
 """
 
 import struct
+import os
 import sys
 import zlib
 from pathlib import Path
@@ -20,10 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tweakfs  # noqa: E402
 
 SECTOR = 512
-DISK_MIB = 128
+# TWEAKOS_DATA_ROOT_MIB grows the TweakFS root (default 64 MiB) for big
+# test programs; the disk grows with it.
 P1_LBA, P1_MIB = 2048, 40     # FAT32, 512-byte clusters (> 65525 clusters)
 P2_LBA, P2_MIB = 2048 + 40 * 2048, 8  # FAT16, 1 KiB clusters
-P3_LBA, P3_MIB = 2048 + 48 * 2048, 64  # TweakFS: the TweakOS Native root
+P3_LBA, P3_MIB = 2048 + 48 * 2048, int(os.environ.get("TWEAKOS_DATA_ROOT_MIB", "64"))  # TweakFS: the TweakOS Native root
+DISK_MIB = max(128, 48 + P3_MIB + 16)
 
 BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 TWEAKFS_TYPE = "54574B46-5331-4F53-8000-54574B4F5331"  # TweakFS v1 (TweakOS)
