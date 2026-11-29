@@ -38,6 +38,7 @@ mod mt7922;
 mod nic;
 mod remote;
 mod service;
+mod ssh_probe;
 mod tls;
 mod virtio;
 
@@ -887,7 +888,7 @@ fn main() -> i32 {
     let mut ip: Option<Ipv4Cidr> = None;
     let mut gw: Option<Ipv4Address> = None;
     let mut gw_auto = false;
-    let usage = "usage: net | net up | net down | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net config [dhcp | --ip A/N --gw G --dns D]\n\
+    let usage = "usage: net | net up | net down | net wifi [scan] | net dns NAME | net get URL [-o FILE] [--ca FILE] | net ssh-probe PORT | net config [dhcp | --ip A/N --gw G --dns D]\n\
                  (every command also takes --dns IP[,IP2], --ip A.B.C.D/N and --gw IP)";
     let mut i = 1;
     while i < args.len() {

@@ -795,7 +795,7 @@ timeout "$TIMEOUT" "$QEMU_BIN" \
     -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand -no-reboot -no-shutdown -display none -vga std \
     -drive id=disk,if=none,format=raw,file="$VPSIMG",throttling.iops-total=40 \
     -device virtio-scsi-pci,id=scsi0 -device scsi-hd,bus=scsi0.0,drive=disk,bootindex=0 \
-    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:22222-:2222 -device virtio-net-pci,netdev=n0 \
     -serial file:"$LOG10" -monitor unix:"$MON",server,nowait &
 QEMU_PID=$!
 python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG10" "$BUILD" "$TIMEOUT" vps

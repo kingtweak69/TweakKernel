@@ -80,6 +80,7 @@ jobs:
             build/pe/*.dll
             build/native/init
             build/native/tsh
+            build/native/net
             build/native/hello
             build/screen.png
             build/serial.log

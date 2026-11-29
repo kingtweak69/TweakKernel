@@ -216,8 +216,12 @@ fn handle(n: &mut crate::Net, args: &[&str]) -> Result<(), String> {
         (Some("dns"), Some(name)) => n.resolve(name).map(|_| ()),
         (Some("remote-token-url"), Some(url)) => token_from_url(n, url, pos.get(2).copied()),
         (Some("get"), Some(url)) => crate::get(n, url, &opts),
+        (Some("ssh-probe"), Some(port)) if pos.len() == 2 => {
+            let port = port.parse::<u16>().map_err(|_| String::from("invalid port"))?;
+            crate::ssh_probe::probe(n, port)
+        }
         _ => Err(
-            "usage: net | net up | net down | net dns NAME | net get URL [-o FILE] [--ca FILE]"
+            "usage: net | net up | net down | net dns NAME | net get URL [-o FILE] [--ca FILE] | net ssh-probe PORT"
                 .into(),
         ),
     };

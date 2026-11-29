@@ -234,6 +234,7 @@ VPS = [
     ("cat /Users/vps.txt", "tsh| written on the vps"),
     ("net", ["tsh| net: VirtIO net mac 52:54:00:12:34:56", "tsh| net: link up", "tsh| net: DHCP address 10.0.2.15/24"]),
     ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: HTTP/1.1 200 OK", "tsh| net| hello from the QEMU host"]),
+    ("net ssh-probe 2222", "tsh| TweakSSH probe: inbound connection succeeded"),
     # A static address, saved (some VPSes have no DHCP), then DHCP again.
     ("net config --ip 10.0.2.15/24 --gw 10.0.2.2 --dns 10.0.2.3", "tsh| net: saved to /TweakOS/Config/net.conf"),
     ("net get 10.0.2.2:18080/tweakos.txt", ["tsh| net: static address 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3",
@@ -397,6 +398,27 @@ def main() -> int:
             for ch in command + "\n":
                 mon.cmd("sendkey " + keyname(ch))
                 time.sleep(0.03)
+        if command == "net ssh-probe 2222":
+            listening = wait_for(log_path, "TweakSSH probe: listening on TCP 2222", min(deadline, time.time() + 10), pos)
+            if listening < 0:
+                print("drive: SSH probe never listened", file=sys.stderr)
+                ok = False
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", 22222), timeout=5) as conn:
+                    reply = b""
+                    expected = b"TweakSSH transport probe\r\n"
+                    while len(reply) < len(expected):
+                        part = conn.recv(len(expected) - len(reply))
+                        if not part:
+                            break
+                        reply += part
+                    if reply != expected:
+                        raise OSError(f"unexpected probe response: {reply!r}")
+            except OSError as exc:
+                print(f"drive: inbound TCP failed: {exc}", file=sys.stderr)
+                ok = False
+                break
         if expect is None:
             time.sleep(0.5)
             continue
