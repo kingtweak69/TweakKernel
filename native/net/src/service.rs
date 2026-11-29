@@ -216,6 +216,7 @@ fn handle(n: &mut crate::Net, args: &[&str]) -> Result<(), String> {
         (Some("dns"), Some(name)) => n.resolve(name).map(|_| ()),
         (Some("remote-token-url"), Some(url)) => token_from_url(n, url, pos.get(2).copied()),
         (Some("get"), Some(url)) => crate::get(n, url, &opts),
+        (Some("ssh-probe"), None) => crate::ssh::probe(n),
         _ => Err(
             "usage: net | net up | net down | net dns NAME | net get URL [-o FILE] [--ca FILE]"
                 .into(),
