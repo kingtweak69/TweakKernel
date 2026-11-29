@@ -121,6 +121,8 @@ pub fn serve(retry: bool) -> i32 {
     let mut net: Option<crate::Net> = None;
     let mut remote: Option<crate::remote::Remote> = None;
     let mut token_try = 0u64;
+    let mut sshd: Option<crate::sshd::Sshd> = None;
+    let mut sshd_try = 0u64;
     loop {
         beat(base);
         if a32(base, QUIT).load(Ordering::Acquire) != 0 {
@@ -136,12 +138,14 @@ pub fn serve(retry: bool) -> i32 {
                     net = Some(n);
                     a32(base, STATE).store(READY, Ordering::Release);
                     println!("net: connected; the connection stays up (net down stops it)");
+                    tweak_rt::log!("net: service connected");
                     if remote.is_none() {
                         remote = crate::remote::Remote::new();
                     }
                 }
                 Err(e) if retry => {
                     println!("net: {}; trying again in 30 s", e);
+                    tweak_rt::log!("net: service: {}; trying again in 30 s", e);
                     a32(base, STATE).store(FAILED, Ordering::Release);
                     let end = time::ticks() + RETRY_TICKS;
                     while time::ticks() < end {
@@ -208,8 +212,26 @@ pub fn serve(retry: bool) -> i32 {
                 ),
             }
         }
+        // The SSH server, once authorized_keys exists (checked every 30 s).
+        match sshd.as_mut() {
+            Some(s) => s.tick(n),
+            None if time::ticks() >= sshd_try => {
+                sshd_try = time::ticks() + RETRY_TICKS;
+                if fs::stat(crate::sshd::KEYS).is_ok() {
+                    sshd = crate::sshd::Sshd::new(n);
+                    if sshd.is_none() {
+                        tweak_rt::log!(
+                            "net: ssh: not started (no usable key in {})",
+                            crate::sshd::KEYS
+                        );
+                    }
+                }
+            }
+            None => {}
+        }
         if !n.phy.nic.link().0 {
             println!("net: the link is down; reconnecting");
+            sshd = None;
             net = None;
             continue;
         }
@@ -254,6 +276,19 @@ fn handle(n: &mut crate::Net, args: &[&str]) -> Result<(), String> {
         (Some("dns"), Some(name)) => n.resolve(name).map(|_| ()),
         (Some("remote-token-url"), Some(url)) => token_from_url(n, url, pos.get(2).copied()),
         (Some("get"), Some(url)) => crate::get(n, url, &opts),
+        (Some("ssh"), _) => {
+            match unsafe { (*core::ptr::addr_of!(crate::sshd::FINGERPRINT)).as_ref() } {
+                Some(fp) => println!("net: ssh: listening on port 22, host key {}", fp),
+                None if fs::stat(crate::sshd::KEYS).is_ok() => {
+                    println!("net: ssh: starting (within 30 s)")
+                }
+                None => println!(
+                    "net: ssh: off; put your public key (ssh-ed25519 ...) in {} to turn it on",
+                    crate::sshd::KEYS
+                ),
+            }
+            Ok(())
+        }
         _ => Err(
             "usage: net | net up | net down | net dns NAME | net get URL [-o FILE] [--ca FILE]"
                 .into(),

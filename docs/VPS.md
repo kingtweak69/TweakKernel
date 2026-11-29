@@ -92,3 +92,26 @@ from 192 to ... MiB: done`. Nothing has to be done by hand, and it takes
 no time: the new space is only marked free, not written. The acceptance
 run's VPS boot does this on a 2 GiB disk and checks the result with
 `tweakfs.py check` and `scripts/gptcheck.py`.
+
+## SSH (0.20.1)
+
+The network service runs an SSH server on port 22 once
+`/TweakOS/Config/ssh/authorized_keys` exists: `ssh tweak@<address>` (any
+user name) logs into TweakShell, and `ssh tweak@<address> COMMAND` runs one
+command and returns its exit status. It is TweakOS's own implementation
+(`native/net/src/sshd.rs`), one modern suite: curve25519-sha256 key
+exchange with OpenSSH's strict key exchange (the Terrapin fix), an
+ssh-ed25519 host key made on first start
+(`/TweakOS/Config/ssh/host_ed25519.pk8`; `net ssh` shows its fingerprint),
+chacha20-poly1305@openssh.com, and login by ssh-ed25519 public key only.
+No passwords: a public address gets password-guessing bots within minutes.
+
+To set it up, make a key where you will log in from (`ssh-keygen -t
+ed25519`; Windows 10 and 11 have `ssh` and `ssh-keygen` built in) and put
+the `.pub` line into authorized_keys: on the image with TweakDesktop's
+`TWEAKOS_CONFIG_DIR` (as `ssh/authorized_keys`), or later through the
+remote link. The server starts within 30 s of the network.
+
+Images can also carry `net.conf` and `remote.tokenurl` this way, so a VPS
+comes online by itself on first boot: init starts the network service when
+any of these settings exist, and with `--retry` it keeps trying every 30 s.

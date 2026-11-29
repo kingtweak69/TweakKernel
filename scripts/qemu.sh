@@ -781,6 +781,9 @@ fi
 # fetches a page over virtio-net. The disk is throttled (40 operations a
 # second) so typing overlaps disk waits, as on a slow host.
 LOG10="$BUILD/serial-vps.log"
+# Its own, longer limit: the throttled disk makes every program start slow,
+# and this boot runs a dozen network steps (about 2 minutes on its own).
+VPS_TIMEOUT=$((TIMEOUT * 2))
 VPSIMG="$BUILD/run-vps.img"
 cp "$BUILD/tweakos-usb.img" "$VPSIMG"
 # 0.20.1: the VPS's disk is bigger than the image (Contabo's are hundreds
@@ -794,14 +797,14 @@ for _ in $(seq 100); do
 done
 rm -f "$MON"
 set +e
-timeout "$TIMEOUT" "$QEMU_BIN" \
+timeout "$VPS_TIMEOUT" "$QEMU_BIN" \
     -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand -no-reboot -no-shutdown -display none -vga std \
     -drive id=disk,if=none,format=raw,file="$VPSIMG",throttling.iops-total=40 \
     -device virtio-scsi-pci,id=scsi0 -device scsi-hd,bus=scsi0.0,drive=disk,bootindex=0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
     -serial file:"$LOG10" -monitor unix:"$MON",server,nowait &
 QEMU_PID=$!
-python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG10" "$BUILD" "$TIMEOUT" vps
+python3 "$ROOT/scripts/qemu-drive.py" "$MON" "$LOG10" "$BUILD" "$VPS_TIMEOUT" vps
 RC10=$?
 wait "$QEMU_PID"
 set -e
