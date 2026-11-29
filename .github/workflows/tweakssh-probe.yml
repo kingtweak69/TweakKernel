@@ -1,0 +1,29 @@
+name: TweakSSH native probe build
+on:
+  push:
+    branches: [work/tweakssh-native]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve new dependencies
+        working-directory: native
+        run: cargo update -w
+      - name: Build native network service
+        run: make native
+      - name: Inspect executable
+        run: |
+          file build/native/net
+          readelf -h build/native/net
+          sha256sum build/native/net > build/native/net.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tweakssh-probe-net
+          path: |
+            build/native/net
+            build/native/net.sha256
+            native/Cargo.lock
