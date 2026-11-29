@@ -16,5 +16,9 @@ webpki-roots = "1"
 getrandom = { version = "0.2", features = ["custom"] }
 ring = { version = "0.17", default-features = false, features = ["less-safe-getrandom-custom-or-rdrand"] }
 
+zssh = "=0.5.0"
+embedded-io-async = { version = "0.7", default-features = false }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
+
 [build-dependencies]
 cc = "1" # ring's x86-64 assembly for this target (build.rs)
