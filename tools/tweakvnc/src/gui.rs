@@ -13,6 +13,7 @@ const MENU_PASTE: usize = 1;
 const MENU_CAD: usize = 2;
 const MENU_SLOWER: usize = 3;
 const MENU_FASTER: usize = 4;
+const MENU_TERMINAL: usize = 5;
 
 pub fn run(args: &[String]) {
     println!(
@@ -65,7 +66,7 @@ pub fn run(args: &[String]) {
                 println!("Connected. In the window:");
                 println!("  Ctrl+Shift+V   type the clipboard (menu: Tweak > Paste as typing)");
                 println!(
-                    "  Tweak menu     Ctrl+Alt+Del, typing slower/faster if letters get lost\n"
+                    "  Ctrl+Shift+T   open a Terminal on TweakOS (sends Ctrl+Alt+T)\n  Tweak menu     Ctrl+Alt+Del, typing slower/faster if letters get lost\n"
                 );
                 window(conn.clone(), &mut cfg);
                 let e = conn.error.lock().unwrap().clone();
@@ -120,6 +121,8 @@ fn window(conn: Arc<Conn>, cfg: &mut Config) {
     let mut menu = Menu::new("Tweak").unwrap();
     menu.add_item("Paste as typing\tCtrl+Shift+V", MENU_PASTE)
         .build();
+    menu.add_item("Open Terminal (sends Ctrl+Alt+T)\tCtrl+Shift+T", MENU_TERMINAL)
+        .build();
     menu.add_item("Send Ctrl+Alt+Del", MENU_CAD).build();
     menu.add_separator();
     menu.add_item("Typing slower (if letters get lost)", MENU_SLOWER)
@@ -156,9 +159,11 @@ fn window(conn: Arc<Conn>, cfg: &mut Config) {
 
         // Menu.
         let mut paste = false;
+        let mut terminal = false;
         if let Some(id) = win.is_menu_pressed() {
             match id {
                 MENU_PASTE => paste = true,
+                MENU_TERMINAL => terminal = true,
                 MENU_CAD => {
                     for (sym, xt) in [(0xffe3, 0x1d), (0xffe9, 0x38), (0xffff, 0xd3)] {
                         conn.key(true, sym, xt);
@@ -211,6 +216,11 @@ fn window(conn: Arc<Conn>, cfg: &mut Config) {
                 swallowed = true;
                 continue;
             }
+            if k == Key::T && ctrl && shift {
+                terminal = true;
+                swallowed = true;
+                continue;
+            }
             if let Some((sym, xt)) = key_map(k, shift) {
                 conn.key(true, sym, xt);
                 if !held.contains(&k) {
@@ -219,7 +229,7 @@ fn window(conn: Arc<Conn>, cfg: &mut Config) {
             }
         }
         for k in released {
-            if k == Key::V && swallowed {
+            if (k == Key::V || k == Key::T) && swallowed {
                 swallowed = false;
                 continue;
             }
@@ -230,6 +240,21 @@ fn window(conn: Arc<Conn>, cfg: &mut Config) {
                 }
                 conn.key(false, sym, xt);
                 held.retain(|&h| h != k);
+            }
+        }
+
+        if terminal {
+            // TweakDesktop opens a Terminal on Ctrl+Alt+T, which Windows and
+            // other viewers may keep for themselves. Let go of Ctrl and
+            // Shift on the remote side, then press the combination.
+            for (sym, xt) in [(0xffe3, 0x1d), (0xffe4, 0x9d), (0xffe1, 0x2a), (0xffe2, 0x36)] {
+                conn.key(false, sym, xt);
+            }
+            for (sym, xt) in [(0xffe3, 0x1d), (0xffe9, 0x38), (0x74, 0x14)] {
+                conn.key(true, sym, xt);
+            }
+            for (sym, xt) in [(0x74, 0x14), (0xffe9, 0x38), (0xffe3, 0x1d)] {
+                conn.key(false, sym, xt);
             }
         }
 

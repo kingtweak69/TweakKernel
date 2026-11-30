@@ -9,6 +9,9 @@ keys for you.
   (US keyboard layout; a newline presses Enter). The title bar shows
   progress.
 - **Tweak > Typing slower** if letters get lost; **faster** to speed up.
+- **Ctrl+Shift+T**, or **Tweak > Open Terminal**: opens a Terminal on
+  TweakOS (sends Ctrl+Alt+T, which Windows or the viewer might otherwise
+  keep), no mouse needed.
 - **Tweak > Send Ctrl+Alt+Del**.
 - Keyboard and mouse are forwarded; with QEMU servers keys go as raw
   scancodes (QEMU extended key events), so the layout on the remote side
