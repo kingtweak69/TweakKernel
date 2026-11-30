@@ -1099,6 +1099,46 @@ static void test_hid(void) {
     hid_mouse_report_layout(&ml, q1, 4);
     CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 1);
     CHECK(pe[0].dx == -5 && pe[0].dy == 7 && pe[0].wheel == -1 && pe[0].buttons == TWEAK_BUTTON_RIGHT);
+    /* 0.20.2: QEMU's usb-tablet (a VM's VNC pointer): 3 buttons, X and Y
+     * absolute 16-bit 0..0x7FFF, wheel 8-bit relative. Its reports are
+     * positions, scaled to 0..TWEAK_POINTER_ABS_MAX. */
+    static const u8 qemu_tablet[] = {
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+        0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xFF, 0x7F,
+        0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00,
+        0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0};
+    CHECK(hid_parse_mouse_layout(qemu_tablet, sizeof(qemu_tablet), &ml) == 0);
+    CHECK(ml.absolute == 1 && ml.buttons == 3 && ml.x_bit == 8 && ml.x_size == 16 && ml.y_bit == 24 &&
+          ml.y_size == 16 && ml.x_min == 0 && ml.x_max == 0x7FFF && ml.y_max == 0x7FFF && ml.wheel_bit == 40 &&
+          ml.wheel_size == 8 && ml.bytes == 6);
+    u8 t1[6] = {0x01, 0x00, 0x40, 0xFF, 0x1F, 0x00}; /* left, x 0x4000, y 0x1FFF */
+    u8 t2[6] = {0x01, 0xFF, 0x7F, 0x00, 0x00, 0x00}; /* same buttons: replaces the pending position */
+    u8 t3[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0xFF}; /* released at 0,0, wheel toward the user */
+    hid_mouse_report_layout(&ml, t1, 6);
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 1);
+    CHECK(pe[0].flags == TWEAK_POINTER_ABSOLUTE && pe[0].dx == 0x4000 && pe[0].dy == 0x1FFF &&
+          pe[0].buttons == TWEAK_BUTTON_LEFT);
+    hid_mouse_report_layout(&ml, t1, 6);
+    hid_mouse_report_layout(&ml, t2, 6);
+    hid_mouse_report_layout(&ml, t3, 6);
+    input_pointer(3, 4, 0, 0); /* relative motion never merges into a position */
+    CHECK(SYS3(TWEAK_SYS_INPUT_READ, m, pe, 16) == 3);
+    CHECK(pe[0].flags == TWEAK_POINTER_ABSOLUTE && pe[0].dx == TWEAK_POINTER_ABS_MAX && pe[0].dy == 0 &&
+          pe[1].flags == TWEAK_POINTER_ABSOLUTE && pe[1].dx == 0 && pe[1].buttons == 0 && pe[1].wheel == -1 &&
+          pe[2].flags == 0 && pe[2].dx == 3 && pe[2].dy == 4);
+    CHECK(hid_abs_scale(0, 0, 0x7FFF) == 0 && hid_abs_scale(0x7FFF, 0, 0x7FFF) == TWEAK_POINTER_ABS_MAX &&
+          hid_abs_scale(2048, 0, 4095) == 16388 && hid_abs_scale(-5, 0, 100) == 0 &&
+          hid_abs_scale(500, -100, 100) == TWEAK_POINTER_ABS_MAX && hid_abs_scale(0, -100, 100) == 16384);
+    /* An absolute axis without a range is refused. */
+    {
+        u8 bad[sizeof(qemu_tablet)];
+        memcpy(bad, qemu_tablet, sizeof(bad));
+        bad[40] = 0x00; /* logical maximum 0x7F00... */
+        bad[39] = 0x26;
+        bad[41] = 0x00; /* ... becomes 0: no range */
+        CHECK(hid_parse_mouse_layout(bad, sizeof(bad), &ml) == -1);
+    }
     /* A keyboard descriptor (no X/Y), truncated and empty descriptors. */
     static const u8 kbd_desc[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7,
                                   0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0xC0};

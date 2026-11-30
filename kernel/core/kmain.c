@@ -7,6 +7,8 @@
 #include "tweak/pmm.h"
 #include "tweak/task.h"
 #include "tweak/timer.h"
+#include "kernel/drivers/uhci.h"
+#include "kernel/platform/pc/pci.h"
 #include "kernel/drivers/xhci.h"
 #include "tweak/process.h"
 #include "tweak/uefi_mem.h"
@@ -46,6 +48,14 @@ static int heap_grow(u64 new_total) {
 
 static volatile u32 g_worker_hits;
 static volatile int g_have_xhci;
+static volatile int g_have_uhci;
+
+static int log_pci(const PciFunc *f, void *ctx) {
+    (void)ctx;
+    klog("pci: %02x:%02x.%u %04x:%04x class %02x.%02x.%02x\n", f->bus, f->dev, f->fn, f->vendor, f->device,
+         f->class_code, f->subclass, f->prog_if);
+    return 0;
+}
 
 void input_driver_counters(void *info) {
     TweakInputInfo *ii = info;
@@ -53,6 +63,12 @@ void input_driver_counters(void *info) {
     if (g_have_xhci) {
         u32 devices = 0, hubs = 0;
         xhci_counts(&devices, &ii->usb_keyboards, &ii->usb_mice, &hubs);
+    }
+    if (g_have_uhci) {
+        u32 k = 0, m = 0, t = 0;
+        uhci_counts(&k, &m, &t);
+        ii->usb_keyboards += k;
+        ii->usb_mice += m + t; /* a tablet is a pointer too */
     }
 }
 
@@ -70,6 +86,9 @@ static void input_tick(void) {
     busy = 1;
     if (g_have_xhci) {
         xhci_poll();
+    }
+    if (g_have_uhci) {
+        uhci_poll();
     }
     ps2_poll();
     busy = 0;
@@ -219,6 +238,9 @@ void kmain(TweakHandoff *handoff) {
         arch_cpu_brand(brand);
         klog("hw: cpu %s, memory %u MiB usable\n", brand, (unsigned)(pmm_usable_pages() >> 8));
     }
+    /* 0.20.2: every PCI function, so a machine's hardware can be read from
+     * the log (dmesg pci). */
+    pci_scan(log_pci, 0);
     /* M8: keyboard and display for the native session. */
     input_init();
     if (ps2_init() != 0) {
@@ -232,6 +254,10 @@ void kmain(TweakHandoff *handoff) {
         g_have_xhci = 1;
         xhci_settle(500);
         usb_disks = xhci_storage_start(); /* M16: USB sticks are disks too */
+    }
+    /* 0.20.2: UHCI, a VPS's USB: its tablet is the VNC console's pointer. */
+    if (uhci_init()) {
+        g_have_uhci = 1;
     }
     /* Booted by Ventoy from an image file: that image is a disk too. */
     ventoy_attach(&handoff->vtoy);

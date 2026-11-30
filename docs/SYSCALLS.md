@@ -896,6 +896,8 @@ the kernel's job (`PCI_COMMAND`).
 | Number | Name | Arguments | Result |
 |---|---|---|---|
 | 107 | `CLOCK_ADJUST` | signed seconds | the wall clock afterwards, seconds since 1970 UTC |
+| 108 | `KERNEL_UPDATE` | buffer, length | 0.20.2: 0; an x86-64 ELF kernel goes into the spare slot of the BIOS boot partition (two slots after stage 2), and stage 2 is pointed at it only after it is on the disk; the running kernel is untouched until `REBOOT`. `NOENT`: no BIOS boot partition with TweakOS's loader (UEFI machines); `INVAL`: not an x86-64 ELF executable, or too big for a slot |
+| 109 | `REBOOT` | — | 0.20.2: flushes every disk and restarts the machine (PC reset control, then the keyboard controller); does not return |
 
 The kernel reads the PC's hardware clock at boot as UTC. Windows keeps it
 in local time instead, so on a laptop that also runs Windows TweakOS's

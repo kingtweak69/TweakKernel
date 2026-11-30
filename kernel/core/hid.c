@@ -158,6 +158,7 @@ void hid_mouse_report(const u8 *r, u32 len) {
 
 typedef struct {
     u32 page, size, count, id;
+    i32 lmin, lmax; /* logical minimum and maximum (0.20.2: tablets) */
 } HidGlobals;
 
 /* Sign-extends the `size`-bit field at `bit` of r (size 1..32). */
@@ -173,9 +174,19 @@ static i32 field(const u8 *r, u32 bit, u32 size, int is_signed) {
     return (i32)v;
 }
 
+u32 hid_abs_scale(i32 v, i32 min, i32 max) {
+    if (max <= min || v <= min) {
+        return 0;
+    }
+    if (v >= max) {
+        return TWEAK_POINTER_ABS_MAX;
+    }
+    return (u32)(((u64)(u32)(v - min) * TWEAK_POINTER_ABS_MAX + (u64)(u32)(max - min) / 2) / (u64)(u32)(max - min));
+}
+
 int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out) {
     tweak_memset(out, 0, sizeof(*out));
-    HidGlobals g = {0, 0, 0, 0};
+    HidGlobals g = {0, 0, 0, 0, 0, 0};
     HidGlobals stack[4];
     u32 depth = 0;
     u32 usages[HID_MAX_USAGES];
@@ -212,8 +223,12 @@ int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out) {
         const u32 type = (b >> 2) & 3, tag = b >> 4;
         off += 1 + size;
         if (type == 1) { /* global */
+            /* Logical limits are signed in the item's size. */
+            const i32 sv = size == 1 ? (i32)(i8)v : size == 2 ? (i32)(i16)v : (i32)v;
             switch (tag) {
             case 0: g.page = v; break;
+            case 1: g.lmin = sv; break;
+            case 2: g.lmax = sv; break;
             case 7: g.size = v; break;
             case 8:
                 if (v == 0 || v > 255) {
@@ -281,11 +296,17 @@ int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out) {
                             } else if (page == 1 && id16 == 0x30 && !have_x) {
                                 cand.x_bit = (u16)at;
                                 cand.x_size = (u8)g.size;
+                                /* Input flag bit 2 clear: absolute (a tablet). */
+                                cand.absolute = (v & 4) ? 0 : 1;
+                                cand.x_min = g.lmin;
+                                cand.x_max = g.lmax;
                                 have_x = 1;
                                 cand_id = id;
                             } else if (page == 1 && id16 == 0x31 && !have_y) {
                                 cand.y_bit = (u16)at;
                                 cand.y_size = (u8)g.size;
+                                cand.y_min = g.lmin;
+                                cand.y_max = g.lmax;
                                 have_y = 1;
                             } else if (page == 1 && id16 == 0x38 && !have_wheel) {
                                 cand.wheel_bit = (u16)at;
@@ -322,6 +343,10 @@ int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out) {
     if (cand.x_size == 0 || cand.y_size == 0) {
         return -1;
     }
+    /* An absolute axis needs a range to scale from. */
+    if (cand.absolute && (cand.x_max <= cand.x_min || cand.y_max <= cand.y_min)) {
+        return -1;
+    }
     *out = cand;
     return 0;
 }
@@ -335,6 +360,20 @@ void hid_mouse_report_layout(const HidMouseLayout *l, const u8 *r, u32 len) {
         len--;
     }
     if (len * 8 < (u32)l->x_bit + l->x_size || len * 8 < (u32)l->y_bit + l->y_size) {
+        return;
+    }
+    if (l->absolute) {
+        u8 buttons = 0;
+        if (l->buttons && len * 8 >= (u32)l->buttons_bit + l->buttons) {
+            buttons = (u8)field(r, l->buttons_bit, l->buttons, 0);
+        }
+        i32 wheel = 0;
+        if (l->wheel_size && len * 8 >= (u32)l->wheel_bit + l->wheel_size) {
+            wheel = field(r, l->wheel_bit, l->wheel_size, 1);
+        }
+        input_pointer_abs(hid_abs_scale(field(r, l->x_bit, l->x_size, l->x_min < 0), l->x_min, l->x_max),
+                          hid_abs_scale(field(r, l->y_bit, l->y_size, l->y_min < 0), l->y_min, l->y_max), wheel,
+                          (u8)(buttons & 7));
         return;
     }
     const i32 dx = field(r, l->x_bit, l->x_size, 1), dy = field(r, l->y_bit, l->y_size, 1);

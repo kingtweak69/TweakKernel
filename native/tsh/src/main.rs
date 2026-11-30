@@ -654,6 +654,8 @@ impl Shell {
             .line("  sleep <s>       wait up to 60 seconds (keys typed meanwhile are kept)");
         self.con
             .line("  clock [zone <Area/City> | rtc local|utc | zones]   time zone, hardware clock");
+        self.con
+            .line("  kernel update <file>   the next boot's kernel (no reinstall)   reboot   restart");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -881,6 +883,8 @@ impl Shell {
         self.con
             .line("move the mouse and click; press a key to finish (20 s at most)");
         let (mut x, mut y, mut wheel) = (0i64, 0i64, 0i64);
+        // 0.20.2: a tablet's events are positions, not motion.
+        let mut at: Option<(i32, i32)> = None;
         let mut clicks = [0u32; 3];
         let mut held = 0u8;
         let end = tweak_rt::time::ticks() + 20 * tweak_rt::time::HZ;
@@ -893,8 +897,12 @@ impl Shell {
             }
             let n = m.poll(&mut ev).unwrap_or(0);
             for e in &ev[..n] {
-                x += e.dx as i64;
-                y += e.dy as i64;
+                if e.flags & tweak_rt::sys::POINTER_ABSOLUTE != 0 {
+                    at = Some((e.dx, e.dy));
+                } else {
+                    x += e.dx as i64;
+                    y += e.dy as i64;
+                }
                 wheel += e.wheel as i64;
                 let down = e.buttons & !held;
                 for (b, c) in clicks.iter_mut().enumerate() {
@@ -922,6 +930,9 @@ impl Shell {
             clicks[1],
             clicks[2]
         );
+        if let Some((ax, ay)) = at {
+            out!(&mut self.con, "mouse: tablet at {},{} (of 32767)\n", ax, ay);
+        }
     }
 
     fn exec(&mut self, line: &str) -> bool {
@@ -1075,6 +1086,28 @@ impl Shell {
                 Some(secs) if secs <= 60 => tweak_rt::time::sleep_ticks(secs * tweak_rt::time::HZ),
                 _ => self.con.line("usage: sleep <seconds, 0-60>"),
             },
+            "kernel" => match rest {
+                ["update", file] => {
+                    // 0.20.2: a new kernel for the next boot, without a reinstall.
+                    let path = resolve(&self.cwd, file);
+                    match fs::File::open(&path).and_then(|f| f.read_all()) {
+                        Ok(img) => match tweak_rt::time::kernel_update(&img) {
+                            Ok(()) => out!(
+                                &mut self.con,
+                                "kernel: {} bytes written; it starts at the next boot (reboot)\n",
+                                img.len()
+                            ),
+                            Err(e) => self.error("kernel update", e),
+                        },
+                        Err(e) => self.error(file, e),
+                    }
+                }
+                _ => self.con.line("kernel: usage: kernel update FILE"),
+            },
+            "reboot" => {
+                self.con.line("reboot: restarting");
+                tweak_rt::time::reboot();
+            }
             "uptime" => {
                 let t = tweak_rt::time::ticks();
                 out!(

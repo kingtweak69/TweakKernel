@@ -133,7 +133,9 @@
 #define TWEAK_SYS_DMA_PHYS 105u    /* address, u64* out, max pages -> pages in the region */
 #define TWEAK_SYS_PCI_CONFIG_READ 106u /* 0.20.0: index, offset (dword-aligned, < 256) -> the dword */
 #define TWEAK_SYS_CLOCK_ADJUST 107u  /* 0.20.0: signed seconds -> the new wall clock in seconds */
-#define TWEAK_SYS_COUNT 108u
+#define TWEAK_SYS_KERNEL_UPDATE 108u /* 0.20.2: buffer, length (an x86-64 ELF kernel) -> 0; boots after REBOOT */
+#define TWEAK_SYS_REBOOT 109u        /* 0.20.2: flushes the disks and restarts the machine; does not return */
+#define TWEAK_SYS_COUNT 110u
 
 #define TWEAK_ABI_VERSION 2u
 
@@ -534,12 +536,17 @@ _Static_assert(sizeof(TweakInputInfo) == 32, "TweakInputInfo v1 is 32 bytes");
 #define TWEAK_BUTTON_LEFT 1u
 #define TWEAK_BUTTON_RIGHT 2u
 #define TWEAK_BUTTON_MIDDLE 4u
+/* 0.20.2: flags. ABSOLUTE: dx and dy are a position, 0..32767 across the
+ * screen (a USB tablet: what a VM's VNC console moves, so the pointer is
+ * where the viewer's cursor is), not motion. */
+#define TWEAK_POINTER_ABSOLUTE 1u
+#define TWEAK_POINTER_ABS_MAX 32767
 typedef struct {
     i32 dx;
     i32 dy;
     i16 wheel;
     u8 buttons;
-    u8 reserved;
+    u8 flags;   /* TWEAK_POINTER_* (0.20.2; 0 before) */
     u32 time;   /* tick of the newest motion merged into it */
 } TweakPointerEvent;
 _Static_assert(sizeof(TweakPointerEvent) == 16, "TweakPointerEvent v1 is 16 bytes");

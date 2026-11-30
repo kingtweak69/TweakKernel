@@ -37,6 +37,10 @@ void input_driver_counters(void *info);
 /* Driver side: relative motion, wheel steps and the buttons now held. A
  * motion event is merged into a pending one with the same buttons. */
 void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons);
+/* 0.20.2: a position, 0..TWEAK_POINTER_ABS_MAX on each axis (USB tablets).
+ * Queued with TWEAK_POINTER_ABSOLUTE; a newer position with the same
+ * buttons replaces a pending one. */
+void input_pointer_abs(u32 x, u32 y, i32 wheel, u8 buttons);
 /* Copies up to max events of the queue `obj` to user memory; returns the
  * count (0 if empty). */
 i64 input_read(KObject *obj, u64 cr3, u64 user, u64 max);

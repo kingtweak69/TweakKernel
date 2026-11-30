@@ -255,6 +255,22 @@ VPS = [
     ("mouse", "tsh| move the mouse and click"),
     ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0;mouse_move 0 0 -2", None),
     ("q", "tsh| mouse: moved +35,-7  wheel -1  clicks: left 1 right 1 middle 0"),
+    # 0.20.2: the VNC console's pointer is a USB tablet on a UHCI
+    # controller: absolute positions, so the pointer is where the viewer's
+    # cursor is.
+    ("dmesg uhci", ["tsh| uhci: port 1 full-speed 0627:0001 tablet ep 1 mps 8",
+                    "tsh| uhci: tablet x 0..32767 y 0..32767, 3 buttons, wheel yes",
+                    "tsh| uhci: controllers=1 keyboards=0 mice=0 tablets=1"]),
+    ("mouse", "tsh| move the mouse and click"),
+    ('@' + ';;'.join([
+        '{"execute": "input-send-event", "arguments": {"events": [{"type": "abs", "data": {"axis": "x", "value": 16384}}, {"type": "abs", "data": {"axis": "y", "value": 8192}}]}}',
+        '{"execute": "input-send-event", "arguments": {"events": [{"type": "btn", "data": {"down": true, "button": "left"}}]}}',
+        '{"execute": "input-send-event", "arguments": {"events": [{"type": "btn", "data": {"down": false, "button": "left"}}]}}',
+        '{"execute": "input-send-event", "arguments": {"events": [{"type": "abs", "data": {"axis": "x", "value": 32767}}, {"type": "abs", "data": {"axis": "y", "value": 0}}]}}',
+    ]), None),
+    ("q", ["tsh| mouse: moved +0,+0  wheel +0  clicks: left 1 right 0 middle 0",
+           "tsh| mouse: tablet at 32767,0 (of 32767)"]),
+    ("dmesg pci", "tsh| pci: 00:01.2 8086:7020 class 0c.03.00"),
     ("echo TweakOS on a VPS ok", "tsh| TweakOS on a VPS ok"),
 ]
 
@@ -331,6 +347,36 @@ class Monitor:
         return self._drain()
 
 
+class Qmp:
+    """QEMU's JSON monitor (0.20.2), for what the text monitor cannot do:
+    absolute pointer positions (a USB tablet, as a VNC console sends)."""
+
+    def __init__(self, path: str, deadline: float) -> None:
+        while True:
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(path)
+                break
+            except OSError:
+                if time.time() > deadline:
+                    raise SystemExit("QMP socket never appeared")
+                time.sleep(0.2)
+        self.s.settimeout(5)
+        self.f = self.s.makefile("rwb")
+        self.f.readline()  # greeting
+        self.cmd('{"execute": "qmp_capabilities"}')
+
+    def cmd(self, line: str) -> str:
+        self.f.write(line.encode() + b"\n")
+        self.f.flush()
+        while True:
+            reply = self.f.readline().decode("utf-8", "replace")
+            if not reply or '"return"' in reply or '"error"' in reply:
+                if '"error"' in reply:
+                    raise SystemExit(f"QMP error: {reply.strip()}")
+                return reply
+
+
 def log_text(path: str) -> str:
     try:
         with open(path, "rb") as f:
@@ -387,6 +433,7 @@ def main() -> int:
     print(f"drive: {which} ready after {timeout - (deadline - time.time()):.1f}s")
     ok = True
     dns = os.environ.get("TWEAKOS_QEMU_DNS") == "1"
+    qmp = None
     for command, expect in script:
         # "?dns ": only when qemu.sh's DNS responder is up.
         if command.startswith("?dns "):
@@ -394,7 +441,14 @@ def main() -> int:
                 print(f"drive: skipped (no DNS responder): {command[5:]}")
                 continue
             command = command[5:]
-        if command.startswith("!"):
+        if command.startswith("@"):
+            # "@": QMP commands, ";;" between them (TWEAKOS_QMP: its socket).
+            if qmp is None:
+                qmp = Qmp(os.environ["TWEAKOS_QMP"], deadline)
+            for c in command[1:].split(";;"):
+                qmp.cmd(c)
+                time.sleep(0.15)
+        elif command.startswith("!"):
             for c in command[1:].split(";"):
                 mon.cmd(c)
                 time.sleep(0.15)

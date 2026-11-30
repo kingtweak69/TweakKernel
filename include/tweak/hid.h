@@ -75,6 +75,10 @@ typedef struct {
     u8 x_size, y_size, wheel_size; /* bits; wheel_size 0 = no wheel */
     u16 buttons_bit, x_bit, y_bit, wheel_bit;
     u16 bytes;         /* the report's length after the ID */
+    /* 0.20.2: absolute X and Y (a tablet: a VM's VNC pointer), with their
+     * logical ranges; reports become input_pointer_abs positions. */
+    u8 absolute;
+    i32 x_min, x_max, y_min, y_max;
 } HidMouseLayout;
 
 /* Finds the report with X and Y (Generic Desktop) in a report descriptor,
@@ -84,3 +88,5 @@ int hid_parse_mouse_layout(const u8 *d, u32 len, HidMouseLayout *out);
 /* Decodes one report with a layout into input_pointer; reports with
  * another ID or too short are ignored. */
 void hid_mouse_report_layout(const HidMouseLayout *l, const u8 *r, u32 len);
+/* A logical value in [min, max] as 0..TWEAK_POINTER_ABS_MAX. */
+u32 hid_abs_scale(i32 v, i32 min, i32 max);

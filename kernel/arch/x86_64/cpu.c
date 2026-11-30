@@ -141,6 +141,28 @@ u32 arch_inl(u16 port) {
     return v;
 }
 
+u16 arch_inw(u16 port) {
+    u16 v;
+    __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+void arch_outw(u16 port, u16 value) {
+    __asm__ volatile("outw %0, %1" ::"a"(value), "Nd"(port));
+}
+
+void arch_reset(void) {
+    arch_cli();
+    arch_outb(0xCF9, 0x02); /* PC reset control: hard reset */
+    arch_outb(0xCF9, 0x06);
+    for (int i = 0; i < 100000 && (arch_inb(0x64) & 2); i++) {
+    }
+    arch_outb(0x64, 0xFE); /* the keyboard controller's reset line */
+    for (;;) {
+        arch_halt();
+    }
+}
+
 int arch_map_mmio(u64 virt, u64 phys) {
     /* PCD|PWT: uncached. leaf_flags adds NX to the writable leaf. */
     return arch_map4k(virt, phys, TWEAK_VMM_WRITE | TWEAK_VMM_PWT | TWEAK_VMM_PCD);

@@ -33,6 +33,20 @@ pub fn adjust(delta: i64) -> crate::Result<u64> {
     crate::error::check(r).map(|v| v as u64)
 }
 
+/// 0.20.2: the next boot's kernel (an x86-64 ELF file's bytes), written to
+/// the BIOS boot partition's spare slot; the running kernel stays until
+/// [`reboot`].
+pub fn kernel_update(image: &[u8]) -> crate::Result<()> {
+    let r = unsafe { sys::call(sys::KERNEL_UPDATE, image.as_ptr() as u64, image.len() as u64, 0) };
+    crate::error::check(r).map(|_| ())
+}
+
+/// 0.20.2: flushes the disks and restarts the machine.
+pub fn reboot() -> ! {
+    unsafe { sys::call(sys::REBOOT, 0, 0, 0) };
+    loop {}
+}
+
 /// The clock setting, from `/TweakOS/Config/clock` (default when absent).
 pub fn clock_config() -> crate::tz::ClockConfig {
     crate::fs::read_to_string(crate::tz::CONFIG)

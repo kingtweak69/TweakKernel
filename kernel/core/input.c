@@ -123,7 +123,7 @@ void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons) {
         /* Motion with unchanged buttons joins the newest pending event, so
          * a slow reader sees the total movement instead of losing events. */
         TweakPointerEvent *last = &g_ptr.q[(g_ptr.head + g_ptr.count - 1) % INPUT_QUEUE];
-        if (last->buttons == buttons) {
+        if (last->buttons == buttons && !(last->flags & TWEAK_POINTER_ABSOLUTE)) {
             last->dx = clamp_add(last->dx, dx);
             last->dy = clamp_add(last->dy, dy);
             last->wheel = (i16)(last->wheel + wheel > 32767 ? 32767 : last->wheel + wheel < -32767 ? -32767
@@ -143,6 +143,42 @@ void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons) {
     e->dy = dy;
     e->wheel = (i16)(wheel > 32767 ? 32767 : wheel < -32767 ? -32767 : wheel);
     e->buttons = buttons;
+    e->time = (u32)timer_ticks();
+    g_ptr.count++;
+    kobj_signal(&g_ptr.obj);
+}
+
+void input_pointer_abs(u32 x, u32 y, i32 wheel, u8 buttons) {
+    if (g_ptr.obj.refs == 0) {
+        return;
+    }
+    buttons &= TWEAK_BUTTON_LEFT | TWEAK_BUTTON_RIGHT | TWEAK_BUTTON_MIDDLE;
+    x = x > TWEAK_POINTER_ABS_MAX ? TWEAK_POINTER_ABS_MAX : x;
+    y = y > TWEAK_POINTER_ABS_MAX ? TWEAK_POINTER_ABS_MAX : y;
+    if (g_ptr.count) {
+        /* A newer position with the same buttons replaces a pending one. */
+        TweakPointerEvent *last = &g_ptr.q[(g_ptr.head + g_ptr.count - 1) % INPUT_QUEUE];
+        if (last->buttons == buttons && (last->flags & TWEAK_POINTER_ABSOLUTE)) {
+            last->dx = (i32)x;
+            last->dy = (i32)y;
+            last->wheel = (i16)(last->wheel + wheel > 32767 ? 32767 : last->wheel + wheel < -32767 ? -32767
+                                                                                                 : last->wheel + wheel);
+            last->time = (u32)timer_ticks();
+            kobj_signal(&g_ptr.obj);
+            return;
+        }
+    }
+    if (g_ptr.count == INPUT_QUEUE) {
+        g_ptr.dropped++;
+        return;
+    }
+    TweakPointerEvent *e = &g_ptr.q[(g_ptr.head + g_ptr.count) % INPUT_QUEUE];
+    tweak_memset(e, 0, sizeof(*e));
+    e->dx = (i32)x;
+    e->dy = (i32)y;
+    e->wheel = (i16)(wheel > 32767 ? 32767 : wheel < -32767 ? -32767 : wheel);
+    e->buttons = buttons;
+    e->flags = TWEAK_POINTER_ABSOLUTE;
     e->time = (u32)timer_ticks();
     g_ptr.count++;
     kobj_signal(&g_ptr.obj);

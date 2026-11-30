@@ -17,6 +17,7 @@
 #include "tweak/kobject.h"
 #include "tweak/volume.h"
 #include "tweak/usercopy.h"
+#include "tweak/kupdate.h"
 #include "tweak/userva.h"
 
 /* Tweak-native syscall layer. Every argument is hostile: handles are checked
@@ -2495,6 +2496,14 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         }
         break;
     }
+    case TWEAK_SYS_KERNEL_UPDATE:
+        /* 0.20.2: the next boot's kernel (the BIOS boot partition). */
+        klog("kupdate: requested by pid=%u name=%s\n", (unsigned)p->pid, p->name);
+        ret = kupdate_from_user(p->cr3, a0, a1);
+        break;
+    case TWEAK_SYS_REBOOT:
+        klog("reboot: requested by pid=%u name=%s\n", (unsigned)p->pid, p->name);
+        machine_reboot();
     default:
         ret = -TWEAK_ERR_NOSYS;
         break;

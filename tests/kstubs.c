@@ -128,6 +128,10 @@ void arch_enter_user(struct InterruptFrame *frame) {
     abort();
 }
 void arch_cli(void) {}
+void arch_reset(void) {
+    fprintf(stderr, "sim: reset\n");
+    abort();
+}
 void arch_sti(void) {}
 
 void arch_halt(void) {

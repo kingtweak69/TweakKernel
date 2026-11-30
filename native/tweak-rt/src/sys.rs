@@ -49,6 +49,8 @@ pub const ROLLBACK_TRIAL: u64 = 2;
 pub const FS_BOOT_CONFIRM: u64 = 96;
 pub const CLOCK_WALL: u64 = 97;
 pub const CLOCK_ADJUST: u64 = 107;
+pub const KERNEL_UPDATE: u64 = 108; // 0.20.2
+pub const REBOOT: u64 = 109; // 0.20.2
 pub const INPUT_INFO: u64 = 98;
 pub const KLOG_READ: u64 = 99;
 pub const PCI_INFO: u64 = 100;
@@ -272,9 +274,15 @@ pub struct PointerEvent {
     pub dy: i32,
     pub wheel: i16,
     pub buttons: u8,
-    pub reserved: u8,
+    /// POINTER_* (0.20.2; 0 before).
+    pub flags: u8,
     pub time: u32,
 }
+
+/// PointerEvent::flags: dx and dy are a position, 0..=POINTER_ABS_MAX
+/// across the screen (a USB tablet), not motion.
+pub const POINTER_ABSOLUTE: u8 = 1;
+pub const POINTER_ABS_MAX: i32 = 32767;
 
 const _: () = assert!(core::mem::size_of::<PointerEvent>() == 16);
 const _: () = assert!(core::mem::size_of::<DisplayInfo>() == 32);

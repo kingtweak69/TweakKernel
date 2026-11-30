@@ -20,6 +20,10 @@ u8 arch_inb(u16 port);
 void arch_outb(u16 port, u8 value);
 void arch_outl(u16 port, u32 value);
 u32 arch_inl(u16 port);
+u16 arch_inw(u16 port); /* UHCI registers */
+void arch_outw(u16 port, u16 value);
+/* Restarts the machine (PC reset control, then the keyboard controller). */
+void arch_reset(void) __attribute__((noreturn));
 
 void arch_cpu_describe(char vendor[13], u32 *family, u32 *model);
 
