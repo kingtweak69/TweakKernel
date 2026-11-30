@@ -35,12 +35,17 @@ fn main() -> i32 {
     let tweakwin = if fs::stat(TWEAKWIN_DEV).is_ok() { TWEAKWIN_DEV } else { TWEAKWIN };
     let user: Vec<&str> = tweak_rt::start::args().skip(1).collect();
     let mut cmd = Command::new(tweakwin);
-    cmd.args(&["run", "--env", "DISABLE_AUTOUPDATER=1", NODE, CLI]).args(&user);
+    // tsh does not pass its directory on: Claude Code starts in the user's
+    // folder, as a Windows terminal does (from C:\ it would index the whole
+    // TweakOS root first).
+    cmd.args(&["run", "--cwd", "C:\\Users\\TweakUser", "--env", "DISABLE_AUTOUPDATER=1", NODE, CLI])
+        .args(&user);
     for kv in tweak_rt::start::env() {
         cmd.env(kv);
     }
-    // The terminal is Node.js's console (TweakWin's k32_console.c).
-    cmd.env("TWEAKWIN_CONSOLE=1");
+    // The terminal is Node.js's console, input and output (TweakWin's
+    // k32_console.c): the interactive screen draws through it.
+    cmd.env("TWEAKWIN_CONSOLE=2");
     // Claude Code's Bash tool runs busybox-w32, which imports a few Win32
     // calls TweakWin has not written yet: load it anyway, and name the
     // import if one is ever called (it exits 127 then).
