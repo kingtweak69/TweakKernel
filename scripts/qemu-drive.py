@@ -75,11 +75,13 @@ SCRIPT = [
      "tsh| net: remote link: polling test/remote"),
     ("sleep 15", None),
     ("cat /TweakOS/Config/remote.last", "tsh| t1"),
-    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: up on the"]),
+    # 0.20.2: the service rereads the setting instead of restarting (a
+    # restart dropped SSH sessions).
+    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: remote link: off"]),
     # The token from a file (the VNC console cannot paste).
     ("net remote --token-url http://10.0.2.2:18080/remote-token.txt",
      ["tsh| net: token saved; you can delete the file now", "tsh| net: remote link: polling kingtweak69/TweakOS-remote"]),
-    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: up on the"]),
+    ("net remote off", ["tsh| net: the remote link is off", "tsh| net: remote link: off"]),
     ("rm /Users/test-ca.pem", None),
     # Wi-Fi: QEMU has no MT7922; the command is there and says so.
     ("net down", "tsh| net: network service stopped"),
@@ -255,6 +257,10 @@ VPS = [
     ("mouse", "tsh| move the mouse and click"),
     ("!mouse_move 30 -12;mouse_button 1;mouse_button 0;mouse_move 5 5;mouse_button 2;mouse_button 0;mouse_move 0 0 -2", None),
     ("q", "tsh| mouse: moved +35,-7  wheel -1  clicks: left 1 right 1 middle 0"),
+    # 0.20.2: Contabo's VMs have no USB tablet; their VNC pointer is
+    # QEMU's vmmouse (the VMware backdoor next to the PS/2 mouse), switched
+    # to absolute positions.
+    ("dmesg vmmouse", "tsh| ps2: vmmouse: absolute pointer"),
     # 0.20.2: the VNC console's pointer is a USB tablet on a UHCI
     # controller: absolute positions, so the pointer is where the viewer's
     # cursor is.

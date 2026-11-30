@@ -1005,10 +1005,10 @@ fn main() -> i32 {
                 .collect();
             return match remote::setup(&rest) {
                 Ok(()) => {
-                    // The service picks the setting up when it starts.
+                    // The running service rereads the setting (0.20.2: no
+                    // restart, so SSH sessions stay); a stopped one starts.
                     if !rest.is_empty() {
-                        service::stop(false);
-                        return service::request(&["up"]);
+                        return service::request(&["remote-reload"]);
                     }
                     0
                 }

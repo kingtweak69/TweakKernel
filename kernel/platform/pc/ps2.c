@@ -20,6 +20,87 @@ static int g_mouse;           /* 0 none, 3 or 4: packet size */
 static u8 g_pkt[4];
 static u32 g_pkt_len;
 
+/* 0.20.2: vmmouse, the absolute pointer of QEMU "pc" machines (VMware's
+ * backdoor port; on by default, and how a KVM VPS's VNC console sends
+ * where the cursor is, when the VM has no USB tablet). Once switched to
+ * absolute, QEMU sends positions through the backdoor and only nudges the
+ * PS/2 mouse (a 1-count packet) so its interrupt fires. Probed only under
+ * a hypervisor. */
+#define VMPORT 0x5658
+#define VMPORT_MAGIC 0x564D5868u
+#define VM_GETVERSION 10u
+#define VM_ABS_DATA 39u
+#define VM_ABS_STATUS 40u
+#define VM_ABS_COMMAND 41u
+#define VM_CMD_READ_ID 0x45414552u
+#define VM_CMD_DISABLE 0x000000F5u
+#define VM_CMD_ABSOLUTE 0x53424152u
+#define VM_ID 0x3442554Au
+static int g_vmmouse;
+
+static void vmport(u32 cmd, u32 arg, u32 out[4]) {
+    u32 a = VMPORT_MAGIC, b = arg, c = cmd, d = VMPORT;
+    __asm__ volatile("inl %%dx, %%eax" : "+a"(a), "+b"(b), "+c"(c), "+d"(d)::"memory");
+    out[0] = a, out[1] = b, out[2] = c, out[3] = d;
+}
+
+static int under_hypervisor(void) {
+    u32 a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return (c >> 31) & 1;
+}
+
+static int vmmouse_init(void) {
+    u32 r[4];
+    if (!under_hypervisor()) {
+        return 0;
+    }
+    vmport(VM_GETVERSION, 0, r);
+    if (r[1] != VMPORT_MAGIC || r[0] == 0xFFFFFFFFu) {
+        return 0;
+    }
+    vmport(VM_ABS_COMMAND, VM_CMD_READ_ID, r);
+    vmport(VM_ABS_STATUS, 0, r);
+    if ((r[0] & 0xFFFF) == 0 || (r[0] & 0xFFFF0000u) == 0xFFFF0000u) {
+        return 0;
+    }
+    vmport(VM_ABS_DATA, 1, r);
+    if (r[0] != VM_ID) {
+        klog("ps2: vmmouse answered %x, not its id\n", r[0]);
+        return 0;
+    }
+    vmport(VM_ABS_COMMAND, VM_CMD_ABSOLUTE, r);
+    klog("ps2: vmmouse: absolute pointer\n");
+    return 1;
+}
+
+/* Positions the backdoor holds: 4 words each (buttons, x, y, wheel). */
+static void vmmouse_drain(void) {
+    for (int i = 0; g_vmmouse && i < 32; i++) {
+        u32 r[4];
+        vmport(VM_ABS_STATUS, 0, r);
+        if ((r[0] & 0xFFFF0000u) == 0xFFFF0000u) {
+            klog("ps2: vmmouse error; back to the plain mouse\n");
+            vmport(VM_ABS_COMMAND, VM_CMD_DISABLE, r);
+            g_vmmouse = 0;
+            return;
+        }
+        if ((r[0] & 0xFFFF) < 4) {
+            return;
+        }
+        vmport(VM_ABS_DATA, 4, r);
+        const u8 buttons = (u8)(((r[0] & 0x20) ? TWEAK_BUTTON_LEFT : 0) | ((r[0] & 0x10) ? TWEAK_BUTTON_RIGHT : 0) |
+                                ((r[0] & 0x08) ? TWEAK_BUTTON_MIDDLE : 0));
+        const i32 wheel = -(i32)(i8)(u8)r[3]; /* its z: positive is toward the user */
+        if (r[0] & 0x00010000u) { /* a relative packet */
+            input_pointer((i32)r[1], (i32)r[2], wheel, buttons);
+        } else {
+            input_pointer_abs((r[1] & 0xFFFF) * TWEAK_POINTER_ABS_MAX / 0xFFFF,
+                              (r[2] & 0xFFFF) * TWEAK_POINTER_ABS_MAX / 0xFFFF, wheel, buttons);
+        }
+    }
+}
+
 static void mouse_byte(u8 b) {
     if (!g_mouse) {
         return;
@@ -50,6 +131,12 @@ static void mouse_byte(u8 b) {
     if (!seen) {
         seen = 1;
         klog("ps2: first mouse packet\n");
+    }
+    if (g_vmmouse) {
+        vmmouse_drain();
+        if (dx == 1 && dy == 0 && wheel == 0 && (f & 7) == 0) {
+            return; /* vmmouse's nudge, not motion */
+        }
     }
     /* PS/2 counts y upwards; the pointer queue counts it downwards. */
     input_pointer(dx, -dy, wheel, (u8)(f & 7));
@@ -103,6 +190,7 @@ static void ps2_mouse_irq(u8 vector) {
 void ps2_poll(void) {
     if (g_present) {
         drain();
+        vmmouse_drain(); /* a nudge can be lost; positions never are */
     }
 }
 
@@ -240,6 +328,7 @@ int ps2_init(void) {
         arch_outb(0x21, (u8)(arch_inb(0x21) & ~0x04)); /* master: the cascade */
         g_mouse = msize;
         klog("ps2: mouse on irq12, %s\n", msize == 4 ? "wheel" : "no wheel");
+        g_vmmouse = vmmouse_init();
     } else {
         wait_write();
         arch_outb(CMD, 0xA7); /* no mouse: port 2 off again */

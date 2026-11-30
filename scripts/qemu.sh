@@ -802,7 +802,7 @@ QMP10="$BUILD/qmp-vps.sock"
 rm -f "$QMP10"
 set +e
 timeout "$VPS_TIMEOUT" "$QEMU_BIN" \
-    -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand -no-reboot -no-shutdown -display none -vga std \
+    -machine pc -m 1G -smp 1 -cpu qemu64,+rdrand,+hypervisor -no-reboot -no-shutdown -display none -vga std \
     -drive id=disk,if=none,format=raw,file="$VPSIMG",throttling.iops-total=40 \
     -device virtio-scsi-pci,id=scsi0 -device scsi-hd,bus=scsi0.0,drive=disk,bootindex=0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \

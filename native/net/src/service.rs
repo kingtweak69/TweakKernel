@@ -182,6 +182,18 @@ pub fn serve(retry: bool) -> i32 {
             let raw = unsafe { core::slice::from_raw_parts(base.add(REQ), len) };
             let text = String::from_utf8_lossy(raw).into_owned();
             let args: Vec<&str> = text.split('\0').filter(|a| !a.is_empty()).collect();
+            // 0.20.2: new remote-link settings, taken without restarting the
+            // service (a restart drops every SSH session, the one that typed
+            // `net remote` included). None when the link was turned off.
+            if args.first().copied() == Some("remote-reload") {
+                remote = crate::remote::Remote::new();
+                if remote.is_none() {
+                    println!("net: remote link: off");
+                }
+                a32(base, EXIT).store(0, Ordering::Release);
+                a32(base, RESP_SEQ).store(req, Ordering::Release);
+                continue;
+            }
             let code = match handle(n, &args) {
                 Ok(()) => 0,
                 Err(e) => {
