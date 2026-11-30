@@ -292,6 +292,7 @@ int kwait_offer(Thread *t, WaitBlock *b) {
         t->pending_user = w->user;
         t->pending_len = n;
         t->pending_copy = 1;
+        t->pending_is_completion = 0;
         result = n;
     } else if (w->kind == WK_COMPLETION) {
         IoCompletion rec;
@@ -302,6 +303,7 @@ int kwait_offer(Thread *t, WaitBlock *b) {
         t->pending_user = w->user;
         t->pending_len = sizeof(rec);
         t->pending_copy = 1;
+        t->pending_is_completion = 1;
         result = 0;
     } else if (w->kind == WK_CHILD) {
         Process *c = (Process *)b->obj;
@@ -551,6 +553,7 @@ void thread_kill(Thread *t, i64 status, u32 reason, u64 detail) {
     t->kstack_top = 0;
     t->frame = 0;
     t->pending_copy = 0;
+    t->pending_is_completion = 0;
     t->in_exception = 0;
     t->suspend = 0;
     t->apc_head = 0;
@@ -1327,6 +1330,13 @@ static void deliver_pending(Thread *t) {
     t->pending_copy = 0;
     if (copy_to_user(t->proc->cr3, t->pending_user, t->kbuf, t->pending_len)) {
         t->frame->rax = (u64)-TWEAK_ERR_FAULT;
+        return;
+    }
+    if (t->pending_is_completion) {
+        /* COMPLETION_GET returns 0 with the record, as when one was queued
+         * (0.20.1: a woken waiter got its length, 32, and lost the packet). */
+        t->pending_is_completion = 0;
+        t->frame->rax = 0;
         return;
     }
     accept_ipc(t->proc, t->kbuf, t->pending_len);

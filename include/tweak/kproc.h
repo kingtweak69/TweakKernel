@@ -94,6 +94,10 @@ typedef struct TWEAK_ALIGN(64) Thread {
     u8 state;
     u8 in_exception;
     u8 pending_copy;
+    /* 1: the deferred copy finishes a COMPLETION_GET (the syscall returns 0
+     * and the record is not an IPC message); 0: a pipe/port receive (the
+     * syscall returns the length and the message may carry handles). */
+    u8 pending_is_completion;
     u8 pad;
     Process *proc;
     u8 *kstack;
