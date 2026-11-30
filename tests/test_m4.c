@@ -1132,10 +1132,10 @@ static void test_unwind(void) {
     reset_world("proc-oom");
     /* Thread creation when the kernel heap is exhausted. */
     Process *p = start("t-heap");
-    void *hog[512];
+    static void *hog[2048]; /* more than the test heap holds */
     int n = 0;
     SYS0(TWEAK_SYS_THREAD_SELF); /* syscall entry reclaims deferred kernel stacks first */
-    while (n < 512 && (hog[n] = kmalloc(16384)) != 0) n++;
+    while (n < 2048 && (hog[n] = kmalloc(16384)) != 0) n++;
     u32 refs = p->obj.refs, live = thread_records_live();
     i64 oom = spawn_thread();
     if (oom != -TWEAK_ERR_NOMEM) printf("heap oom spawn -> %lld (hogs %d)\n", (long long)oom, n);
@@ -1177,7 +1177,7 @@ static void test_unwind(void) {
 }
 
 int main(void) {
-    static u8 arena[8 << 20] __attribute__((aligned(16)));
+    static u8 arena[24 << 20] __attribute__((aligned(16)));
     heap_init(arena, sizeof(arena), sizeof(arena), 0);
     u64 kernel = pmm_alloc();
     memset(arch_page_pointer(kernel, 0), 0, 4096);

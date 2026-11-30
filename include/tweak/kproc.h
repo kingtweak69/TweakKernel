@@ -24,8 +24,8 @@
  */
 
 #define PROC_CAP 32 /* accept.c keeps 32-bit slot masks */
-#define THREAD_CAP 128
-#define PROC_THREAD_MAX 64
+#define THREAD_CAP 512 /* 0.20.2: Node.js programs and their children (was 128) */
+#define PROC_THREAD_MAX 256 /* was 64 */
 _Static_assert(THREAD_CAP <= SCHED_SLOTS_MAX, "the scheduler takes the whole thread table");
 #define KSTACK_BYTES 16384u
 #define THREAD_APC_MAX 32u

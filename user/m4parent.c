@@ -618,13 +618,13 @@ static void test_malformed(void) {
     CHECK(tweak_wait_one(0, 0) == -TWEAK_ERR_BADH);
     long map = tweak_map(4096);
     CHECK(tweak_wait_one(map, 0) == -TWEAK_ERR_BADH && tweak_close(map) == 0);
-    long sem = tweak_sem_create(0, 64);
+    long sem = tweak_sem_create(0, 256);
     CHECK(tweak_sem_release(sem, 0) == -TWEAK_ERR_INVAL);
     long w = tweak_handle_dup(sem, TWEAK_RIGHT_WAIT, 0);
     CHECK(tweak_sem_release(w, 1) == -TWEAK_ERR_PERM && tweak_close(w) == 0);
     /* Thread exhaustion: threads run without handles and are counted out.
-     * PROC_THREAD_MAX in include/tweak/kproc.h (64 since M15). */
-    enum { PROC_THREADS = 64 };
+     * PROC_THREAD_MAX in include/tweak/kproc.h (256 since 0.20.2). */
+    enum { PROC_THREADS = 256 };
     unsigned long sbase = 0;
     long res = tweak_vm_reserve(0, PROC_THREADS * 8192, RW, TWEAK_VM_COMMIT);
     CHECK(res > 0);
