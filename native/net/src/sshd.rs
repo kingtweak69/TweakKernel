@@ -37,10 +37,16 @@ pub const KEYS: &str = "/TweakOS/Config/ssh/authorized_keys";
 const DIR: &str = "/TweakOS/Config/ssh";
 const HOST: &str = "/TweakOS/Config/ssh/host_ed25519.pk8";
 const PORT: u16 = 22;
-const MAX_CONNS: usize = 4;
+/// 0.20.2: a public VPS's port 22 is scanned all day. Room for bots and
+/// you: when full, the oldest connection that has not logged in goes.
+const MAX_CONNS: usize = 16;
+/// Connections from one address that have not logged in yet.
+const MAX_UNAUTHED_PER_ADDR: usize = 2;
+/// How often authorized_keys is read again while logins are pending.
+const KEYS_RELOAD_TICKS: u64 = 5 * time::HZ;
 const LISTENERS: usize = 2;
 /// Seconds a connection has to log in.
-const LOGIN_TICKS: u64 = 60 * time::HZ;
+const LOGIN_TICKS: u64 = 15 * time::HZ;
 const MAX_PACKET: usize = 35000;
 const OUR_WINDOW: u32 = 1 << 20;
 const OUR_MAX_PACKET: u32 = 32768;
@@ -217,6 +223,8 @@ pub struct Sshd {
     host_blob: Vec<u8>,
     listen: Vec<SocketHandle>,
     conns: Vec<Conn>,
+    keys: Vec<Vec<u8>>,
+    keys_at: u64,
 }
 
 fn listener(net: &mut crate::Net) -> Option<SocketHandle> {
@@ -267,6 +275,8 @@ impl Sshd {
             host_blob,
             listen,
             conns: Vec::new(),
+            keys: Vec::new(),
+            keys_at: 0,
         })
     }
 
@@ -280,33 +290,49 @@ impl Sshd {
             if st == tcp::State::Listen {
                 continue;
             }
+            let peer = net.sockets.get::<tcp::Socket>(h).remote_endpoint().map(|ep| ep.addr);
+            let waiting_from_peer = self
+                .conns
+                .iter()
+                .filter(|c| !c.authed && c.peer.is_some() && c.peer == peer)
+                .count();
+            if self.conns.len() >= MAX_CONNS {
+                // Full: the oldest connection still logging in makes room.
+                if let Some(old) = self.conns.iter().position(|c| !c.authed) {
+                    let c = self.conns.remove(old);
+                    c.finish(net);
+                }
+            }
             if st == tcp::State::Closed {
                 net.sockets.remove(h);
-            } else if self.conns.len() >= MAX_CONNS {
+            } else if self.conns.len() >= MAX_CONNS || waiting_from_peer >= MAX_UNAUTHED_PER_ADDR {
                 net.sockets.get_mut::<tcp::Socket>(h).abort();
                 net.poll();
                 net.sockets.remove(h);
             } else {
                 if let Some(ep) = net.sockets.get::<tcp::Socket>(h).remote_endpoint() {
-                    println!("net: ssh: connection from {}", ep);
                     log!("net: ssh: connection from {}", ep);
                 }
-                self.conns.push(Conn::new(h));
+                let mut c = Conn::new(h);
+                c.peer = peer;
+                self.conns.push(c);
             }
             match listener(net) {
                 Some(n) => self.listen[i] = n,
                 None => return,
             }
         }
-        let keys = if self.conns.iter().any(|c| !c.authed) {
-            load_keys()
-        } else {
-            Vec::new()
-        };
+        // authorized_keys while logins are pending, read again at most
+        // every few seconds (bots keep logins pending all day).
+        if self.conns.iter().any(|c| !c.authed) && time::ticks() >= self.keys_at {
+            self.keys = load_keys();
+            self.keys_at = time::ticks() + KEYS_RELOAD_TICKS;
+        }
+        let keys = &self.keys;
         let mut i = 0;
         while i < self.conns.len() {
             let c = &mut self.conns[i];
-            if let Err(e) = c.pump(net, &self.host, &self.host_blob, &keys) {
+            if let Err(e) = c.pump(net, &self.host, &self.host_blob, keys) {
                 c.fail(net, &e);
             }
             if c.done {
@@ -363,6 +389,8 @@ struct Conn {
     deadline: u64,
     done: bool,
     rng: SystemRandom,
+    /// The client's address (one address may hold few pending logins).
+    peer: Option<smoltcp::wire::IpAddress>,
 }
 
 impl Conn {
@@ -390,6 +418,7 @@ impl Conn {
             deadline: time::ticks() + LOGIN_TICKS,
             done: false,
             rng: SystemRandom::new(),
+            peer: None,
         };
         c.outbuf.extend_from_slice(VERSION);
         c.outbuf.extend_from_slice(b"\r\n");

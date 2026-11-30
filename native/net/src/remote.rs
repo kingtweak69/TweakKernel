@@ -335,6 +335,11 @@ impl Remote {
     }
 
     fn start(&mut self, net: &mut crate::Net, id: String, commands: Vec<String>) {
+        // 0.20.2: recorded as run before it runs. A job that restarts the
+        // machine (reboot) or crashes it never finishes; recorded only at
+        // the end, it ran again at every boot (a reboot loop).
+        self.last_id = id.clone();
+        let _ = fs::File::create(LAST).and_then(|mut f| f.write_at(id.as_bytes(), 0));
         // Built-ins run here; everything else goes to TweakShell.
         let mut shell = String::new();
         let mut output = Vec::new();
