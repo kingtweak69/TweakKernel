@@ -412,14 +412,14 @@ static void test_vm(void) {
     /* Reserve+commit in one call; region-table exhaustion is reported. */
     long rc = tweak_vm_reserve(0, 8192, RW, TWEAK_VM_COMMIT);
     CHECK(rc > 0 && *(volatile long *)rc == 0);
-    long regions[256]; /* VM_REGION_MAX */
+    static long regions[2048]; /* VM_REGION_MAX */
     int n = 0;
     long r;
     while ((r = tweak_vm_reserve(0, 4096, RW, 0)) > 0) {
-        CHECK(n < 256);
+        CHECK(n < 2048);
         regions[n++] = r;
     }
-    CHECK(r == -TWEAK_ERR_NOMEM && n > 200);
+    CHECK(r == -TWEAK_ERR_NOMEM && n > 2000);
     for (int i = 0; i < n; i++) CHECK(tweak_vm_release((unsigned long)regions[i]) == 0);
     CHECK(tweak_vm_release((unsigned long)rc) == 0);
     say("m4: vm\n");

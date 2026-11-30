@@ -1151,7 +1151,7 @@ static void test_namespace_full(void) {
     i64 h[NAMESPACE_CAP];
     int made = 0;
     char nm[8];
-    nm[4] = 0;
+    nm[5] = 0;
     struct { u64 cls; int n; u64 a0, a1; } plan[] = {
         {TWEAK_NS_EVENT, EVENT_CAP, 0, 0}, {TWEAK_NS_SECTION, NS_FULL_SECTIONS, 4096, 0},
         {TWEAK_NS_MUTEX, MUTEX_CAP, 0, 0}};
@@ -1159,8 +1159,9 @@ static void test_namespace_full(void) {
         for (int i = 0; i < plan[g].n; i++) {
             nm[0] = 'f';
             nm[1] = (char)('A' + g);
-            nm[2] = (char)('a' + i / 26);
-            nm[3] = (char)('a' + i % 26);
+            nm[2] = (char)('a' + i / 676);
+            nm[3] = (char)('a' + i / 26 % 26);
+            nm[4] = (char)('a' + i % 26);
             i64 r = ns_create(p, nm, plan[g].cls, 0, plan[g].a0, plan[g].a1);
             CHECK(r > 0);
             if (r > 0) h[made++] = r;

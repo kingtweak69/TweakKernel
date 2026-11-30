@@ -19,7 +19,7 @@
 
 #define FILE_CAP 64 /* M9: was 16; a native root keeps more files open */
 #define FILE_MAX_BYTES (1ULL << 20) /* 1 MiB per RAM file */
-#define COMPLETION_CAP 16
+#define COMPLETION_CAP 64 /* 0.20.2: one per Node.js program and thread pool (was 16) */
 #define COMPLETION_Q 32
 
 /* M7: a file is either a RAM buffer (FILE_CREATE) or a read-only file on a

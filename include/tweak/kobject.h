@@ -157,8 +157,8 @@ typedef struct {
     u32 max;
 } KSemaphore;
 
-#define EVENT_CAP 32
-#define SEMAPHORE_CAP 16
+#define EVENT_CAP 1024 /* 0.20.2: Node.js events are kernel events (was 32) */
+#define SEMAPHORE_CAP 256 /* was 16 */
 
 KEvent *event_create(int manual, int initial);
 /* Both return the previous state. */
@@ -174,7 +174,7 @@ u32 sync_live_semaphores(void);
  * count; signaled when unowned (or, for its owner, always). Only the owner
  * can release. A thread that terminates while owning a mutex abandons it:
  * ownership is cleared and the next acquirer is told (WAIT_ABANDONED). */
-#define MUTEX_CAP 32
+#define MUTEX_CAP 256 /* was 32 */
 #define MUTEX_RECURSION_MAX 0xFFFFu
 typedef struct KMutex {
     KObject obj;
@@ -200,7 +200,7 @@ u32 sync_live_mutexes(void);
  * namespace_forget runs from an object's destroy so the entry disappears
  * exactly when the object does. Lookups are therefore never stale and an id
  * can never be resurrected. */
-#define NAMESPACE_CAP 256 /* 0.20.2: inherited sections are named (was 64) */
+#define NAMESPACE_CAP 1536 /* 0.20.2: inherited sections and every named event (was 64) */
 #define NAME_MAX 64
 /* Registers o under name (NUL-terminated, already validated) if free. 0 and
  * the slot, -1 on a full table. */
