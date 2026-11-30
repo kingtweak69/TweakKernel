@@ -23,7 +23,7 @@
  * or waiters reference it).
  */
 
-#define PROC_CAP 8
+#define PROC_CAP 32 /* accept.c keeps 32-bit slot masks */
 #define THREAD_CAP 128
 #define PROC_THREAD_MAX 64
 _Static_assert(THREAD_CAP <= SCHED_SLOTS_MAX, "the scheduler takes the whole thread table");
