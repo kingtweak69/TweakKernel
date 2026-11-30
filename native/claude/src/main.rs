@@ -41,6 +41,10 @@ fn main() -> i32 {
     }
     // The terminal is Node.js's console (TweakWin's k32_console.c).
     cmd.env("TWEAKWIN_CONSOLE=1");
+    // Claude Code's Bash tool runs busybox-w32, which imports a few Win32
+    // calls TweakWin has not written yet: load it anyway, and name the
+    // import if one is ever called (it exits 127 then).
+    cmd.env("TWEAKWIN_MISSING_STUBS=1");
     for slot in 0..3 {
         cmd.handle(slot, tweak_rt::start::inherited(slot));
     }
