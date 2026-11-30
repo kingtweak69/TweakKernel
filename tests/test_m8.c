@@ -667,7 +667,7 @@ static void test_sys_pipe(void) {
     CHECK(SYS2(TWEAK_SYS_WAIT_ONE, ids[1], 0) == 0 && SYS3(TWEAK_SYS_PIPE_WRITE, ids[1], buf, 1) == -TWEAK_ERR_STATE);
     CHECK(SYS1(TWEAK_SYS_CLOSE, ids[1]) == 0 && pipe_live_count() == 0);
     /* Pool exhaustion, then recovery (the handle table limit grows first). */
-    CHECK(SYS1(TWEAK_SYS_HANDLE_LIMIT, 256) >= 16);
+    CHECK(SYS1(TWEAK_SYS_HANDLE_LIMIT, 4 * PIPE_CAP) >= 16);
     int made = 0;
     i64 all[2 * PIPE_CAP];
     while (made < PIPE_CAP + 1 && SYS1(TWEAK_SYS_PIPE_CREATE, ids) == 0) {

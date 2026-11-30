@@ -12,7 +12,7 @@
  * Concurrency: UP, non-preemptible. SMP needs a per-pipe lock across the
  * ring and both end counts (LOCK_DISPATCH ordering, like completions). */
 
-#define PIPE_CAP 32
+#define PIPE_CAP 128 /* 0.20.2: shells and Node.js child processes (was 32) */
 
 typedef struct KPipe KPipe;
 

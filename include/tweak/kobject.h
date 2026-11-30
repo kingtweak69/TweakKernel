@@ -200,7 +200,7 @@ u32 sync_live_mutexes(void);
  * namespace_forget runs from an object's destroy so the entry disappears
  * exactly when the object does. Lookups are therefore never stale and an id
  * can never be resurrected. */
-#define NAMESPACE_CAP 64
+#define NAMESPACE_CAP 256 /* 0.20.2: inherited sections are named (was 64) */
 #define NAME_MAX 64
 /* Registers o under name (NUL-terminated, already validated) if free. 0 and
  * the slot, -1 on a full table. */

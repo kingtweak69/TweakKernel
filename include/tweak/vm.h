@@ -28,7 +28,7 @@
 #define TWEAK_VM_RESERVE_MAX (64ULL << 30)
 #define TWEAK_VM_COMMIT_MAX (16ULL << 20)
 
-#define SECTION_CAP 16
+#define SECTION_CAP 200 /* 0.20.2: busybox-w32 shares a section with each subshell (was 16) */
 #define SECTION_MAX_BYTES (4ULL << 20)
 
 /* VR_IMAGE (M7): a private, per-process copy of a PE image made by
