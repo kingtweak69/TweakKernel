@@ -39,6 +39,8 @@ fn main() -> i32 {
     for kv in tweak_rt::start::env() {
         cmd.env(kv);
     }
+    // The terminal is Node.js's console (TweakWin's k32_console.c).
+    cmd.env("TWEAKWIN_CONSOLE=1");
     for slot in 0..3 {
         cmd.handle(slot, tweak_rt::start::inherited(slot));
     }

@@ -482,20 +482,29 @@ impl Shell {
             Ok(p) => p,
             Err(e) => return self.error("pipe", e),
         };
-        let child = Command::new(path)
-            .args(args)
+        // 0.20.2: an interactive program (claude) reads the terminal itself:
+        // it gets the input as its stdin, and this shell stops reading it
+        // (Ctrl+C included) until the program ends.
+        let interactive = self.stdin != 0 && path.rsplit('/').next() == Some("claude");
+        let mut cmd = Command::new(path);
+        cmd.args(args)
             .env("TWEAKOS=native")
             .env(&renv)
             .env(&home)
             .handle(1, wr.0.raw())
-            .handle(2, wr.0.raw())
-            .spawn();
+            .handle(2, wr.0.raw());
+        if interactive {
+            cmd.handle(0, self.stdin);
+        }
+        let child = cmd.spawn();
         drop(wr);
         let child = match child {
             Ok(c) => c,
             Err(e) => return self.error(path, e),
         };
-        let kh = if self.stdin != 0 {
+        let kh = if interactive {
+            0
+        } else if self.stdin != 0 {
             self.stdin
         } else {
             self.kbd.as_ref().map(|k| k.handle()).unwrap_or(0)
