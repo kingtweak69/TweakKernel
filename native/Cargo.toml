@@ -3,7 +3,7 @@
 # static PIE executables, which TweakKernel's PROCESS_SPAWN loads.
 [workspace]
 resolver = "3"
-members = ["tweak-rt", "init", "tsh", "hello", "nvfw", "gpu", "net", "mtfw", "nc"]
+members = ["tweak-rt", "init", "tsh", "hello", "nvfw", "gpu", "net", "mtfw", "nc", "claude"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,60 @@
+//! claude: Claude Code on TweakOS Native. Runs Claude Code (cli.js) under
+//! Node.js (node.exe) through TweakWin, on this program's own input and
+//! output, with the arguments given:
+//!
+//!   claude --version
+//!   claude -p "say hi"
+//!
+//! Files: /Users/node.exe, /Users/cc/cli.js (Claude Code 2.1.112, the last
+//! release that is a Node.js script). Settings for every Windows program
+//! (CLAUDE_CODE_GIT_BASH_PATH, the login token) go in
+//! /TweakOS/Config/tweakwin.env, NAME=VALUE lines.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use tweak_rt::process::Command;
+use tweak_rt::{fs, println};
+
+const TWEAKWIN: &str = "/TweakOS/System/tweakwin";
+const TWEAKWIN_DEV: &str = "/TweakOS/System/tweakwin-dev";
+const NODE: &str = "/Users/node.exe";
+const CLI: &str = "/Users/cc/cli.js";
+
+fn main() -> i32 {
+    for need in [NODE, CLI] {
+        if fs::stat(need).is_err() {
+            println!("claude: {} is missing", need);
+            return 2;
+        }
+    }
+    // A newer TweakWin delivered over the remote link wins.
+    let tweakwin = if fs::stat(TWEAKWIN_DEV).is_ok() { TWEAKWIN_DEV } else { TWEAKWIN };
+    let user: Vec<&str> = tweak_rt::start::args().skip(1).collect();
+    let mut cmd = Command::new(tweakwin);
+    cmd.args(&["run", "--env", "DISABLE_AUTOUPDATER=1", NODE, CLI]).args(&user);
+    for kv in tweak_rt::start::env() {
+        cmd.env(kv);
+    }
+    for slot in 0..3 {
+        cmd.handle(slot, tweak_rt::start::inherited(slot));
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            println!("claude: {}: {}", tweakwin, e.as_str());
+            return 1;
+        }
+    };
+    match child.wait() {
+        Ok(st) => st.code as i32,
+        Err(e) => {
+            println!("claude: {}", e.as_str());
+            1
+        }
+    }
+}
+tweak_rt::entry!(main);

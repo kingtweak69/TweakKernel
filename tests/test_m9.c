@@ -147,7 +147,7 @@ static void test_syscalls(void) {
     TweakDirEntry de;
     memcpy(g_path, "TweakOS/System", 14);
     while (sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 14, n, (u64)(uptr)out, sizeof(de)) == 1) n++;
-    CHECK(n == 8); /* init tsh hello gpu net nc tkldr.dll version.txt */
+    CHECK(n == 9); /* init tsh hello gpu net nc claude tkldr.dll version.txt */
     memcpy(&de, out, sizeof(de));
     memcpy(g_path, "TweakOS/System/init", 19);
     CHECK(sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 19, 0, (u64)(uptr)out, sizeof(de)) == -TWEAK_ERR_INVAL);
