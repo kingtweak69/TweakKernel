@@ -21,7 +21,7 @@
  * CPU running the address space before frames are freed.
  */
 
-#define VM_REGION_MAX 256
+#define VM_REGION_MAX 2048 /* 0.20.2: V8 reserves hundreds of small blocks (was 256) */
 #define TWEAK_VM_MIN 0x0000000000010000ULL
 #define TWEAK_VM_DEFAULT 0x0000000010000000ULL
 #define TWEAK_VM_LIMIT 0x00007FFFFFFF0000ULL
