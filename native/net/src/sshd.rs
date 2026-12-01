@@ -290,7 +290,11 @@ impl Sshd {
             if st == tcp::State::Listen {
                 continue;
             }
-            let peer = net.sockets.get::<tcp::Socket>(h).remote_endpoint().map(|ep| ep.addr);
+            let peer = net
+                .sockets
+                .get::<tcp::Socket>(h)
+                .remote_endpoint()
+                .map(|ep| ep.addr);
             let waiting_from_peer = self
                 .conns
                 .iter()

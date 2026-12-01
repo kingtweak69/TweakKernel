@@ -617,16 +617,33 @@ impl Drop for Tcp<'_> {
 /// Where a download's body goes.
 enum Sink {
     /// The screen: the first lines of a text body.
-    Screen {
-        shown: Vec<u8>,
-    },
+    Screen { shown: Vec<u8> },
     File {
         file: fs::File,
         path: String,
+        /// Body bytes not yet written: the file grows 1 MiB at a time
+        /// (one TweakFS write per 16 KiB read made big downloads crawl).
+        pending: Vec<u8>,
     },
 }
 
 impl Sink {
+    /// Writes what is still buffered.
+    fn flush(&mut self) -> Result<(), String> {
+        if let Sink::File {
+            file,
+            path,
+            pending,
+        } = self
+            && !pending.is_empty()
+        {
+            file.append(pending)
+                .map_err(|e| format!("{}: {}", path, e.as_str()))?;
+            pending.clear();
+        }
+        Ok(())
+    }
+
     fn write(&mut self, data: &[u8], total: u64) -> Result<(), String> {
         match self {
             Sink::Screen { shown } => {
@@ -634,9 +651,17 @@ impl Sink {
                 shown.extend_from_slice(&data[..room.min(data.len())]);
                 Ok(())
             }
-            Sink::File { file, path } => {
-                file.append(data)
-                    .map_err(|e| format!("{}: {}", path, e.as_str()))?;
+            Sink::File {
+                file,
+                path,
+                pending,
+            } => {
+                pending.extend_from_slice(data);
+                if pending.len() >= 1 << 20 {
+                    file.append(pending)
+                        .map_err(|e| format!("{}: {}", path, e.as_str()))?;
+                    pending.clear();
+                }
                 let mib = 1 << 20;
                 if total / mib != (total - data.len() as u64) / mib {
                     println!("net: {} MiB", total / mib);
@@ -731,6 +756,7 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
             Sink::File {
                 file,
                 path: path.clone(),
+                pending: Vec::new(),
             }
         }
         None => Sink::Screen { shown: Vec::new() },
@@ -780,6 +806,7 @@ fn get(net: &mut Net, url: &str, opts: &GetOptions) -> Result<(), String> {
             );
             continue;
         }
+        sink.flush()?;
         match &sink {
             Sink::Screen { shown } => {
                 let text = String::from_utf8_lossy(shown);
