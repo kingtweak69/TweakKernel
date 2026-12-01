@@ -72,6 +72,35 @@ fn ring_write(bytes: &[u8]) {
 
 /// Marks the service alive (from every network poll, so long requests do
 /// not look like a hang). Nothing outside the service.
+// 0.20.3: what the service keeps doing while one of its own requests runs
+// (a long `net get`): the SSH sessions and other programs' connections,
+// which would otherwise freeze until the request ends. Set by `serve` to
+// its own state; `background` is called from the transfer loops.
+static mut BG_SSHD: *mut Option<crate::sshd::Sshd> = core::ptr::null_mut();
+static mut BG_SOCKD: *mut Option<crate::sockd::Sockd> = core::ptr::null_mut();
+static mut BG_BUSY: bool = false;
+static mut BG_LAST: u64 = 0;
+
+/// Runs the SSH server and the socket service for a moment from inside a
+/// request (at most once per tick; never nested).
+pub fn background(n: &mut crate::Net) {
+    unsafe {
+        if BG_BUSY || BG_SSHD.is_null() || BG_LAST == time::ticks() {
+            return;
+        }
+        BG_BUSY = true;
+        BG_LAST = time::ticks();
+        beat();
+        if let Some(sd) = (*BG_SOCKD).as_mut() {
+            sd.tick(n);
+        }
+        if let Some(s) = (*BG_SSHD).as_mut() {
+            s.tick(n);
+        }
+        BG_BUSY = false;
+    }
+}
+
 pub fn beat() {
     let base = unsafe { BASE } as *mut u8;
     if !base.is_null() {
@@ -126,6 +155,10 @@ pub fn serve(retry: bool) -> i32 {
     // as long as the service, so a client never waits on a missing name.
     let mut sockd = crate::sockd::Sockd::new();
     let mut sshd_try = 0u64;
+    unsafe {
+        BG_SSHD = core::ptr::addr_of_mut!(sshd);
+        BG_SOCKD = core::ptr::addr_of_mut!(sockd);
+    }
     loop {
         beat(base);
         if a32(base, QUIT).load(Ordering::Acquire) != 0 {

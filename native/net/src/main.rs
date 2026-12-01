@@ -562,6 +562,7 @@ impl Stream for Tcp<'_> {
                 0
             };
             data = &data[n..];
+            crate::service::background(self.net);
             if n > 0 {
                 idle_end = time::ticks() + IDLE_TICKS;
             } else if time::ticks() >= idle_end {
@@ -578,6 +579,7 @@ impl Stream for Tcp<'_> {
         let end = time::ticks() + IDLE_TICKS;
         loop {
             self.net.poll();
+            crate::service::background(self.net);
             let s = self.net.sockets.get_mut::<tcp::Socket>(self.h);
             if s.can_recv() {
                 let n = s.recv_slice(buf).map_err(|e| format!("recv: {:?}", e))?;
