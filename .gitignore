@@ -7,3 +7,4 @@ build/
 .DS_Store
 native/target/
 __pycache__/
+native/tweakbrowser/target/

@@ -1,0 +1,31 @@
+# TweakBrowser on TweakOS Native: tweakbrowser-shell (the whole browser)
+# in a TweakDesktop window through the TweakOS window protocol. Its own
+# workspace: the engine comes from the TweakBrowser checkout next to this
+# repository (TWEAKBROWSER_DIR in TweakDesktop's usb.sh, ../tweakbrowser
+# by default), which TweakKernel's CI does not have.
+[package]
+name = "tweakbrowser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "LicenseRef-TweakOS-Proprietary"
+publish = false
+
+[workspace]
+
+[dependencies]
+tweak-rt = { path = "../tweak-rt" }
+tweakbrowser-shell = { path = "../../../tweakbrowser/crates/tweakbrowser-shell" }
+tweakbrowser-text = { path = "../../../tweakbrowser/crates/tweakbrowser-text" }
+tweakbrowser-tls = { path = "../../../tweakbrowser/crates/tweakbrowser-tls" }
+tweakbrowser-url = { path = "../../../tweakbrowser/crates/tweakbrowser-url" }
+tweakbrowser-paint = { path = "../../../tweakbrowser/crates/tweakbrowser-paint" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+debug = false

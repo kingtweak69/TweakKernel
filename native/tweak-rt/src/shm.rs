@@ -149,3 +149,39 @@ impl Mutex {
         }
     }
 }
+
+const CLASS_EVENT: u64 = 4;
+const RIGHT_SIGNAL: u64 = 64;
+const EVENT_SET: u64 = 27;
+
+/// A named event another program created, opened to signal it (TweakDesktop's
+/// window protocol wakes the desktop this way).
+pub struct Event {
+    handle: crate::handle::Handle,
+}
+
+impl Event {
+    pub fn open(name: &str) -> crate::Result<Event> {
+        let h = error::check(unsafe {
+            sys::call6(
+                NS_OPEN,
+                name.as_ptr() as u64,
+                name.len() as u64,
+                CLASS_EVENT,
+                RIGHT_SIGNAL,
+                0,
+                0,
+            )
+        })?;
+        Ok(Event {
+            handle: unsafe { crate::handle::Handle::from_raw(h) },
+        })
+    }
+
+    /// Signals it.
+    pub fn set(&self) {
+        unsafe {
+            sys::call(EVENT_SET, self.handle.raw() as u64, 0, 0);
+        }
+    }
+}

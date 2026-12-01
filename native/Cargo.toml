@@ -4,6 +4,9 @@
 [workspace]
 resolver = "3"
 members = ["tweak-rt", "init", "tsh", "hello", "nvfw", "gpu", "net", "mtfw", "nc", "claude"]
+# TweakBrowser's window on TweakOS Native: built from the TweakBrowser
+# checkout next to this one (TweakDesktop's usb.sh), so not a member.
+exclude = ["tweakbrowser"]
 
 [workspace.package]
 version = "0.1.0"
