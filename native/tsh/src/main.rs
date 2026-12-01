@@ -487,10 +487,7 @@ impl Shell {
         // (Ctrl+C included) until the program ends.
         let interactive = self.stdin != 0 && path.rsplit('/').next() == Some("claude");
         let mut cmd = Command::new(path);
-        cmd.args(args)
-            .env("TWEAKOS=native")
-            .env(&renv)
-            .env(&home);
+        cmd.args(args).env("TWEAKOS=native").env(&renv).env(&home);
         // The terminal's size (an SSH session's sshd passes it on).
         let size: Vec<String> = ["TWEAKWIN_COLUMNS", "TWEAKWIN_LINES"]
             .iter()
@@ -499,9 +496,7 @@ impl Shell {
         for kv in &size {
             cmd.env(kv);
         }
-        cmd
-            .handle(1, wr.0.raw())
-            .handle(2, wr.0.raw());
+        cmd.handle(1, wr.0.raw()).handle(2, wr.0.raw());
         if interactive {
             cmd.handle(0, self.stdin);
         }
@@ -520,6 +515,8 @@ impl Shell {
         };
         let mut buf = [0u8; 1024];
         let mut last_cr = false;
+        // The debug log still mirrors the program's output line by line.
+        let mut logline: Vec<u8> = Vec::new();
         loop {
             let hs = [rd.0.raw(), kh];
             let n = if kh != 0 { 2 } else { 1 };
@@ -550,6 +547,12 @@ impl Shell {
                         }
                         last_cr = b == b'\r';
                         self.con.cx = if b == b'\n' || b == b'\r' { 0 } else { 1 };
+                        if b == b'\n' {
+                            log!("tsh-stdio| {}", String::from_utf8_lossy(&logline));
+                            logline.clear();
+                        } else if b >= 0x20 && logline.len() < 512 {
+                            logline.push(b);
+                        }
                     }
                     self.con.flush();
                 }
@@ -561,6 +564,9 @@ impl Shell {
                 Ok(None) => {}
                 Err(e) => return self.error("read", e),
             }
+        }
+        if !logline.is_empty() {
+            log!("tsh-stdio| {}", String::from_utf8_lossy(&logline));
         }
         if self.con.cx != 0 {
             self.con.put('\n');
@@ -690,8 +696,9 @@ impl Shell {
             .line("  sleep <s>       wait up to 60 seconds (keys typed meanwhile are kept)");
         self.con
             .line("  clock [zone <Area/City> | rtc local|utc | zones]   time zone, hardware clock");
-        self.con
-            .line("  kernel update <file>   the next boot's kernel (no reinstall)   reboot   restart");
+        self.con.line(
+            "  kernel update <file>   the next boot's kernel (no reinstall)   reboot   restart",
+        );
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
