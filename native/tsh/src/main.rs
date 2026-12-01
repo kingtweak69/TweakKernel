@@ -519,6 +519,7 @@ impl Shell {
             self.kbd.as_ref().map(|k| k.handle()).unwrap_or(0)
         };
         let mut buf = [0u8; 1024];
+        let mut last_cr = false;
         loop {
             let hs = [rd.0.raw(), kh];
             let n = if kh != 0 { 2 } else { 1 };
@@ -535,6 +536,23 @@ impl Shell {
             }
             match pipe::try_read_raw(rd.0.raw(), &mut buf) {
                 Ok(Some(0)) => break,
+                Ok(Some(n)) if self.con.out != 0 => {
+                    /* A terminal over SSH: the bytes as the program wrote
+                     * them (carriage returns, tabs, escape sequences, UTF-8
+                     * split across reads). Only a bare LF becomes CR LF, as
+                     * a Windows console moves to the line's start on LF.
+                     * Claude Code's redraws need the CRs. */
+                    for &b in &buf[..n] {
+                        if b == b'\n' && !last_cr {
+                            self.con.emit(b"\r\n");
+                        } else {
+                            self.con.emit(&[b]);
+                        }
+                        last_cr = b == b'\r';
+                        self.con.cx = if b == b'\n' || b == b'\r' { 0 } else { 1 };
+                    }
+                    self.con.flush();
+                }
                 Ok(Some(n)) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
                     self.con.write(&text);
