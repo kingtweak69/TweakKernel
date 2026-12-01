@@ -33,12 +33,32 @@ fn main() -> i32 {
     }
     // A newer TweakWin delivered over the remote link wins.
     let tweakwin = if fs::stat(TWEAKWIN_DEV).is_ok() { TWEAKWIN_DEV } else { TWEAKWIN };
-    let user: Vec<&str> = tweak_rt::start::args().skip(1).collect();
+    let mut user: Vec<&str> = tweak_rt::start::args().skip(1).collect();
+    // Test knobs, first on the line: --tw-debug CATEGORIES (TweakWin's debug
+    // output), --node-script FILE (a script instead of Claude Code, through
+    // the same console).
+    let mut debug: Option<&str> = None;
+    let mut script: &str = CLI;
+    loop {
+        if user.len() >= 2 && user[0] == "--tw-debug" {
+            debug = Some(user[1]);
+            user.drain(..2);
+        } else if user.len() >= 2 && user[0] == "--node-script" {
+            script = user[1];
+            user.drain(..2);
+        } else {
+            break;
+        }
+    }
     let mut cmd = Command::new(tweakwin);
+    cmd.arg("run");
+    if let Some(d) = debug {
+        cmd.args(&["--debug", d]);
+    }
     // tsh does not pass its directory on: Claude Code starts in the user's
     // folder, as a Windows terminal does (from C:\ it would index the whole
     // TweakOS root first).
-    cmd.args(&["run", "--cwd", "C:\\Users\\TweakUser", "--env", "DISABLE_AUTOUPDATER=1", NODE, CLI])
+    cmd.args(&["--cwd", "C:\\Users\\TweakUser", "--env", "DISABLE_AUTOUPDATER=1", NODE, script])
         .args(&user);
     for kv in tweak_rt::start::env() {
         cmd.env(kv);
