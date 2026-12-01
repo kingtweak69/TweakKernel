@@ -361,6 +361,9 @@ struct Channel {
     local_window: u32,
     shell: Option<Shell>,
     pty: bool,
+    /// The client terminal's size (pty-req), 0 when not given.
+    cols: u32,
+    rows: u32,
     closed_sent: bool,
     /// Shell output not yet sent (the client's window was full).
     pending: Vec<u8>,
@@ -843,6 +846,8 @@ impl Conn {
                     local_window: OUR_WINDOW,
                     shell: None,
                     pty: false,
+                    cols: 0,
+                    rows: 0,
                     closed_sent: false,
                     pending: Vec::new(),
                 });
@@ -863,6 +868,14 @@ impl Conn {
                 let peer = ch.peer;
                 let ok = match kind {
                     b"pty-req" => {
+                        // TERM, then the size in characters (RFC 4254 6.2).
+                        let _term = r.str();
+                        let cols = r.u32().unwrap_or(0);
+                        let rows = r.u32().unwrap_or(0);
+                        if (10..1000).contains(&cols) && (5..1000).contains(&rows) {
+                            ch.cols = cols;
+                            ch.rows = rows;
+                        }
                         ch.pty = true;
                         true
                     }
@@ -873,7 +886,7 @@ impl Conn {
                         } else {
                             None
                         };
-                        match spawn(script.as_deref()) {
+                        match spawn(script.as_deref(), ch.cols, ch.rows) {
                             Ok(sh) => {
                                 ch.shell = Some(sh);
                                 true
@@ -1025,16 +1038,22 @@ impl Conn {
 }
 
 /// `tsh --stdio`: interactive, or running `script` and exiting.
-fn spawn(script: Option<&str>) -> Result<Shell, String> {
+fn spawn(script: Option<&str>, cols: u32, rows: u32) -> Result<Shell, String> {
     let (in_rd, in_wr) = pipe::pipe().map_err(|e| format!("pipe: {}", e.as_str()))?;
     let (out_rd, out_wr) = pipe::pipe().map_err(|e| format!("pipe: {}", e.as_str()))?;
     let root = fs::root_volume();
     let path = format!("{}:/TweakOS/System/tsh", root);
     let root_env = format!("TWEAKOS_ROOT={}", root);
-    let child = Command::new(&path)
-        .arg("--stdio")
-        .env("TWEAKOS=native")
-        .env(&root_env)
+    // The terminal's size, for programs that draw full-screen (Claude Code
+    // through TweakWin's console).
+    let cols_env = format!("TWEAKWIN_COLUMNS={}", cols);
+    let rows_env = format!("TWEAKWIN_LINES={}", rows);
+    let mut cmd = Command::new(&path);
+    cmd.arg("--stdio").env("TWEAKOS=native").env(&root_env);
+    if cols != 0 && rows != 0 {
+        cmd.env(&cols_env).env(&rows_env);
+    }
+    let child = cmd
         .handle(0, in_rd.0.raw())
         .handle(1, out_wr.0.raw())
         .handle(2, out_wr.0.raw())

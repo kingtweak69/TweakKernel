@@ -490,7 +490,16 @@ impl Shell {
         cmd.args(args)
             .env("TWEAKOS=native")
             .env(&renv)
-            .env(&home)
+            .env(&home);
+        // The terminal's size (an SSH session's sshd passes it on).
+        let size: Vec<String> = ["TWEAKWIN_COLUMNS", "TWEAKWIN_LINES"]
+            .iter()
+            .filter_map(|k| tweak_rt::start::var(k).map(|v| alloc::format!("{}={}", k, v)))
+            .collect();
+        for kv in &size {
+            cmd.env(kv);
+        }
+        cmd
             .handle(1, wr.0.raw())
             .handle(2, wr.0.raw());
         if interactive {
