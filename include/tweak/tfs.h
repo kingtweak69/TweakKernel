@@ -179,6 +179,13 @@ typedef struct {
     u64 cache_blk[4];
     u8 *cache_data[4];
     u32 cache_next;
+    /* 0.20.2: committed blocks as on the device, TFS_BC_SETS x TFS_BC_WAYS
+     * (8 MB): directory and metadata reads came from the disk every time
+     * (tens of milliseconds per path on a VPS). Write-through. */
+    u64 *bc_blk;
+    u8 **bc_data;
+    u32 *bc_used;
+    u32 bc_clock;
     u64 commits;
     /* the rollback this mount performed (scheduled or a failed trial): its
      * id and result; and whether this boot is a trial (boots left) */

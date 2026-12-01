@@ -105,8 +105,102 @@ static void list_clear(TfsList *l) {
 
 /* ---------------------------------------------------------- blocks */
 
-static int dev_read(TfsVol *v, u64 blk, void *buf) {
+#define TFS_BC_SETS 512u
+#define TFS_BC_WAYS 4u
+
+static int dev_read_raw(TfsVol *v, u64 blk, void *buf) {
     return v->dev.read(v->dev.ctx, v->base + blk * TFS_SECTORS_PER_BLOCK, TFS_SECTORS_PER_BLOCK, buf) ? TFS_E_IO : 0;
+}
+
+static void bc_init(TfsVol *v) {
+    const u32 n = TFS_BC_SETS * TFS_BC_WAYS;
+    v->bc_blk = kmalloc(n * sizeof(u64));
+    v->bc_data = kmalloc(n * sizeof(u8 *));
+    v->bc_used = kmalloc(n * sizeof(u32));
+    if (!v->bc_blk || !v->bc_data || !v->bc_used) {
+        kfree(v->bc_blk);
+        kfree(v->bc_data);
+        kfree(v->bc_used);
+        v->bc_blk = 0;
+        v->bc_data = 0;
+        v->bc_used = 0;
+        return;
+    }
+    for (u32 i = 0; i < n; i++) {
+        v->bc_blk[i] = ~0ULL;
+        v->bc_data[i] = 0;
+        v->bc_used[i] = 0;
+    }
+    v->bc_clock = 0;
+}
+
+static void bc_free(TfsVol *v) {
+    if (v->bc_data) {
+        for (u32 i = 0; i < TFS_BC_SETS * TFS_BC_WAYS; i++) {
+            kfree(v->bc_data[i]);
+        }
+    }
+    kfree(v->bc_blk);
+    kfree(v->bc_data);
+    kfree(v->bc_used);
+    v->bc_blk = 0;
+    v->bc_data = 0;
+    v->bc_used = 0;
+}
+
+/* The way holding blk, or -1. */
+static int bc_find(TfsVol *v, u64 blk) {
+    u32 set = (u32)(blk % TFS_BC_SETS) * TFS_BC_WAYS;
+    for (u32 w = 0; w < TFS_BC_WAYS; w++) {
+        if (v->bc_blk[set + w] == blk) {
+            return (int)(set + w);
+        }
+    }
+    return -1;
+}
+
+/* Records blk's device contents (after a read or a write). */
+static void bc_put(TfsVol *v, u64 blk, const void *data) {
+    if (!v->bc_blk) {
+        return;
+    }
+    int at = bc_find(v, blk);
+    if (at < 0) {
+        u32 set = (u32)(blk % TFS_BC_SETS) * TFS_BC_WAYS;
+        u32 pick = set;
+        for (u32 w = 1; w < TFS_BC_WAYS; w++) {
+            if (v->bc_used[set + w] < v->bc_used[pick]) {
+                pick = set + w;
+            }
+        }
+        if (!v->bc_data[pick]) {
+            v->bc_data[pick] = kmalloc(BLK);
+            if (!v->bc_data[pick]) {
+                return;
+            }
+        }
+        at = (int)pick;
+    }
+    v->bc_blk[at] = ~0ULL;
+    tweak_memcpy(v->bc_data[at], data, BLK);
+    v->bc_blk[at] = blk;
+    v->bc_used[at] = ++v->bc_clock;
+}
+
+static int dev_read(TfsVol *v, u64 blk, void *buf) {
+    if (v->bc_blk) {
+        int at = bc_find(v, blk);
+        if (at >= 0) {
+            tweak_memcpy(buf, v->bc_data[at], BLK);
+            v->bc_used[at] = ++v->bc_clock;
+            return 0;
+        }
+    }
+    int rc = dev_read_raw(v, blk, buf);
+    if (rc == 0) {
+        bc_put(v, blk, buf);
+    }
+    return rc;
 }
 
 static TfsBuf *dirty_find(TfsVol *v, u64 blk) {
@@ -917,7 +1011,7 @@ i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len) {
         if (!b) {
             tweak_memset(out + done, 0, chunk);
         } else if (chunk == BLK && !dirty_find(v, b)) {
-            rc = dev_read(v, b, out + done); /* whole block: skip the cache */
+            rc = dev_read_raw(v, b, out + done); /* whole file block: past both caches */
             if (rc) {
                 return rc;
             }
@@ -1140,6 +1234,9 @@ settled:
                 v->writable = 0;
                 return abort_txn(v, TFS_E_IO);
             }
+            if (v->bc_blk && bc_find(v, b->blk) >= 0) {
+                bc_put(v, b->blk, b->data); /* only blocks already cached: data is not */
+            }
         }
     }
     if (v->dev.flush && v->dev.flush(v->dev.ctx)) {
@@ -1149,6 +1246,12 @@ settled:
     v->sb.crc = 0;
     v->sb.crc = tfs_crc32(&v->sb, TFS_BLOCK - 4);
     u64 slot = v->sb.generation % 2;
+    if (v->bc_blk) {
+        int at = bc_find(v, slot);
+        if (at >= 0) {
+            v->bc_blk[at] = ~0ULL; /* the superblock is re-read from the device */
+        }
+    }
     if (v->dev.write(v->dev.ctx, v->base + slot * TFS_SECTORS_PER_BLOCK, TFS_SECTORS_PER_BLOCK, &v->sb) ||
         (v->dev.flush && v->dev.flush(v->dev.ctx))) {
         /* The new superblock may or may not be on disk; either way the
@@ -2046,6 +2149,7 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
     for (u32 i = 0; i < 4; i++) {
         v->cache_blk[i] = ~0ULL;
     }
+    bc_init(v);
     /* The root must exist and be a directory. */
     TfsInode root;
     if (inode_get(v, TFS_ROOT_INO, &root) != 0 || root.type != TFS_DIR) {
@@ -2089,6 +2193,7 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
 
 void tfs_unmount(TfsVol *v) {
     txn_clear(v);
+    bc_free(v);
     for (u32 i = 0; i < 4; i++) {
         kfree(v->cache_data[i]);
         v->cache_data[i] = 0;
