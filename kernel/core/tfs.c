@@ -105,6 +105,7 @@ static void list_clear(TfsList *l) {
 
 /* ---------------------------------------------------------- blocks */
 
+#define TFS_READ_RUN 64u /* blocks per device request on file reads */
 #define TFS_BC_SETS 512u
 #define TFS_BC_WAYS 4u
 
@@ -1011,10 +1012,26 @@ i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len) {
         if (!b) {
             tweak_memset(out + done, 0, chunk);
         } else if (chunk == BLK && !dirty_find(v, b)) {
-            rc = dev_read_raw(v, b, out + done); /* whole file block: past both caches */
+            /* Whole file blocks, past both caches: a run of them that lies
+             * contiguous on the device is one request (0.20.2: was one per
+             * block, ~20000 requests to load an 80 MB program). */
+            u64 run = 1;
+            while (run < TFS_READ_RUN && done + (run + 1) * BLK <= len) {
+                u64 nb = 0;
+                if (file_map(v, &n, pos / BLK + run, &nb) || nb != b + run || dirty_find(v, nb)) {
+                    break;
+                }
+                run++;
+            }
+            rc = v->dev.read(v->dev.ctx, v->base + b * TFS_SECTORS_PER_BLOCK, (u32)(run * TFS_SECTORS_PER_BLOCK),
+                             out + done)
+                     ? TFS_E_IO
+                     : 0;
             if (rc) {
                 return rc;
             }
+            done += run * BLK;
+            continue;
         } else {
             const u8 *d;
             rc = get_block(v, b, &d);

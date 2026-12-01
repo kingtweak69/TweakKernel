@@ -13,7 +13,19 @@
 
 static KFile g_file[FILE_CAP];
 /* Bounce buffer between a volume read and the user copy (UP: one caller). */
-static u8 g_bounce[4096];
+/* Volume reads stream through this; 256 KiB (0.20.2, was 4 KiB) so TweakFS
+ * can read runs of blocks in one device request. From the heap on first
+ * use: the kernel's static size is bounded by the UEFI loader. */
+#define BOUNCE_BYTES (256u << 10)
+static u8 g_bounce_small[4096];
+static u8 *g_bounce_big;
+static u8 *bounce(u64 *cap) {
+    if (!g_bounce_big) {
+        g_bounce_big = kmalloc(BOUNCE_BYTES);
+    }
+    *cap = g_bounce_big ? BOUNCE_BYTES : sizeof(g_bounce_small);
+    return g_bounce_big ? g_bounce_big : g_bounce_small;
+}
 static KCompletion g_completion[COMPLETION_CAP];
 
 /* --------------------------------------------------------------- files */
@@ -224,16 +236,18 @@ i64 file_read(KFile *f, u64 cr3, u64 user, u64 len, u64 offset) {
         return -TWEAK_ERR_FAULT;
     }
     u64 done = 0;
+    u64 cap = 0;
+    u8 *bb = bounce(&cap);
     while (done < len) {
-        u64 n = len - done < sizeof(g_bounce) ? len - done : sizeof(g_bounce);
-        i64 got = file_read_kernel(f, offset + done, g_bounce, n);
+        u64 n = len - done < cap ? len - done : cap;
+        i64 got = file_read_kernel(f, offset + done, bb, n);
         if (got < 0) {
             return got;
         }
         if (got == 0) {
             break;
         }
-        if (copy_to_user(cr3, user + done, g_bounce, (u64)got) != 0) {
+        if (copy_to_user(cr3, user + done, bb, (u64)got) != 0) {
             return -TWEAK_ERR_FAULT;
         }
         done += (u64)got;
