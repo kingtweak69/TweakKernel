@@ -204,6 +204,30 @@ static int dev_read(TfsVol *v, u64 blk, void *buf) {
     return rc;
 }
 
+/* 0.21 batching: an undo entry for the operation in progress. A failed
+ * push marks the operation as not undoable (undo_on 2): if it then fails,
+ * the whole transaction goes, as without batching. */
+static void undo_push(TfsVol *v, TfsBuf *b, u8 *copy) {
+    if (v->nundo == v->capundo) {
+        u32 cap = v->capundo ? v->capundo * 2 : 32;
+        TfsUndo *nu = kmalloc((u64)cap * sizeof(TfsUndo));
+        if (!nu) {
+            v->undo_on = 2;
+            kfree(copy);
+            return;
+        }
+        if (v->undo) {
+            tweak_memcpy(nu, v->undo, (u64)v->nundo * sizeof(TfsUndo));
+            kfree(v->undo);
+        }
+        v->undo = nu;
+        v->capundo = cap;
+    }
+    v->undo[v->nundo].b = b;
+    v->undo[v->nundo].copy = copy;
+    v->nundo++;
+}
+
 static TfsBuf *dirty_find(TfsVol *v, u64 blk) {
     for (TfsBuf *b = v->dirty[blk % TFS_HASH]; b; b = b->next) {
         if (b->blk == blk) {
@@ -224,6 +248,8 @@ static TfsBuf *dirty_add(TfsVol *v, u64 blk) {
     tweak_memset(d, 0, BLK);
     b->blk = blk;
     b->data = d;
+    b->op = v->op;
+    b->saved = 0;
     b->next = v->dirty[blk % TFS_HASH];
     v->dirty[blk % TFS_HASH] = b;
     v->ndirty++;
@@ -236,9 +262,15 @@ static void dirty_drop(TfsVol *v, u64 blk) {
         TfsBuf *b = *pp;
         if (b->blk == blk) {
             *pp = b->next;
+            v->ndirty--;
+            if (v->undo_on == 1 && b->op != v->op) {
+                undo_push(v, b, 0); /* an earlier operation's block: kept for undo */
+                if (v->undo_on == 1) {
+                    return;
+                }
+            }
             kfree(b->data);
             kfree(b);
-            v->ndirty--;
             return;
         }
         pp = &b->next;
@@ -355,6 +387,16 @@ static int cow(TfsVol *v, u64 *slot, u8 **buf) {
     if (old) {
         TfsBuf *d = dirty_find(v, old);
         if (d) {
+            if (v->undo_on == 1 && d->op != v->op && d->saved != v->op) {
+                u8 *copy = kmalloc(BLK);
+                if (copy) {
+                    tweak_memcpy(copy, d->data, BLK);
+                    undo_push(v, d, copy);
+                } else {
+                    v->undo_on = 2;
+                }
+                d->saved = v->op;
+            }
             *buf = d->data;
             return 0;
         }
@@ -1140,6 +1182,20 @@ static void cache_forget(TfsVol *v, u64 blk) {
     }
 }
 
+/* The operation succeeded: its undo entries are not needed. */
+static void undo_forget(TfsVol *v) {
+    for (u32 i = 0; i < v->nundo; i++) {
+        if (v->undo[i].copy) {
+            kfree(v->undo[i].copy);
+        } else {
+            kfree(v->undo[i].b->data); /* dropped for good */
+            kfree(v->undo[i].b);
+        }
+    }
+    v->nundo = 0;
+    v->undo_on = 0;
+}
+
 static void txn_clear(TfsVol *v) {
     for (u32 h = 0; h < TFS_HASH; h++) {
         TfsBuf *b = v->dirty[h];
@@ -1155,11 +1211,23 @@ static void txn_clear(TfsVol *v) {
     v->grown = 0;
     list_clear(&v->frees);
     v->in_txn = 0;
+    v->pending = 0;
+    undo_forget(v);
 }
 
 static int begin(TfsVol *v) {
     if (!v->writable) {
         return TFS_E_ROFS;
+    }
+    v->op++;
+    if (v->in_txn && v->pending) {
+        /* Earlier operations are pending: this one must be undoable alone. */
+        v->undo_on = 1;
+        v->nundo = 0;
+        v->op_sb = v->sb;
+        v->op_frees = v->frees.n;
+        v->op_grown = v->grown;
+        v->op_hint = v->alloc_hint;
     }
     v->in_txn = 1;
     return 0;
@@ -1168,6 +1236,52 @@ static int begin(TfsVol *v) {
 static int abort_txn(TfsVol *v, int rc) {
     txn_clear(v);
     v->sb = v->committed;
+    return rc;
+}
+
+/* Undoes the operation in progress, keeping the pending ones before it. */
+static int abort_op(TfsVol *v, int rc) {
+    if (v->undo_on != 1) {
+        return abort_txn(v, rc);
+    }
+    for (u32 i = v->nundo; i-- > 0;) {
+        TfsBuf *b = v->undo[i].b;
+        if (v->undo[i].copy) {
+            tweak_memcpy(b->data, v->undo[i].copy, BLK);
+            kfree(v->undo[i].copy);
+        } else {
+            b->next = v->dirty[b->blk % TFS_HASH];
+            v->dirty[b->blk % TFS_HASH] = b;
+            v->ndirty++;
+        }
+    }
+    v->nundo = 0;
+    v->undo_on = 0;
+    /* The blocks this operation added go. */
+    for (u32 h = 0; h < TFS_HASH; h++) {
+        TfsBuf **pp = &v->dirty[h];
+        while (*pp) {
+            TfsBuf *b = *pp;
+            if (b->op == v->op) {
+                *pp = b->next;
+                kfree(b->data);
+                kfree(b);
+                v->ndirty--;
+            } else {
+                pp = &b->next;
+            }
+        }
+    }
+    v->sb = v->op_sb;
+    v->grown = v->op_grown;
+    v->alloc_hint = v->op_hint;
+    if (v->frees.n > v->op_frees) {
+        v->frees.n = v->op_frees;
+        tweak_memset(v->frees.hash, 0, (u64)v->frees.hcap * sizeof(u64));
+        for (u32 i = 0; i < v->frees.n; i++) {
+            hash_put(v->frees.hash, v->frees.hcap, v->frees.v[i]);
+        }
+    }
     return rc;
 }
 
@@ -1283,7 +1397,33 @@ settled:
 }
 
 static int finish(TfsVol *v, int rc) {
+    if (rc) {
+        return abort_op(v, rc);
+    }
+    undo_forget(v);
+    if (v->batch_max && v->ndirty < v->batch_max) {
+        v->pending = 1; /* tfs_sync commits it */
+        return 0;
+    }
+    return commit(v);
+}
+
+/* Snapshot operations: committed at once, never left pending. */
+static int finish_now(TfsVol *v, int rc) {
     return rc ? abort_txn(v, rc) : commit(v);
+}
+
+void tfs_batch(TfsVol *v, u32 max_dirty) {
+    tfs_sync(v);
+    v->batch_max = max_dirty;
+}
+
+int tfs_sync(TfsVol *v) {
+    if (!v->in_txn || !v->pending) {
+        return 0;
+    }
+    undo_forget(v);
+    return commit(v);
 }
 
 /* Grows the volume to fill `sectors` (its partition, after the partition
@@ -1292,6 +1432,12 @@ static int finish(TfsVol *v, int rc) {
  * free count go up. Nothing is written for the new space, so growing to
  * hundreds of GiB is instant. */
 int tfs_grow(TfsVol *v, u64 sectors, u64 *old_blocks) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     u64 nb = sectors / TFS_SECTORS_PER_BLOCK;
     u64 ob = v->sb.blocks;
     *old_blocks = ob;
@@ -1380,14 +1526,8 @@ int tfs_create(TfsVol *v, const char *path, u64 len, u32 type, int exclusive, Tf
     if (rc == 0) {
         rc = dir_add(v, parent, name, nlen, ino, type);
     }
-    if (rc == 0) {
-        rc = commit(v);
-        if (rc == 0) {
-            rc = tfs_stat(v, ino, out);
-        }
-        return rc;
-    }
-    return abort_txn(v, rc);
+    rc = finish(v, rc);
+    return rc ? rc : tfs_stat(v, ino, out);
 }
 
 i64 tfs_write(TfsVol *v, u32 ino, u64 off, const void *buf, u64 len) {
@@ -1834,6 +1974,12 @@ static int hold_fn(void *ctx, u64 blk) {
 }
 
 int tfs_snap_create(TfsVol *v, const char *name, u64 len, u64 *id) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     if (!name_ok(name, len) || len > TFS_SNAP_NAME_MAX) {
         return TFS_E_PATH;
     }
@@ -1901,7 +2047,7 @@ int tfs_snap_create(TfsVol *v, const char *name, u64 len, u64 *id) {
         v->sb.version = TFS_VERSION;
         v->sb.snaps.mtime = now(v);
     }
-    rc = finish(v, rc);
+    rc = finish_now(v, rc);
     if (rc == 0 && id) {
         *id = s.id;
     }
@@ -1924,6 +2070,12 @@ static int set_fn(void *ctx, u64 blk) {
 }
 
 int tfs_snap_delete(TfsVol *v, u64 id) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     u64 slot;
     TfsSnap s;
     int rc = snap_find(v, id, 0, 0, &slot, &s);
@@ -2020,7 +2172,7 @@ int tfs_snap_delete(TfsVol *v, u64 id) {
     kfree(live.bits);
     kfree(keep.bits);
     kfree(old);
-    return finish(v, rc);
+    return finish_now(v, rc);
 }
 
 static int drop_fn(void *ctx, u64 blk) {
@@ -2031,6 +2183,12 @@ static int drop_fn(void *ctx, u64 blk) {
 }
 
 int tfs_snap_rollback(TfsVol *v, u64 id) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     u64 slot;
     TfsSnap s;
     int rc = snap_find(v, id, 0, 0, &slot, &s);
@@ -2051,10 +2209,16 @@ int tfs_snap_rollback(TfsVol *v, u64 id) {
         v->sb.trial_snap = 0; /* the state a trial was testing is gone */
         v->sb.trial_left = 0;
     }
-    return finish(v, rc);
+    return finish_now(v, rc);
 }
 
 int tfs_snap_schedule(TfsVol *v, u64 id) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     if (id) {
         u64 slot;
         TfsSnap s;
@@ -2075,6 +2239,12 @@ int tfs_snap_schedule(TfsVol *v, u64 id) {
 }
 
 int tfs_snap_trial(TfsVol *v, u64 id, u32 boots) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     if (id) {
         if (boots == 0 || boots > TFS_TRIAL_MAX) {
             return TFS_E_PATH;
@@ -2101,6 +2271,12 @@ int tfs_snap_trial(TfsVol *v, u64 id, u32 boots) {
 }
 
 int tfs_boot_confirm(TfsVol *v) {
+    {
+        int src = tfs_sync(v); /* batched writes first: these work on committed state */
+        if (src) {
+            return src;
+        }
+    }
     if (!v->sb.trial_snap) {
         return 0;
     }
@@ -2141,6 +2317,9 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
     v->dev = *dev;
     v->base = base;
     v->blocks = sectors / TFS_SECTORS_PER_BLOCK;
+#ifdef TFS_BATCH_TEST
+    v->batch_max = TFS_BATCH_TEST; /* host tests: every suite with batching on */
+#endif
     if (v->blocks < 8) {
         return TFS_E_NOTTFS;
     }
@@ -2209,6 +2388,7 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base, u64 sectors, int writable)
 }
 
 void tfs_unmount(TfsVol *v) {
+    tfs_sync(v);
     txn_clear(v);
     bc_free(v);
     for (u32 i = 0; i < 4; i++) {
@@ -2464,6 +2644,7 @@ static int check_snaps(Fsck *c, u8 *held, TfsCheck *out) {
 
 int tfs_fsck(TfsVol *v, TfsCheck *out) {
     tweak_memset(out, 0, sizeof(*out));
+    tfs_sync(v);
     if (v->in_txn) {
         out->why = "transaction open";
         return TFS_E_CORRUPT;

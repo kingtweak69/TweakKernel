@@ -1,4 +1,5 @@
 #include "tweak/volume.h"
+#include "tweak/timer.h"
 
 #include "tweak/clock.h"
 #include "tweak/console.h"
@@ -59,6 +60,8 @@ static int mount_tfs(Volume *v, BlockDev *dev, const PartInfo *p) {
     }
     v->tfs = t;
     v->kind = VOL_TFS;
+    /* 0.21: writes are batched into one commit (volume_flush_tick). */
+    tfs_batch(t, VOLUME_BATCH_BLOCKS);
     return 0;
 }
 
@@ -170,5 +173,39 @@ int volume_errno(int fat_err) {
         return -TWEAK_ERR_INVAL;
     default:
         return -TWEAK_ERR_IO; /* device error or a corrupt volume */
+    }
+}
+
+/* 0.21: commits batched TweakFS writes. Called from the scheduler loop on
+ * every pass (idle 0) and before it halts with nothing to run (idle 1):
+ * writes are on the disk half a second after the system goes quiet, and
+ * at most three seconds after the first one even while it stays busy. */
+void volume_flush_tick(int idle) {
+    static u64 first[VOLUME_MAX];
+    u64 now = timer_ticks();
+    for (u32 i = 0; i < g_nvol; i++) {
+        TfsVol *t = g_vol[i].kind == VOL_TFS ? g_vol[i].tfs : 0;
+        if (!t || !t->pending) {
+            first[i] = 0;
+            continue;
+        }
+        if (!first[i]) {
+            first[i] = now ? now : 1;
+        }
+        if (now - first[i] >= (idle ? VOLUME_FLUSH_IDLE_TICKS : VOLUME_FLUSH_BUSY_TICKS)) {
+            int rc = tfs_sync(t);
+            if (rc) {
+                klog("vol: %u: writing batched changes failed: %s\n", (unsigned)i, tfs_strerror(rc));
+            }
+            first[i] = 0;
+        }
+    }
+}
+
+void volume_sync_all(void) {
+    for (u32 i = 0; i < g_nvol; i++) {
+        if (g_vol[i].kind == VOL_TFS && g_vol[i].tfs) {
+            tfs_sync(g_vol[i].tfs);
+        }
     }
 }

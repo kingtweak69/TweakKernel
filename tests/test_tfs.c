@@ -389,7 +389,7 @@ static int op_snap_trial(TfsVol *v) {
     return id ? tfs_snap_trial(v, id, 3) : TFS_E_NOENT;
 }
 
-static void test_crash(void) {
+__attribute__((unused)) static void test_crash(void) {
     /* Base state for every crash run. */
     TfsVol *v = &g_v;
     TfsStat st;
@@ -915,6 +915,61 @@ static void test_grow(void) {
     free(v);
 }
 
+/* 0.21 batching: operations wait in one transaction for tfs_sync; one that
+ * fails takes back only its own changes, not the pending ones before it. */
+static void test_batch(void) {
+    Disk d = {malloc(g_disk.bytes), g_disk.bytes, -1, 0, 0, 0};
+    memcpy(d.img, g_disk.img, g_disk.bytes);
+    TfsDev dd = dev_of(&d);
+    TfsVol *v = calloc(1, sizeof(TfsVol));
+    CHECK(tfs_mount(v, &dd, 0, d.bytes / 512, 1) == 0);
+    tfs_batch(v, 1u << 20);
+    TfsCheck before;
+    CHECK(tfs_fsck(v, &before) == 0);
+    long w0 = d.writes;
+    TfsStat st;
+    CHECK(put(v, "batch-a.txt", "first", 5) == 0);
+    CHECK(tfs_create(v, "batch-dir", 9, TFS_DIR, 0, &st) == 0);
+    CHECK(put(v, "batch-dir/b.txt", "bee", 3) == 0);
+    CHECK(tfs_create(v, "batch-a.txt", 11, TFS_FILE, 1, &st) == TFS_E_EXIST);
+    CHECK(tfs_remove(v, "batch-nothing", 13, 0, 0) == TFS_E_NOENT);
+    CHECK(put(v, "batch-a.txt", "second", 6) == 0);
+    /* Fill the disk inside the batch: the write that runs out of space
+     * touches blocks the earlier operations own (the inode table, the
+     * directory), and only it is undone. */
+    u8 *chunk = malloc(1 << 20);
+    memset(chunk, 0x5A, 1 << 20);
+    CHECK(tfs_create(v, "batch-fill", 10, TFS_FILE, 1, &st) == 0);
+    u64 off = 0;
+    i64 rc;
+    while ((rc = tfs_write(v, st.ino, off, chunk, 1 << 20)) > 0) off += 1 << 20;
+    CHECK(rc == TFS_E_NOSPC);
+    CHECK(d.writes == w0); /* nothing on the disk yet */
+    CHECK(put(v, "batch-dir/c.txt", "sea", 3) == 0);
+    CHECK(tfs_remove(v, "batch-fill", 10, 0, 0) == 0);
+    u8 buf[16] = {0};
+    CHECK(cat(v, "batch-a.txt", buf, sizeof buf) == 6 && !memcmp(buf, "second", 6));
+    CHECK(tfs_sync(v) == 0 && d.writes > w0);
+    tfs_unmount(v);
+    /* What a fresh mount finds. */
+    memset(v, 0, sizeof(*v));
+    CHECK(tfs_mount(v, &dd, 0, d.bytes / 512, 0) == 0);
+    CHECK(fsck_ok(v, "batch"));
+    memset(buf, 0, sizeof buf);
+    CHECK(cat(v, "batch-a.txt", buf, sizeof buf) == 6 && !memcmp(buf, "second", 6));
+    memset(buf, 0, sizeof buf);
+    CHECK(cat(v, "batch-dir/b.txt", buf, sizeof buf) == 3 && !memcmp(buf, "bee", 3));
+    memset(buf, 0, sizeof buf);
+    CHECK(cat(v, "batch-dir/c.txt", buf, sizeof buf) == 3 && !memcmp(buf, "sea", 3));
+    CHECK(tfs_lookup(v, "batch-fill", 10, &st) == TFS_E_NOENT);
+    TfsCheck after;
+    CHECK(tfs_fsck(v, &after) == 0 && after.used_blocks > before.used_blocks);
+    tfs_unmount(v);
+    free(chunk);
+    free(v);
+    free(d.img);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         printf("usage: %s in.img out.img\n", argv[0]);
@@ -940,7 +995,10 @@ int main(int argc, char **argv) {
     test_snapshots();
     test_snapshot_fuzz();
     test_trials();
-    test_crash();
+#ifndef TFS_BATCH_TEST
+    test_crash(); /* counts each operation's own disk writes */
+#endif
+    test_batch();
     tfs_unmount(&g_v);
     test_mount_and_corruption();
     test_grow();

@@ -341,9 +341,11 @@ static void test_syscalls(void) {
     CHECK(sys6(TWEAK_SYS_KLOG_READ, (u64)(uptr)out, 0, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_KLOG_READ, 0x10, 8, 0, 0, 0, 0) == -TWEAK_ERR_FAULT);
 
-    /* A failing device: the error is reported and the volume goes read-only. */
+    /* A failing device: the volume goes read-only. 0.21: writes are batched,
+     * so the device first sees this one when the batch is committed. */
     g_ram.fail_writes = 1;
-    CHECK(mkdir_("Users/x") == -TWEAK_ERR_IO);
+    CHECK(mkdir_("Users/x") == 0);
+    volume_sync_all();
     CHECK(mkdir_("Users/y") == -TWEAK_ERR_PERM && !volume_writable(v));
     g_ram.fail_writes = 0;
     CHECK(file_live_count() == 0);

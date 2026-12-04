@@ -2503,6 +2503,7 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_REBOOT:
         klog("reboot: requested by pid=%u name=%s\n", (unsigned)p->pid, p->name);
+        volume_sync_all(); /* 0.21: batched file writes reach the disk first */
         machine_reboot();
     default:
         ret = -TWEAK_ERR_NOSYS;

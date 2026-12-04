@@ -37,3 +37,11 @@ int volume_errno(int fat_err);
 /* Maps TFS_E_* to -TWEAK_ERR_*. */
 int volume_tfs_errno(int tfs_err);
 int volume_writable(const Volume *v);
+/* 0.21 batched TweakFS writes: up to VOLUME_BATCH_BLOCKS changed blocks wait
+ * for one commit. volume_flush_tick commits them (from the scheduler loop);
+ * volume_sync_all at once (before a reboot). */
+#define VOLUME_BATCH_BLOCKS 2048u
+#define VOLUME_FLUSH_IDLE_TICKS 50u  /* 0.5 s at 100 Hz */
+#define VOLUME_FLUSH_BUSY_TICKS 300u /* 3 s */
+void volume_flush_tick(int idle);
+void volume_sync_all(void);

@@ -14,6 +14,7 @@
 #include "tweak/pmm.h"
 #include "tweak/string.h"
 #include "tweak/timer.h"
+#include "tweak/volume.h"
 #include "tweak/usercopy.h"
 #include "tweak/userelf.h"
 #include "tweak/userva.h"
@@ -1394,6 +1395,7 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
         accept_poll();
         wake_timeouts();
         reap_kstacks();
+        volume_flush_tick(0);
         int next = pick_from(cur);
         if (next >= 0) {
             Thread *n = &g_thread[next];
@@ -1411,6 +1413,7 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
             }
             halt_forever();
         }
+        volume_flush_tick(1);
         arch_idle_wait();
     }
 }

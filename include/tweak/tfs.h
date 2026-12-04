@@ -150,7 +150,16 @@ typedef struct TfsBuf {
     u64 blk;
     u8 *data;
     struct TfsBuf *next;
+    u32 op;    /* the operation that added it (batched transactions) */
+    u32 saved; /* the last operation that saved an undo copy of it */
 } TfsBuf;
+
+/* 0.21 batching: what one operation changed in a transaction that already
+ * holds earlier operations, so a failing one undoes only itself. */
+typedef struct {
+    TfsBuf *b;
+    u8 *copy; /* the contents before; 0: b was dropped from the table */
+} TfsUndo;
 
 typedef struct {
     u64 *v;
@@ -175,6 +184,19 @@ typedef struct {
     TfsList frees;       /* committed blocks released by this txn */
     u64 alloc_hint;
     u64 grown;           /* blocks this txn adds to the volume (tfs_grow) */
+    /* 0.21 batching (tfs_batch): successful operations leave the
+     * transaction open (pending) and tfs_sync commits them all at once, so
+     * many small writes cost one commit (USB sticks: tens of milliseconds
+     * each). Each operation after the first can be undone alone. */
+    u32 batch_max;       /* dirty blocks that force a commit; 0: no batching */
+    int pending;         /* successful operations not yet committed */
+    u32 op;
+    int undo_on;
+    TfsUndo *undo;
+    u32 nundo, capundo;
+    TfsSuper op_sb;
+    u32 op_frees;
+    u64 op_grown, op_hint;
     /* read cache: the last few committed blocks */
     u64 cache_blk[4];
     u8 *cache_data[4];
@@ -207,6 +229,10 @@ int tfs_mount(TfsVol *v, const TfsDev *dev, u64 base_lba, u64 sectors, int writa
  * was nothing to do. *old_blocks: the size before. */
 int tfs_grow(TfsVol *v, u64 sectors, u64 *old_blocks);
 void tfs_unmount(TfsVol *v);
+/* Batching: commit when `max_dirty` blocks are pending (0 turns it off).
+ * tfs_sync commits what is pending (0 when nothing is, or done). */
+void tfs_batch(TfsVol *v, u32 max_dirty);
+int tfs_sync(TfsVol *v);
 /* Resolves a volume-relative path ("" or "/" is the root). */
 int tfs_lookup(TfsVol *v, const char *path, u64 len, TfsStat *out);
 int tfs_stat(TfsVol *v, u32 ino, TfsStat *out);
