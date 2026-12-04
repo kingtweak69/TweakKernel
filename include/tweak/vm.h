@@ -58,6 +58,11 @@ typedef struct Section {
      * relocated and never mapped writable, so every IMAGE_MAP copies the
      * same pristine bytes. */
     PeImage *pe;
+    /* Image sections read from a TweakFS file: which file, so a second
+     * IMAGE_CREATE of it finds this one (section_find_image). ino 0: none. */
+    u32 src_volume;
+    u32 src_ino;
+    u64 src_size;
 } Section;
 
 typedef struct {
@@ -97,11 +102,18 @@ Section *section_create(u64 size, int image, int *err);
 /* M7: an image section sized for a PE (up to PE_IMAGE_MAX) that takes
  * ownership of pe (a kmalloc'd PeImage). Frames start zeroed. */
 Section *section_create_pe(PeImage *pe, int *err);
-/* M7: maps a private copy of a PE image section. base 0 means the preferred
+/* M7: maps a PE image section. Mapped at its preferred base, the pages it
+ * maps without WRITE are the section's own frames, shared by every process
+ * that maps it (0.21: one copy of a 250 MB program, not one per process);
+ * VM_PROTECT adding WRITE to such a page gives the process a private copy
+ * first. Everything else is a private copy. base 0 means the preferred
  * base if that range is free, else any 64 KiB-aligned range (relocating). A
  * nonzero base must be 64 KiB aligned. Pages get their section protection. */
 int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out);
 int vm_unmap_image(VmSpace *vm, u64 base);
+/* A live image section made from the same file (volume, ino, size) whose
+ * header page starts with hdr[0..hlen), with a reference taken, else 0. */
+Section *section_find_image(u32 volume, u32 ino, u64 size, const u8 *hdr, u64 hlen);
 /* M8 building blocks shared by PE images and native ELF executables.
  * vm_place_image chooses a 64 KiB-aligned base: base if nonzero, else pref
  * if free, else (when relocatable) the lowest free range. vm_install_image

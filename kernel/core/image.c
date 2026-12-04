@@ -50,14 +50,26 @@ Section *image_create(KFile *f, int *err) {
         return 0;
     }
     int rc = pe_parse(hdr, hlen, f->size, pe);
-    kfree(hdr);
     if (rc != PE_OK) {
+        kfree(hdr);
         klog("image: rejected (%s: %s)\n", pe_strerror(rc), pe->error ? pe->error : "?");
         kfree(pe);
         *err = (rc == PE_E_32BIT || rc == PE_E_MACHINE) ? -TWEAK_ERR_NOTSUP : -TWEAK_ERR_INVAL;
         return 0;
     }
-    Section *s = section_create_pe(pe, err);
+    /* 0.21: a TweakFS file already laid out by a live image section (another
+     * process runs it) is not read again; the same header bytes confirm it is
+     * the same file. */
+    const u32 ino = f->backend == FILE_TFS ? f->ino : 0;
+    u64 same = pe->headers_size < hlen ? pe->headers_size : hlen;
+    Section *s = section_find_image(f->volume, ino, f->size, hdr, same);
+    kfree(hdr);
+    if (s) {
+        kfree(pe);
+        *err = 0;
+        return s;
+    }
+    s = section_create_pe(pe, err);
     if (!s) {
         kfree(pe);
         if (*err == -TWEAK_ERR_INVAL) {
@@ -71,6 +83,9 @@ Section *image_create(KFile *f, int *err) {
         *err = fc.err ? fc.err : -TWEAK_ERR_IO;
         return 0;
     }
+    s->src_volume = f->volume;
+    s->src_ino = ino;
+    s->src_size = f->size;
     *err = 0;
     return s;
 }

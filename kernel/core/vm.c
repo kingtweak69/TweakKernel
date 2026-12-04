@@ -11,6 +11,7 @@
 #define RWX (TWEAK_PROT_READ | TWEAK_PROT_WRITE | TWEAK_PROT_EXEC)
 
 static Section g_section[SECTION_CAP];
+static int image_privatize(VmSpace *vm, const VmRegion *r, u64 addr, u64 size);
 static u64 g_section_pages;
 
 /* Protection to leaf permissions. 0 is committed-but-inaccessible. W+X never. */
@@ -316,6 +317,12 @@ int vm_protect(VmSpace *vm, u64 addr, u64 size, u32 prot, u32 *old) {
             first = leaf;
         }
     }
+    if (vm->r[i].kind == VR_IMAGE && vm->r[i].section && (prot & TWEAK_PROT_WRITE)) {
+        int rc = image_privatize(vm, &vm->r[i], addr, size);
+        if (rc) {
+            return rc;
+        }
+    }
     for (u64 va = addr; va < addr + size; va += PAGE) {
         if (arch_user_leaf_set(vm->root, va, flags) != 0) {
             panic("validated protection change failed");
@@ -468,6 +475,24 @@ Section *section_create(u64 size, int image, int *err) {
     return section_alloc(size, image, SECTION_MAX_BYTES, err);
 }
 
+Section *section_find_image(u32 volume, u32 ino, u64 size, const u8 *hdr, u64 hlen) {
+    if (ino == 0) {
+        return 0;
+    }
+    if (hlen > PAGE) {
+        hlen = PAGE;
+    }
+    for (int i = 0; i < SECTION_CAP; i++) {
+        Section *s = &g_section[i];
+        if (s->obj.refs == 0 || !s->pe || s->src_ino != ino || s->src_volume != volume || s->src_size != size ||
+            s->pages == 0 || tweak_memcmp(arch_page_pointer(s->frames[0], 1), hdr, hlen) != 0) {
+            continue;
+        }
+        return kobj_ref(&s->obj) ? 0 : s;
+    }
+    return 0;
+}
+
 Section *section_create_pe(PeImage *pe, int *err) {
     Section *s = section_alloc(pe->size_of_image, 1, PE_IMAGE_MAX, err);
     if (s) {
@@ -581,6 +606,67 @@ u8 *vm_frame_page(void *ctx, u64 index) {
     return index < f->pages && f->frames[index] ? arch_page_pointer(f->frames[index], 1) : 0;
 }
 
+/* 0.21 shared image pages: the frame behind va, 0 if none. */
+static u64 frame_at(VmSpace *vm, u64 va) {
+    u64 leaf = 0;
+    if (arch_user_probe(vm->root, va, &leaf, 0) != 0) {
+        return 0;
+    }
+    return leaf & 0x000FFFFFFFFFF000ULL;
+}
+
+/* Unmaps an image region's pages: its own frames are freed, the section's
+ * shared frames stay with the section. Drops the region's section reference. */
+static void image_release(VmSpace *vm, VmRegion *r) {
+    Section *s = r->section;
+    u64 n = r->size / PAGE;
+    for (u64 i = 0; i < n; i++) {
+        u64 va = r->base + i * PAGE;
+        u64 phys = 0;
+        if (arch_user_probe(vm->root, va, 0, 0) != 0 || arch_user_unmap4k(vm->root, va, &phys) != 0 || !phys) {
+            continue;
+        }
+        if (i < s->pages && phys == s->frames[i]) {
+            continue;
+        }
+        pmm_free(phys);
+        if (*vm->pages) {
+            (*vm->pages)--;
+        }
+    }
+    r->section = 0;
+    kobj_unref(&s->obj);
+}
+
+/* Before a page of a shared image becomes writable: this process's own copy. */
+static int image_privatize(VmSpace *vm, const VmRegion *r, u64 addr, u64 size) {
+    const Section *s = r->section;
+    for (u64 va = addr; va < addr + size; va += PAGE) {
+        u64 i = (va - r->base) / PAGE;
+        u64 phys = frame_at(vm, va);
+        if (!phys || i >= s->pages || phys != s->frames[i]) {
+            continue;
+        }
+        u64 leaf = 0;
+        arch_user_probe(vm->root, va, &leaf, 0);
+        u64 copy = pmm_alloc();
+        if (!copy) {
+            return -TWEAK_ERR_NOMEM;
+        }
+        tweak_memcpy(arch_page_pointer(copy, 1), arch_page_pointer(phys, 1), PAGE);
+        arch_user_unmap4k(vm->root, va, 0);
+        arch_user_charge(vm->pages);
+        int bad = arch_user_map4k(vm->root, va, copy, leaf & (TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX));
+        arch_user_charge(0);
+        if (bad) {
+            /* the table page is there (the shared frame was mapped): cannot fail */
+            panic("image page copy failed to map");
+        }
+        (*vm->pages)++;
+    }
+    return 0;
+}
+
 int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
     if (!s || !s->pe) {
         return -TWEAK_ERR_INVAL;
@@ -601,10 +687,18 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
         return -TWEAK_ERR_NOMEM;
     }
     tweak_memset(fs.frames, 0, n * sizeof(u64));
+    /* At the preferred base nothing is relocated: pages without WRITE are
+     * the section's frames themselves (mapped below, after the private ones). */
+    const int share = at == pe->image_base;
+    u64 shared = 0;
     for (u64 i = 0; i < n && rc == 0; i++) {
         prot[i] = pe_page_prot(pe, i);
         if (prot[i] == 0) {
             continue; /* gap between sections: left unmapped */
+        }
+        if (share && !(prot[i] & TWEAK_PROT_WRITE)) {
+            shared++;
+            continue;
         }
         fs.frames[i] = pmm_alloc();
         if (!fs.frames[i]) {
@@ -618,6 +712,33 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
     }
     if (rc == 0) {
         rc = vm_install_image(vm, at, size, fs.frames, prot);
+    }
+    if (rc == 0 && shared) {
+        int ri = find(vm, at);
+        if (ri < 0 || kobj_ref(&s->obj)) {
+            rc = -TWEAK_ERR_NOMEM;
+            if (ri >= 0) {
+                decommit_range(vm, at, size);
+                remove_at(vm, ri);
+            }
+        } else {
+            vm->r[ri].section = s;
+            for (u64 i = 0; i < n && rc == 0; i++) {
+                u64 flags = 0;
+                if (prot[i] == 0 || (prot[i] & TWEAK_PROT_WRITE) || prot_flags(prot[i], &flags)) {
+                    continue;
+                }
+                arch_user_charge(vm->pages);
+                if (arch_user_map4k(vm->root, at + i * PAGE, s->frames[i], flags)) {
+                    rc = -TWEAK_ERR_NOMEM;
+                }
+                arch_user_charge(0);
+            }
+            if (rc) {
+                image_release(vm, &vm->r[ri]);
+                remove_at(vm, ri);
+            }
+        }
     }
     for (u64 i = 0; i < n; i++) {
         if (fs.frames[i]) {
@@ -722,7 +843,11 @@ int vm_unmap_image(VmSpace *vm, u64 base) {
     if (vm->r[i].kind != VR_IMAGE) {
         return -TWEAK_ERR_INVAL;
     }
-    decommit_range(vm, vm->r[i].base, vm->r[i].size);
+    if (vm->r[i].section) {
+        image_release(vm, &vm->r[i]);
+    } else {
+        decommit_range(vm, vm->r[i].base, vm->r[i].size);
+    }
     remove_at(vm, i);
     return 0;
 }
@@ -841,6 +966,8 @@ void vm_teardown(VmSpace *vm) {
     for (int i = (int)vm->count - 1; i >= 0; i--) {
         if (vm->r[i].kind == VR_VIEW) {
             drop_view(vm, i);
+        } else if (vm->r[i].kind == VR_IMAGE && vm->r[i].section) {
+            image_release(vm, &vm->r[i]); /* shared frames are the section's */
         } else if (vm->r[i].kind == VR_DEVICE) {
             unmap_view(vm, vm->r[i].base, (u32)(vm->r[i].size / PAGE)); /* device frames are not ours */
         }
