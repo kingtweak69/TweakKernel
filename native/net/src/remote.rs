@@ -25,7 +25,7 @@ pub const CONF: &str = "/TweakOS/Config/remote.conf";
 const LAST: &str = "/TweakOS/Config/remote.last";
 const DEFAULT_REPO: &str = "kingtweak69/TweakOS-remote";
 const POLL_TICKS: u64 = 500; // 5 s
-const JOB_TICKS: u64 = 30_000; // 5 minutes
+const JOB_TICKS: u64 = 90_000; // 15 minutes (Chromium-based programs take minutes to start)
 const OUT_MAX: usize = 400 * 1024;
 
 pub struct Config {
@@ -287,7 +287,7 @@ impl Remote {
             if timed_out && status.is_none() {
                 let _ = job.child.kill(1);
                 job.output
-                    .extend_from_slice(b"\n[remote: killed after 5 minutes]\n");
+                    .extend_from_slice(b"\n[remote: killed after 15 minutes]\n");
             }
             let job = self.job.take().unwrap();
             let code = status
