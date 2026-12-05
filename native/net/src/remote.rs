@@ -285,10 +285,12 @@ impl Remote {
                 return;
             }
             if timed_out && status.is_none() {
-                let _ = job.child.kill(1);
                 job.output
                     .extend_from_slice(b"\n[remote: killed after 15 minutes]\n");
             }
+            // The shell, and anything it started that is still running
+            // (a crashed program's helper processes), ends with the job.
+            let _ = job.child.kill_tree(1);
             let job = self.job.take().unwrap();
             let code = status
                 .map(|s| format!("{}", s.code))

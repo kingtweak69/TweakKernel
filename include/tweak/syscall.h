@@ -54,6 +54,9 @@
 #define TWEAK_SYS_EXIT_INFO 33u
 #define TWEAK_SYS_PROCESS_SELF 34u
 #define TWEAK_SYS_PROCESS_TERMINATE 35u
+/* PROCESS_TERMINATE a2: also end every live process the target created,
+ * directly or through live descendants. */
+#define TWEAK_TERMINATE_TREE 1u
 #define TWEAK_SYS_VM_RESERVE 36u
 #define TWEAK_SYS_VM_COMMIT 37u
 #define TWEAK_SYS_VM_DECOMMIT 38u

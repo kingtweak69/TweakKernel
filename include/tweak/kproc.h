@@ -77,6 +77,7 @@ typedef struct Process {
     u32 nthreads; /* non-terminated threads */
     int parent_slot;
     u64 parent_pid;
+    u64 origin_pid; /* creator's pid; kept after detach (tree termination) */
     i64 inherit_id;
     i64 exit_status;
     u32 exit_reason;
@@ -151,6 +152,7 @@ int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread *
  * address space and handles, then signals p. thread_exit_current ends the
  * caller (and its process when it is the last thread). Callers then switch. */
 void process_kill(Process *p, i64 status, u32 reason, u64 detail);
+void process_kill_descendants(Process *p, i64 status, Process *keep);
 void thread_exit_current(i64 status);
 /* Terminates one thread that belongs to a live process. Used to undo a
  * creation that could not be published; the process is left running. */

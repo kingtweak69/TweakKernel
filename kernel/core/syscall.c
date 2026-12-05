@@ -182,6 +182,7 @@ static i64 sys_spawn(Process *parent, u64 ptr, u64 len, u64 grant) {
     }
     child->parent_slot = proc_index(parent);
     child->parent_pid = parent->pid;
+    child->origin_pid = parent->pid;
     i64 cid = 0;
     if (grant != 0) {
         int port = (int)port_ent.base - 1;
@@ -1678,6 +1679,7 @@ static i64 sys_image_map(Process *p, i64 id, u64 base, u64 flags) {
 static i64 adopt_child(Process *parent, Process *child) {
     child->parent_slot = proc_index(parent);
     child->parent_pid = parent->pid;
+    child->origin_pid = parent->pid;
     i64 hid = -1;
     if (kobj_ref(&child->obj) == 0) {
         hid = handle_install(&parent->handles, HANDLE_PROC, (u64)proc_index(child), child->pid, &child->obj,
@@ -2107,11 +2109,22 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         ret = lookup(p, (i64)a0, HANDLE_PROC, HANDLE_RIGHT_MANAGE, &e);
         if (ret == 0) {
             Process *target = e.obj;
-            if (target->state != PSTATE_LIVE) {
-                ret = -TWEAK_ERR_STATE;
-            } else if (target == p) {
-                return end_process(p, frame, num, (i64)(int)a1, TWEAK_EXIT_KILLED);
+            if (a2 & ~(u64)TWEAK_TERMINATE_TREE) {
+                ret = -TWEAK_ERR_INVAL;
+            } else if (target->state != PSTATE_LIVE) {
+                /* A finished job's leftovers can still be ended by tree. */
+                if (a2 & TWEAK_TERMINATE_TREE) {
+                    process_kill_descendants(target, (i64)(int)a1, p);
+                } else {
+                    ret = -TWEAK_ERR_STATE;
+                }
             } else {
+                if (a2 & TWEAK_TERMINATE_TREE) {
+                    process_kill_descendants(target, (i64)(int)a1, p);
+                }
+                if (target == p) {
+                    return end_process(p, frame, num, (i64)(int)a1, TWEAK_EXIT_KILLED);
+                }
                 process_kill(target, (i64)(int)a1, TWEAK_EXIT_KILLED, 0);
             }
         }

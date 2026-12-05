@@ -76,6 +76,15 @@ impl Child {
         check(unsafe { sys::call(sys::PROCESS_TERMINATE, self.h.raw() as u64, code as u64, 0) })
             .map(|_| ())
     }
+
+    /// Ends the process and every live process it started, directly or
+    /// through its live descendants.
+    pub fn kill_tree(&self, code: i64) -> Result<()> {
+        check(unsafe {
+            sys::call(sys::PROCESS_TERMINATE, self.h.raw() as u64, code as u64, sys::TERMINATE_TREE)
+        })
+        .map(|_| ())
+    }
 }
 
 /// A native program launch: path, arguments, environment and the handles

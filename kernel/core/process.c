@@ -593,6 +593,45 @@ static void orphan_children(Process *p) {
     }
 }
 
+/* Ends every live process created by p or (transitively) by a live process
+ * it created, by creator pid, so children that were detached from their
+ * parent's handle still count. `keep` (the caller) is never ended here. */
+void process_kill_descendants(Process *p, i64 status, Process *keep) {
+    u64 tree[PROC_CAP];
+    int n = 0;
+    tree[n++] = p->pid;
+    for (int grew = 1; grew;) {
+        grew = 0;
+        for (int i = 0; i < PROC_CAP && n < PROC_CAP; i++) {
+            Process *c = &g_proc[i];
+            if (c->state != PSTATE_LIVE || c == p || !c->origin_pid) {
+                continue;
+            }
+            int in = 0, parent_in = 0;
+            for (int k = 0; k < n; k++) {
+                in |= tree[k] == c->pid;
+                parent_in |= tree[k] == c->origin_pid;
+            }
+            if (!in && parent_in) {
+                tree[n++] = c->pid;
+                grew = 1;
+            }
+        }
+    }
+    for (int i = 0; i < PROC_CAP; i++) {
+        Process *c = &g_proc[i];
+        if (c->state != PSTATE_LIVE || c == p || c == keep) {
+            continue;
+        }
+        for (int k = 1; k < n; k++) {
+            if (tree[k] == c->pid) {
+                process_kill(c, status, TWEAK_EXIT_KILLED, 0);
+                break;
+            }
+        }
+    }
+}
+
 void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
     if (!p || p->state != PSTATE_LIVE) {
         return;
