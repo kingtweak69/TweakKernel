@@ -39,7 +39,7 @@ static u32 leaf_prot(u64 leaf) {
     if ((leaf & TWEAK_VMM_USER) == 0) {
         return TWEAK_PROT_NONE;
     }
-    if (leaf & TWEAK_VMM_WRITE) {
+    if (leaf & (TWEAK_VMM_WRITE | TWEAK_VMM_ZCOW)) {
         return TWEAK_PROT_READ | TWEAK_PROT_WRITE;
     }
     if ((leaf & TWEAK_VMM_NX) == 0) {
@@ -232,6 +232,16 @@ int vm_commit(VmSpace *vm, u64 addr, u64 size, u32 prot) {
     if (vm->r[i].kind != VR_PRIVATE) {
         return -TWEAK_ERR_INVAL;
     }
+    /* The commit charge: frames for every page this call adds must exist
+     * now, though each is taken only at its first write (as Windows refuses
+     * a commit beyond what it can back). */
+    u64 want = 0;
+    for (u64 va = addr; va < addr + size; va += PAGE) {
+        want += arch_user_probe(vm->root, va, 0, 0) != 0;
+    }
+    if (want > pmm_free_pages()) {
+        return -TWEAK_ERR_NOMEM;
+    }
     /* Remember which pages this call added so failure restores the old state. */
     u8 added[(TWEAK_VM_COMMIT_MAX / PAGE) / 8];
     tweak_memset(added, 0, sizeof(added));
@@ -241,17 +251,11 @@ int vm_commit(VmSpace *vm, u64 addr, u64 size, u32 prot) {
         if (arch_user_probe(vm->root, va, 0, 0) == 0) {
             continue; /* already committed: contents and protection are kept */
         }
-        u64 phys = pmm_alloc();
-        int ok = phys != 0;
-        if (ok) {
-            tweak_memset(arch_page_pointer(phys, 1), 0, PAGE);
-            arch_user_charge(vm->pages);
-            ok = arch_user_map4k(vm->root, va, phys, flags) == 0;
-            arch_user_charge(0);
-            if (!ok) {
-                pmm_free(phys);
-            }
-        }
+        /* Demand zero, as on Windows: the shared zero page until the first
+         * write gives the page its own frame (counted then). */
+        arch_user_charge(vm->pages);
+        int ok = arch_user_map_zero(vm->root, va, flags) == 0;
+        arch_user_charge(0);
         if (!ok) {
             for (u64 j = 0; j < k; j++) {
                 if (added[j / 8] & (1u << (j % 8))) {
@@ -260,7 +264,6 @@ int vm_commit(VmSpace *vm, u64 addr, u64 size, u32 prot) {
             }
             return -TWEAK_ERR_NOMEM;
         }
-        (*vm->pages)++;
         added[k / 8] |= (u8)(1u << (k % 8));
     }
     return 0;

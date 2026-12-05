@@ -45,6 +45,54 @@ static u64 alloc_table(void) {
     return phys;
 }
 
+static u64 g_zero_frame;
+static u64 g_zero_refs; /* leaves mapping it; the frame is freed at 0 */
+
+u64 arch_zero_frame(void) {
+    return g_zero_frame;
+}
+
+/* Kernel builds have the process layer's; host harnesses without one
+ * simply leave first writes uncounted. */
+__attribute__((weak)) u32 *process_pages_for_root(u64 root_phys) {
+    (void)root_phys;
+    return 0;
+}
+
+static void zero_unref(void) {
+    if (g_zero_refs && --g_zero_refs == 0 && g_zero_frame) {
+        pmm_free(g_zero_frame);
+        g_zero_frame = 0;
+    }
+}
+
+static u64 zero_frame(void) {
+    if (!g_zero_frame) {
+        u64 phys = pmm_alloc();
+        if (!phys) return 0;
+        u64 *p = phys_ptr(phys);
+        for (int i = 0; i < 512; i++) {
+            p[i] = 0;
+        }
+        g_zero_frame = phys;
+    }
+    return g_zero_frame;
+}
+
+static int is_zero_leaf(u64 e) {
+    return g_zero_frame && (e & TWEAK_VMM_PRESENT) && (e & 0x000FFFFFFFFFF000ULL) == g_zero_frame;
+}
+
+/* New permission bits for a leaf: a zero-page leaf never gets WRITE, it
+ * keeps "writable" as ZCOW instead. */
+static u64 leaf_with(u64 e, u64 flags) {
+    e &= ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX | TWEAK_VMM_ZCOW);
+    if (is_zero_leaf(e) && (flags & TWEAK_VMM_WRITE)) {
+        return e | (flags & ~TWEAK_VMM_WRITE) | TWEAK_VMM_ZCOW;
+    }
+    return e | flags;
+}
+
 static int next_table(u64 *entry, u64 **out) {
     if (*entry & TWEAK_VMM_PS) {
         return -1;
@@ -383,9 +431,13 @@ int arch_user_unmap4k(u64 pml4_phys, u64 virt, u64 *phys_out) {
     if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
         return -1;
     }
-    u64 phys = e1 & 0x000FFFFFFFFFF000ULL;
+    int zero = is_zero_leaf(e1);
+    u64 phys = zero ? 0 : e1 & 0x000FFFFFFFFFF000ULL; /* the zero page is shared, not the caller's */
     pt[i1] = 0;
     invlpg(virt);
+    if (zero) {
+        zero_unref();
+    }
     if (phys_out) {
         *phys_out = phys;
     }
@@ -435,6 +487,13 @@ int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write) {
         u64 e2 = 0;
         u64 e1 = 0;
         capture_levels(pml4_phys, addr, &e4, &e3, &e2, &e1);
+        if (write && (e1 & TWEAK_VMM_ZCOW) && is_zero_leaf(e1)) {
+            /* The kernel is about to write here: the page's own copy first. */
+            if (arch_user_zcow_break(pml4_phys, addr & ~0xFFFULL, process_pages_for_root(pml4_phys)) < 0) {
+                return -1;
+            }
+            capture_levels(pml4_phys, addr, &e4, &e3, &e2, &e1);
+        }
         if (user_pte_chain_ok(e4, e3, e2, e1, write) != 0) {
             return -1;
         }
@@ -486,6 +545,11 @@ u32 arch_user_as_destroy(u64 pml4_phys) {
                     if ((e1 & TWEAK_VMM_PRESENT) == 0 || (e1 & TWEAK_VMM_PS)) {
                         continue;
                     }
+                    if (is_zero_leaf(e1)) {
+                        pt[i1] = 0;
+                        zero_unref();
+                        continue;
+                    }
                     freed += free_owned(e1);
                     pt[i1] = 0;
                 }
@@ -518,7 +582,7 @@ int arch_user_protect(u64 root_phys, u64 base, u64 len, u64 flags) {
         p = phys_ptr(p[(va >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
         p = phys_ptr(p[(va >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
         u64 *leaf = &p[(va >> 12) & 511];
-        *leaf = (*leaf & ~(TWEAK_VMM_WRITE | TWEAK_VMM_NX)) | flags;
+        *leaf = leaf_with(*leaf, (*leaf & TWEAK_VMM_USER) | flags);
         invlpg(va);
     }
     return 0;
@@ -570,7 +634,59 @@ int arch_user_leaf_set(u64 root_phys, u64 virt, u64 flags) {
     p = phys_ptr(p[(virt >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
     p = phys_ptr(p[(virt >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
     u64 *leaf = &p[(virt >> 12) & 511];
-    *leaf = (*leaf & ~(TWEAK_VMM_USER | TWEAK_VMM_WRITE | TWEAK_VMM_NX)) | flags;
+    *leaf = leaf_with(*leaf, flags);
     invlpg(virt);
     return 0;
+}
+
+int arch_user_map_zero(u64 root_phys, u64 virt, u64 flags) {
+    u64 z = zero_frame();
+    if (!z || !user_leaf_flags_ok(flags)) {
+        return -1;
+    }
+    u64 ro = (flags & TWEAK_VMM_WRITE) ? (flags & ~TWEAK_VMM_WRITE) : flags;
+    if (!user_leaf_flags_ok(ro) || user_map4k(root_phys, virt, z, ro, TWEAK_PMM_MAX_PHYS) != 0) {
+        if (!g_zero_refs) {
+            g_zero_refs = 1;
+            zero_unref(); /* nothing maps it: give the frame back */
+        }
+        return -1;
+    }
+    g_zero_refs++;
+    if (flags & TWEAK_VMM_WRITE) {
+        u64 *p = phys_ptr(root_phys);
+        p = phys_ptr(p[(virt >> 39) & 511] & 0x000FFFFFFFFFF000ULL);
+        p = phys_ptr(p[(virt >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
+        p = phys_ptr(p[(virt >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
+        p[(virt >> 12) & 511] |= TWEAK_VMM_ZCOW;
+    }
+    return 0;
+}
+
+int arch_user_zcow_break(u64 root_phys, u64 virt, u32 *counter) {
+    u64 leaf = 0;
+    if ((virt & 0xFFF) || arch_user_probe(root_phys, virt, &leaf, 0) != 0 ||
+        !(leaf & TWEAK_VMM_ZCOW) || !is_zero_leaf(leaf)) {
+        return 0;
+    }
+    u64 phys = pmm_alloc();
+    if (!phys) {
+        return -1;
+    }
+    u64 *page = phys_ptr(phys);
+    for (int i = 0; i < 512; i++) {
+        page[i] = 0;
+    }
+    u64 *p = phys_ptr(root_phys);
+    p = phys_ptr(p[(virt >> 39) & 511] & 0x000FFFFFFFFFF000ULL);
+    p = phys_ptr(p[(virt >> 30) & 511] & 0x000FFFFFFFFFF000ULL);
+    p = phys_ptr(p[(virt >> 21) & 511] & 0x000FFFFFFFFFF000ULL);
+    u64 *e = &p[(virt >> 12) & 511];
+    *e = (*e & ~(0x000FFFFFFFFFF000ULL | TWEAK_VMM_ZCOW)) | phys | TWEAK_VMM_WRITE;
+    invlpg(virt);
+    zero_unref();
+    if (counter) {
+        (*counter)++;
+    }
+    return 1;
 }

@@ -83,7 +83,9 @@ void pmm_free(u64 phys) {
 }
 
 u64 pmm_free_pages(void) {
-    return (u64)(SIM_PAGES - 1 - sim_live);
+    u64 free = (u64)(SIM_PAGES - 1 - sim_live);
+    /* A budget models the frames left: commit charges check against it. */
+    return sim_budget >= 0 && (u64)sim_budget < free ? (u64)sim_budget : free;
 }
 
 u64 pmm_usable_pages(void) {

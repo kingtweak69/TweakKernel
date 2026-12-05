@@ -65,6 +65,15 @@ int arch_user_accessible(u64 pml4_phys, u64 virt, u64 len, int write);
  * Leaf permissions are USER[|WRITE|NX] (W requires NX) or exactly NX (no access). */
 int arch_user_probe(u64 root_phys, u64 virt, u64 *leaf_out, u64 *skip_out);
 int arch_user_leaf_set(u64 root_phys, u64 virt, u64 flags);
+/* Demand-zero commit: maps the shared zero page (WRITE becomes ZCOW). */
+int arch_user_map_zero(u64 root_phys, u64 virt, u64 flags);
+/* A ZCOW leaf gets its own zeroed writable page: 1 done, 0 not ZCOW,
+ * -1 no memory. The new page is counted in *counter when set. */
+int arch_user_zcow_break(u64 root_phys, u64 virt, u32 *counter);
+/* The shared zero frame (never freed), or 0 before the first demand commit. */
+u64 arch_zero_frame(void);
+/* Supplied by the process layer: the page counter of the address space. */
+u32 *process_pages_for_root(u64 root_phys);
 void arch_load_cr3(u64 pml4_phys);
 void arch_set_user_kernel_stack(u64 top);
 void arch_syscall_init(void);

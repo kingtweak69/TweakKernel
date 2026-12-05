@@ -396,7 +396,7 @@ static u32 leaf_prot_of(Process *p, u64 va) {
     u64 leaf = 0;
     if (arch_user_probe(p->cr3, va, &leaf, 0) != 0) return 0xFF;
     u32 prot = TWEAK_PROT_READ;
-    if (leaf & TWEAK_VMM_WRITE) prot |= TWEAK_PROT_WRITE;
+    if (leaf & (TWEAK_VMM_WRITE | TWEAK_VMM_ZCOW)) prot |= TWEAK_PROT_WRITE;
     if (!(leaf & TWEAK_VMM_NX)) prot |= TWEAK_PROT_EXEC;
     return prot;
 }
@@ -609,7 +609,7 @@ static void test_sys_spawn(void) {
         CHECK(sim_live == before && proc_records_live() == 1 && thread_records_live() == 1 &&
               file_live_count() == 4);
     }
-    CHECK(failures > 5);
+    CHECK(failures > 1); /* fewer with demand-zero commits */
     CHECK(SYS1(TWEAK_SYS_CLOSE, f) == 0 && SYS1(TWEAK_SYS_CLOSE, txt) == 0 && SYS1(TWEAK_SYS_CLOSE, exe) == 0 &&
           SYS1(TWEAK_SYS_CLOSE, rf) == 0);
     reset_world("sys-spawn");

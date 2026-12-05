@@ -625,6 +625,8 @@ static void test_vm(void) {
     i64 huge = SYS3(TWEAK_SYS_VM_RESERVE, 0, 32ULL << 30, RW);
     CHECK(huge > 0 && SYS3(TWEAK_SYS_VM_COMMIT, (u64)huge + (17ULL << 30), 4096, RW) == 0);
     CHECK(SYS3(TWEAK_SYS_VM_QUERY, (u64)huge, q, sizeof(*q)) == 0 && q->size == (17ULL << 30));
+    /* Demand zero: the page has its own frame once written. */
+    CHECK(arch_user_zcow_break(p->cr3, (u64)huge + (17ULL << 30), &p->pages) == 1);
     frames = sim_live;
     CHECK(SYS1(TWEAK_SYS_VM_RELEASE, (u64)huge) == 0 && sim_live == frames - 1);
     CHECK(SYS2(TWEAK_SYS_VM_DECOMMIT, F, 0) == -TWEAK_ERR_INVAL && SYS2(TWEAK_SYS_VM_DECOMMIT, F + 1, 4096) == -TWEAK_ERR_INVAL);
@@ -1030,9 +1032,21 @@ static void test_review_vm(void) {
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B - 4096, 8192, RW) == -TWEAK_ERR_STATE);
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x800000, 0x200000, RW) == 0x800000); /* gap between fixed windows */
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, 0x7FF000, 0x2000, RW) == -TWEAK_ERR_STATE);
-    /* Release of the mixed region frees exactly its committed frames. */
+    /* Release of the mixed region frees exactly the frames it owns: pages
+     * never written share the zero page, freed once nothing maps it. */
+    CHECK(arch_user_zcow_break(p->cr3, B, &p->pages) == 1);
+    long owned = 0;
+    for (u64 va = B; va < B + 16 * 4096; va += 4096) {
+        u64 l = 0;
+        if (arch_user_probe(p->cr3, va, &l, 0) == 0 && (l & 0x000FFFFFFFFFF000ULL) != arch_zero_frame()) {
+            owned++;
+        }
+    }
+    CHECK(owned == 1);
     long before = sim_live;
-    CHECK(SYS1(TWEAK_SYS_VM_RELEASE, B) == 0 && sim_live == before - 7);
+    int had_zero = arch_zero_frame() != 0;
+    CHECK(SYS1(TWEAK_SYS_VM_RELEASE, B) == 0 &&
+          sim_live == before - owned - (had_zero && !arch_zero_frame() ? 1 : 0));
     CHECK(SYS3(TWEAK_SYS_VM_QUERY, B + 12 * 4096, q, 48) == 0 && q->state == TWEAK_VM_STATE_FREE);
     /* Re-reserve and recommit the same addresses: fresh zero pages. */
     CHECK(SYS3(TWEAK_SYS_VM_RESERVE, B, 4096, RW) == (i64)B && SYS3(TWEAK_SYS_VM_COMMIT, B, 4096, RW) == 0);

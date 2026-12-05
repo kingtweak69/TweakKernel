@@ -37,6 +37,9 @@
 #define TWEAK_VMM_PCD (1ULL << 4)
 #define TWEAK_VMM_PS (1ULL << 7)
 #define TWEAK_VMM_NX (1ULL << 63)
+/* Software bit (ignored by the MMU): the leaf maps the shared zero page
+ * read-only and becomes a private writable page at its first write. */
+#define TWEAK_VMM_ZCOW (1ULL << 9)
 
 /* User canonical half. Not an alias of the physical identity map. */
 #define TWEAK_USER_LIMIT 0x0000800000000000ULL

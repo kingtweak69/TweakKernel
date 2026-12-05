@@ -1089,7 +1089,8 @@ static int child_write(Process *c, u64 va, const void *src, u64 len) {
     const u8 *s = src;
     while (len) {
         u64 leaf = 0;
-        if (arch_user_probe(c->cr3, va & ~(TWEAK_PAGE_SIZE - 1), &leaf, 0) != 0) {
+        if (arch_user_zcow_break(c->cr3, va & ~(TWEAK_PAGE_SIZE - 1), &c->pages) < 0 ||
+            arch_user_probe(c->cr3, va & ~(TWEAK_PAGE_SIZE - 1), &leaf, 0) != 0) {
             return -1;
         }
         u8 *pg = arch_page_pointer(leaf & 0x000FFFFFFFFFF000ULL, 1);
@@ -1520,6 +1521,15 @@ static int deliver_exception(Thread *t, InterruptFrame *f) {
 
 /* ------------------------------------------------------------ entry points */
 
+u32 *process_pages_for_root(u64 root_phys) {
+    for (int i = 0; i < PROC_CAP; i++) {
+        if (g_proc[i].state != PSTATE_FREE && g_proc[i].cr3 == root_phys) {
+            return &g_proc[i].pages;
+        }
+    }
+    return 0;
+}
+
 int process_user_exception(InterruptFrame *frame) {
     if (!g_active || g_cur < 0 || frame == 0) {
         return 0;
@@ -1539,6 +1549,16 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
     }
     Thread *t = &g_thread[g_cur];
     accept_ring3(t->proc, proc_index(t->proc), frame);
+    /* A user write to a demand-zero page: give it its own frame and retry. */
+    if (frame->vector == 14 && (frame->err & 7) == 7) {
+        int z = arch_user_zcow_break(t->proc->cr3, arch_read_cr2() & ~(TWEAK_PAGE_SIZE - 1), &t->proc->pages);
+        if (z > 0) {
+            return frame;
+        }
+        if (z < 0) {
+            klog("vm: pid=%u out of memory at a first write\n", (unsigned)t->proc->pid);
+        }
+    }
     if (user_fault_contained(frame->vector, frame->cs)) {
         if (deliver_exception(t, frame) == 0) {
             accept_exception(t->proc, frame->vector);
