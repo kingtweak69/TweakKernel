@@ -325,7 +325,7 @@ static void test_syscalls(void) {
     clock_set_boot(0);
     CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, 60, 0, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
     clock_set_boot(1761436800ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 110);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 111);
     /* INPUT_INFO: the input drivers' counters (none in the simulation). */
     TweakInputInfo ii;
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);

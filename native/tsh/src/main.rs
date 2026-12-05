@@ -1159,6 +1159,19 @@ impl Shell {
                     t / tweak_rt::time::HZ,
                     t % tweak_rt::time::HZ
                 );
+                let mut m = [0u64; 3];
+                let r = unsafe {
+                    tweak_rt::sys::call(tweak_rt::sys::MEM_INFO, m.as_mut_ptr() as u64, 0, 0)
+                };
+                if r == 0 {
+                    out!(
+                        &mut self.con,
+                        "memory {} MiB, {} MiB free, kernel heap {} MiB\n",
+                        m[0] / 256,
+                        m[1] / 256,
+                        m[2] / 256
+                    );
+                }
             }
             "clock" => self.clock(rest),
             "date" => match tweak_rt::time::wall_ns() {

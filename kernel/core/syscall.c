@@ -10,6 +10,7 @@
 #include "tweak/timer.h"
 #include "tweak/display.h"
 #include "tweak/heap.h"
+#include "tweak/pmm.h"
 #include "tweak/image.h"
 #include "tweak/input.h"
 #include "tweak/pipe.h"
@@ -2197,6 +2198,11 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     case TWEAK_SYS_ABI_INFO:
         ret = sys_abi_info(a0);
         break;
+    case TWEAK_SYS_MEM_INFO: {
+        u64 m[3] = {pmm_usable_pages(), pmm_free_pages(), heap_committed() / TWEAK_PAGE_SIZE};
+        ret = copy_to_user(p->cr3, a0, m, sizeof(m)) ? -TWEAK_ERR_FAULT : 0;
+        break;
+    }
     case TWEAK_SYS_HANDLE_LIMIT:
         ret = sys_handle_limit(p, a0);
         break;
