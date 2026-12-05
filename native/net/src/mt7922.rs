@@ -81,6 +81,9 @@ pub struct Chip {
     tx_status: [Option<u8>; TX_SLOTS],
     /// The last received frame's cipher mode and whether it had errors.
     rx_sec: (u8, bool),
+    /// After the 4-way handshake: its keys, for the group key handshakes
+    /// that follow (the AP changes the group key every so often).
+    sup: Option<mtfw::wpa::Supplicant>,
 }
 
 fn dma(size: usize, contiguous: bool) -> Result<(Dma, *mut u8), String> {
@@ -1190,6 +1193,7 @@ impl Chip {
                         "wifi: WPA handshake done: pairwise key and {} installed",
                         gtk_note
                     );
+                    self.sup = Some(sup);
                     return Ok(ap.aid);
                 }
             }
@@ -1344,6 +1348,11 @@ impl WifiNic {
                         if (sec_mode == 0 && et != 0x888E) || bad {
                             continue;
                         }
+                        if et == 0x888E {
+                            let p = payload.to_vec();
+                            self.group_rekey(&p);
+                            continue;
+                        }
                         let mut da = [0u8; 6];
                         da.copy_from_slice(&f[4..10]);
                         if self.rxq.len() < 256 {
@@ -1365,6 +1374,42 @@ impl WifiNic {
                     }
                 }
             }
+        }
+    }
+}
+
+impl WifiNic {
+    /// The AP's group key handshake: answer it and install the new group
+    /// key. Without this, broadcasts (ARP requests: another device looking
+    /// for this one) can't be decrypted once the AP changes its key, and
+    /// nothing on the network can connect to this machine.
+    fn group_rekey(&mut self, eapol: &[u8]) {
+        let Some(sup) = self.chip.sup.as_mut() else {
+            return;
+        };
+        match sup.handle_group(eapol) {
+            Ok(Some((m2, (idx, key)))) => {
+                let own = self.chip.mac;
+                let f = cn::ethernet(&self.bssid, &own, 0x888E, &m2);
+                if let Err(e) = self.chip.tx_frame(&f, None, self.channel, true) {
+                    println!("wifi: group key reply not sent: {}", e);
+                }
+                if key.len() == 16 {
+                    let mut k = [0u8; 16];
+                    k.copy_from_slice(&key);
+                    match self.chip.uni(
+                        cn::UNI_STA_REC_UPDATE,
+                        &cn::sta_rec_key(cn::WCID_OWN, cn::MUAR_OWN, idx, &k),
+                    ) {
+                        Ok(_) => println!("wifi: new group key {} installed", idx),
+                        Err(e) => println!("wifi: new group key not installed: {}", e),
+                    }
+                } else {
+                    println!("wifi: group key of {} bytes not installed", key.len());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => println!("wifi: group key message refused: {}", e),
         }
     }
 }
@@ -1524,6 +1569,7 @@ pub fn open() -> Result<Chip, String> {
         tx_next: 0,
         tx_status: [None; TX_SLOTS],
         rx_sec: (0, false),
+        sup: None,
     };
     c.power_up()?;
     c.dma_init()?;

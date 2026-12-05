@@ -550,6 +550,44 @@ impl Supplicant {
             gtk,
         })
     }
+
+    /// The group key handshake after association: the AP's message 1 of 2
+    /// carries a new group key (routers change it every so often). Returns
+    /// message 2 of 2 and the key to install; None for frames that are not
+    /// one (or replays).
+    pub fn handle_group(&mut self, raw: &[u8]) -> Result<Option<(Vec<u8>, (u8, Vec<u8>))>, &'static str> {
+        let Some(k) = KeyFrame::parse(raw) else {
+            return Ok(None);
+        };
+        if k.info & info::ACK == 0 || k.info & info::PAIRWISE != 0 || k.info & info::MIC == 0 {
+            return Ok(None);
+        }
+        if let Some(r) = self.replay
+            && k.replay <= r
+        {
+            return Ok(None);
+        }
+        let ptk = self.ptk.clone().ok_or("a group key before the 4-way handshake")?;
+        if !mic_ok(&ptk.kck, raw) {
+            return Err("group key message MIC is wrong");
+        }
+        if k.info & info::ENCRYPTED == 0 {
+            return Err("group key message without encrypted key data");
+        }
+        let plain = aes_unwrap(&ptk.kek, &k.data).ok_or("could not unwrap the group key")?;
+        let gtk = find_gtk(&plain).ok_or("group key message without a group key")?;
+        self.replay = Some(k.replay);
+        let mut m2 = KeyFrame {
+            info: info::VERSION_HMAC_SHA1_AES | info::MIC | info::SECURE,
+            replay: k.replay,
+            nonce: [0; 32],
+            mic: [0; 16],
+            data: Vec::new(),
+        };
+        let bytes = m2.build();
+        m2.mic = mic(&ptk.kck, &bytes);
+        Ok(Some((m2.build(), gtk)))
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +703,29 @@ mod tests {
             }
             other => panic!("{:?}", other),
         }
+        // Later the AP changes the group key (group handshake, key index 2).
+        let mut kde2 = alloc::vec![0xDD, 22, 0x00, 0x0F, 0xAC, 1, 2, 0];
+        kde2.extend_from_slice(&[0x99; 16]);
+        let mut g1 = KeyFrame {
+            info: info::VERSION_HMAC_SHA1_AES | info::ACK | info::MIC | info::SECURE | info::ENCRYPTED,
+            replay: [0, 0, 0, 0, 0, 0, 0, 3],
+            nonce: [0; 32],
+            mic: [0; 16],
+            data: wrap(&p.kek, &kde2),
+        };
+        let raw = g1.build();
+        g1.mic = mic(&p.kck, &raw);
+        let (g2, gtk2) = s.handle_group(&g1.build()).unwrap().unwrap();
+        assert!(mic_ok(&p.kck, &g2));
+        let g2k = KeyFrame::parse(&g2).unwrap();
+        assert_eq!(g2k.replay, [0, 0, 0, 0, 0, 0, 0, 3]);
+        assert_eq!(g2k.info & info::PAIRWISE, 0);
+        assert_eq!(gtk2, (2, alloc::vec![0x99; 16]));
+        // The same message again is a replay; a forged one fails its MIC.
+        assert_eq!(s.handle_group(&g1.build()).unwrap(), None);
+        let mut forged = g1.clone();
+        forged.replay = [0, 0, 0, 0, 0, 0, 0, 4];
+        assert!(s.handle_group(&forged.build()).is_err());
         // A wrong password: message 3's MIC fails.
         let mut s2 = Supplicant::new(psk(b"wrong", b"Home"), aa, spa, snonce);
         let _ = s2.handle(&m1.build()).unwrap();
