@@ -30,7 +30,9 @@ const NODE: &str = "/Users/node.exe";
 const CLI: &str = "/Users/cc/cli.js";
 const NET: &str = "/TweakOS/System/net";
 const NODE_URL: &str = "https://nodejs.org/dist/v22.12.0/win-x64/node.exe";
-const SETUP_JS: &str = "/Users/cc/setup.js";
+/// .cjs: Claude Code's package.json in /Users/cc says "type": "module", which
+/// would make a .js file an ES module (no require).
+const SETUP_JS: &str = "/Users/cc/setup.cjs";
 const ENV_FILE: &str = "/TweakOS/Config/tweakwin.env";
 const BASH_SETTING: &str = "CLAUDE_CODE_GIT_BASH_PATH=C:\\Users\\cc\\bash.exe";
 
