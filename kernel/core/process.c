@@ -660,6 +660,13 @@ void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
     }
     display_release(p);
     pcidev_release(p); /* 0.18.0: owned devices go back as the firmware left them */
+    if (p->pages > 4096 && p->cr3) {
+        u64 c[6];
+        vm_census(&p->vm, c);
+        klog("mem: pid=%u %s pages=%u private=%u image=%u fixed=%u other=%u\n", (unsigned)p->pid, p->name,
+             (unsigned)p->pages, (unsigned)c[VR_PRIVATE], (unsigned)c[VR_IMAGE], (unsigned)c[VR_FIXED],
+             (unsigned)(p->pages - c[VR_PRIVATE] - c[VR_IMAGE] - c[VR_FIXED]));
+    }
     vm_teardown(&p->vm);
     pcidev_release_dma(p); /* 0.18.1: after bus mastering stopped and the mappings went */
     u32 freed = 0;

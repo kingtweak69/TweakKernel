@@ -96,6 +96,7 @@ int vm_unmap_section(VmSpace *vm, u64 base);
 /* Unmaps every section view without freeing section frames and empties the
  * table. Private frames are left to arch_user_as_destroy. */
 void vm_teardown(VmSpace *vm);
+void vm_census(VmSpace *vm, u64 out[6]);
 
 /* image != 0 creates an image section (per-page W^X; see above). */
 Section *section_create(u64 size, int image, int *err);

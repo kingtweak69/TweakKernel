@@ -973,6 +973,39 @@ int vm_unmap_section(VmSpace *vm, u64 base) {
     return 0;
 }
 
+/* Frames this address space owns, by region kind (0.21.1 diagnostics):
+ * out[kind] for VR_FIXED..VR_DEVICE. Shared zero and shared image frames
+ * are not the process's and are not counted. */
+void vm_census(VmSpace *vm, u64 out[6]) {
+    for (int k = 0; k < 6; k++) {
+        out[k] = 0;
+    }
+    u64 zero = arch_zero_frame();
+    for (u32 i = 0; i < vm->count; i++) {
+        const VmRegion *r = &vm->r[i];
+        if (r->kind >= 6 || r->kind == VR_VIEW || r->kind == VR_DEVICE) {
+            continue;
+        }
+        u64 va = r->base, end = r->base + r->size;
+        while (va < end) {
+            u64 leaf = 0, skip = PAGE;
+            if (arch_user_probe(vm->root, va, &leaf, &skip) == 0) {
+                u64 phys = leaf & 0x000FFFFFFFFFF000ULL;
+                int shared = phys == zero ||
+                             (r->kind == VR_IMAGE && r->section && (va - r->base) / PAGE < r->section->pages &&
+                              r->section->frames[(va - r->base) / PAGE] == phys);
+                if (!shared) {
+                    out[r->kind]++;
+                }
+                skip = PAGE;
+            } else if (skip == 0) {
+                skip = PAGE;
+            }
+            va = skip > end - va ? end : va + skip;
+        }
+    }
+}
+
 void vm_teardown(VmSpace *vm) {
     for (int i = (int)vm->count - 1; i >= 0; i--) {
         if (vm->r[i].kind == VR_VIEW) {
