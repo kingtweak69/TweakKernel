@@ -897,7 +897,15 @@ int vm_map_section(VmSpace *vm, Section *s, u64 base, u32 prot, u64 offset, u64 
         }
     }
     u64 at = 0;
-    int rc = place(vm, base, size, &at);
+    int rc;
+    if (base == 0) {
+        /* As on Windows, a view the system places starts on a 64 KiB
+         * (allocation granularity) boundary: Chromium rounds a view's
+         * address down to it when unmapping. */
+        rc = vm->count >= VM_REGION_MAX || image_fit(vm, size, &at) ? -TWEAK_ERR_NOMEM : 0;
+    } else {
+        rc = place(vm, base, size, &at);
+    }
     if (rc) {
         return rc;
     }
