@@ -701,6 +701,8 @@ impl Shell {
         );
         self.con
             .line("  say <message>   talk to Claude over the remote link; inbox   later answers");
+        self.con
+            .line("  chat            a conversation with Claude (each line is sent; exit leaves)");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -1063,6 +1065,54 @@ impl Shell {
         let _ = fs::remove(path);
     }
 
+    /// `chat`: a conversation with Claude over the remote link. Every line
+    /// typed is sent (as `say`); empty Enter shows answers that came later;
+    /// `exit` leaves. The desktop's Claude app opens its CHAT tab with it.
+    fn chat(&mut self) {
+        self.con.colored(ACCENT, "Claude chat");
+        self.con.line(" - type a message and press Enter. Enter alone checks for answers; exit leaves.");
+        let hist = fs::read_to_string("/TweakOS/Chat/history.txt").unwrap_or_default();
+        let lines: Vec<&str> = hist.lines().collect();
+        let from = lines.len().saturating_sub(20);
+        for l in &lines[from..] {
+            if let Some(t) = l.strip_prefix("claude: ") {
+                self.con.colored(0x00E6_C36A, "claude: ");
+                self.con.line(t);
+            } else {
+                self.con.line(l);
+            }
+        }
+        self.inbox_quiet();
+        loop {
+            self.con.colored(ACCENT, "you> ");
+            let Some(line) = self.read_line() else { return };
+            let t = line.trim();
+            match t {
+                "exit" | "quit" | "/exit" => return,
+                "" => {
+                    if !self.inbox_quiet() {
+                        self.con.line("(no new answers)");
+                    }
+                }
+                _ => self.say(t),
+            }
+        }
+    }
+
+    /// Shows answers waiting in the inbox; false when there were none.
+    fn inbox_quiet(&mut self) -> bool {
+        let mut names: Vec<String> = fs::read_dir(CHAT_INBOX)
+            .map(|l| l.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect())
+            .unwrap_or_default();
+        names.sort();
+        let any = !names.is_empty();
+        for n in names {
+            let p = alloc::format!("{}/{}", CHAT_INBOX, n);
+            self.show_answer(&p);
+        }
+        any
+    }
+
     fn inbox(&mut self) {
         let mut names: Vec<String> = fs::read_dir(CHAT_INBOX)
             .map(|l| l.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect())
@@ -1092,6 +1142,7 @@ impl Shell {
         match cmd {
             "help" | "?" => self.help(),
             "inbox" => self.inbox(),
+            "chat" => self.chat(),
             "ls" | "dir" => self.ls(rest.first().copied()),
             "cd" => self.cd(rest.first().copied()),
             "pwd" => {
