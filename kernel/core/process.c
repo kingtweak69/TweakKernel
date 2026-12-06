@@ -225,7 +225,11 @@ static void wait_finish(Thread *t, u64 result) {
         t->frame->rax = result;
     }
     t->state = PROC_READY;
-    t->boost = 1;
+    /* Only threads that worked in short bursts get the boost; one that kept
+     * the CPU for a whole slice last time (a busy redraw loop woken by a
+     * timer) waits its turn like any busy thread. */
+    t->boost = !t->hog;
+    t->hog = 0;
     if (t->proc->verbose) {
         klog("proc: wake pid=%u\n", (unsigned)t->proc->pid);
     }
@@ -760,6 +764,7 @@ int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread *
     arch_fpu_reset_image(t->fpu);
     wait_reset(t);
     t->boost = 0;
+    t->hog = 0;
     t->state = PROC_READY;
     p->nthreads++;
     *out = t;
@@ -1615,6 +1620,7 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
         return 0;
     }
     t->boost = 0; /* used its whole slice: back in line with the others */
+    t->hog = 1;
     int next = pick_from(g_cur, 1);
     if (next < 0 || next == g_cur) {
         return 0;

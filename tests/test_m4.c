@@ -884,6 +884,16 @@ static void test_wake_boost(void) {
     CHECK(me() == c && t0->boost == 0);
     tick();
     CHECK(c->boost == 0 && me() != c);
+    /* c used a whole slice: its next wake brings no boost. */
+    CHECK(c->hog == 1);
+    CHECK(run_as(c));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
+    CHECK(run_as(t0) && SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && c->state == PROC_READY && c->boost == 0 && c->hog == 0);
+    /* A short burst (blocked before the timer) earns it back. */
+    CHECK(run_as(c));
+    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
+    CHECK(run_as(t0) && SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && c->boost == 1);
+    CHECK(run_as(t0));
     /* Without a woken thread the timer keeps plain rotation. */
     Thread *before = me();
     tick();
