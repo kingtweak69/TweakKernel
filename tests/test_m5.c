@@ -342,7 +342,11 @@ static void test_wait_all(void) {
     for (int i = 0; i < 100 && w[0]->state == PROC_BLOCKED; i++) tick();
     CHECK(sim_ticks - t_start >= 3 && w[0]->frame->rax == TWEAK_WAIT_TIMEOUT);
     CHECK(ev_state(p, e1) == 1 && obj_of(p, e1)->wait_head == 0);
-    CHECK(SYS1(TWEAK_SYS_EVENT_SET, e2) == 0 && ev_state(p, e2) == 1 && w[0]->frame->rax == TWEAK_WAIT_TIMEOUT);
+    /* The woken waiter may run first (wake boost); once it has run, its
+     * frame holds later syscall results, so check the wait is not reopened. */
+    CHECK(run_as(t0));
+    CHECK(SYS1(TWEAK_SYS_EVENT_SET, e2) == 0 && ev_state(p, e2) == 1 && w[0]->state == PROC_READY &&
+          obj_of(p, e2)->wait_head == 0);
 
     /* Handle closure while the wait holds references; destruction deferred. */
     SYS1(TWEAK_SYS_EVENT_RESET, e1);

@@ -119,7 +119,7 @@ typedef struct TWEAK_ALIGN(64) Thread {
     u8 apc_head;
     u8 apc_count;
     u8 apc_deliver; /* build an APC frame at the next return to user mode */
-    u8 pad2;
+    u8 boost; /* woke from a wait: runs ahead of threads that used a full slice */
     ApcEntry apc[THREAD_APC_MAX]; /* user APC ring: plain values, no references */
 } Thread;
 
