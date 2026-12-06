@@ -27,6 +27,12 @@ const DEFAULT_REPO: &str = "kingtweak69/TweakOS-remote";
 const POLL_TICKS: u64 = 500; // 5 s
 const JOB_TICKS: u64 = 90_000; // 15 minutes (Chromium-based programs take minutes to start)
 const OUT_MAX: usize = 400 * 1024;
+/// 0.21.1 chat: `say` (tsh) leaves a message in OUTBOX; the link uploads
+/// it as chat/in/NAME, moves it to SENT, and once chat/out/NAME appears in
+/// the repository saves the answer in INBOX for `say` and `inbox` to show.
+const CHAT_OUTBOX: &str = "/TweakOS/Chat/outbox";
+const CHAT_SENT: &str = "/TweakOS/Chat/sent";
+const CHAT_INBOX: &str = "/TweakOS/Chat/inbox";
 
 pub struct Config {
     pub repo: String,
@@ -249,6 +255,7 @@ pub struct Remote {
     last_id: String,
     job: Option<Job>,
     errors: u32,
+    next_chat: u64,
 }
 
 impl Remote {
@@ -264,11 +271,13 @@ impl Remote {
             last_id,
             job: None,
             errors: 0,
+            next_chat: 0,
         })
     }
 
     /// Called from the service loop: poll for a command, run it, report.
     pub fn tick(&mut self, net: &mut crate::Net) {
+        self.chat(net);
         if let Some(job) = &mut self.job {
             let mut buf = [0u8; 4096];
             while let Ok(Some(n)) = pipe::try_read_raw(job.out.0.raw(), &mut buf) {
@@ -401,6 +410,46 @@ impl Remote {
         let _ = fs::remove(dst);
         fs::rename(&tmp, dst).map_err(|e| format!("{}: {}", dst, e.as_str()))?;
         Ok(format!("{} -> {} ({} bytes)", src, dst, data.len()))
+    }
+
+    /// Chat messages up, answers down; every poll interval, also while a
+    /// job runs.
+    fn chat(&mut self, net: &mut crate::Net) {
+        if time::ticks() < self.next_chat {
+            return;
+        }
+        self.next_chat = time::ticks() + POLL_TICKS;
+        for dir in ["/TweakOS/Chat", CHAT_OUTBOX, CHAT_SENT, CHAT_INBOX] {
+            let _ = fs::create_dir(dir);
+        }
+        if let Ok(list) = fs::read_dir(CHAT_OUTBOX) {
+            for e in list.iter().filter(|e| !e.is_dir && e.name.ends_with(".txt")) {
+                let local = format!("{}/{}", CHAT_OUTBOX, e.name);
+                let Ok(body) = fs::File::open(&local).and_then(|f| f.read_all()) else {
+                    continue;
+                };
+                let path = format!("chat/in/{}", e.name);
+                match put_file(net, &self.cfg, &path, &body, &format!("chat {}", e.name)) {
+                    Ok(200) | Ok(201) | Ok(422) => {
+                        // 422: already there (sent before a restart)
+                        let _ = fs::rename(&local, &format!("{}/{}", CHAT_SENT, e.name));
+                    }
+                    Ok(s) => println!("net: chat: upload of {} answered {}", e.name, s),
+                    Err(err) => println!("net: chat: upload of {}: {}", e.name, err),
+                }
+            }
+        }
+        if let Ok(list) = fs::read_dir(CHAT_SENT) {
+            for e in list.iter().filter(|e| !e.is_dir && e.name.ends_with(".txt")) {
+                let path = format!("chat/out/{}", e.name);
+                if let Ok((200, body)) = raw_file(net, &self.cfg, &path) {
+                    let dst = format!("{}/{}", CHAT_INBOX, e.name);
+                    if fs::File::create(&dst).and_then(|mut f| f.write_at(&body, 0)).is_ok() {
+                        let _ = fs::remove(&format!("{}/{}", CHAT_SENT, e.name));
+                    }
+                }
+            }
+        }
     }
 
     fn finish(&mut self, net: &mut crate::Net, id: &str, output: &[u8]) {

@@ -699,6 +699,8 @@ impl Shell {
         self.con.line(
             "  kernel update <file>   the next boot's kernel (no reinstall)   reboot   restart",
         );
+        self.con
+            .line("  say <message>   talk to Claude over the remote link; inbox   later answers");
         self.con.line("  uptime  date  clear  help  exit");
         self.con
             .line("paths: N:/dir/file (volume N), /dir (this volume), dir (relative)");
@@ -979,6 +981,12 @@ impl Shell {
     }
 
     fn exec(&mut self, line: &str) -> bool {
+        // `say` takes the rest of the line as typed (quotes, apostrophes).
+        let trimmed = line.trim_start();
+        if trimmed == "say" || trimmed.starts_with("say ") {
+            self.say(trimmed[3..].trim());
+            return true;
+        }
         let owned = split_words(line);
         let words: Vec<&str> = owned.iter().map(String::as_str).collect();
         let redirect = words.iter().position(|w| *w == ">" || *w == ">>");
@@ -1009,6 +1017,67 @@ impl Shell {
         keep
     }
 
+    /// 0.21.1 chat: the message goes to the remote link's outbox; the
+    /// answer comes back to /TweakOS/Chat/inbox (see net's remote.rs).
+    fn say(&mut self, msg: &str) {
+        if msg.is_empty() {
+            self.con.line("usage: say <message>   (inbox shows answers that came later)");
+            return;
+        }
+        let _ = fs::create_dir("/TweakOS/Chat");
+        let _ = fs::create_dir(CHAT_OUTBOX);
+        let secs = tweak_rt::time::wall_ns()
+            .map(|n| n / 1_000_000_000)
+            .unwrap_or_else(|| tweak_rt::time::ticks() / tweak_rt::time::HZ);
+        let name = alloc::format!("m{}.txt", secs);
+        let path = alloc::format!("{}/{}", CHAT_OUTBOX, name);
+        if let Err(e) = fs::File::create(&path).and_then(|mut f| f.write_at(msg.as_bytes(), 0)) {
+            self.error(&path, e);
+            return;
+        }
+        chat_history("you", msg);
+        self.con.line("sent; waiting for the answer (Ctrl+C stops waiting, inbox shows it later)");
+        let answer = alloc::format!("{}/{}", CHAT_INBOX, name);
+        for _ in 0..600 {
+            if fs::stat(&answer).is_ok() {
+                self.show_answer(&answer);
+                return;
+            }
+            if self.interrupted() {
+                self.con.line("still on its way: type inbox later");
+                return;
+            }
+            tweak_rt::time::sleep_ticks(tweak_rt::time::HZ);
+        }
+        self.con.line("no answer in 10 minutes yet: type inbox later");
+    }
+
+    fn show_answer(&mut self, path: &str) {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        self.con.colored(0x00E6_C36A, "claude:");
+        self.con.put('\n');
+        for l in text.lines() {
+            self.con.line(l);
+        }
+        chat_history("claude", &text);
+        let _ = fs::remove(path);
+    }
+
+    fn inbox(&mut self) {
+        let mut names: Vec<String> = fs::read_dir(CHAT_INBOX)
+            .map(|l| l.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect())
+            .unwrap_or_default();
+        if names.is_empty() {
+            self.con.line("no new answers (history: /TweakOS/Chat/history.txt)");
+            return;
+        }
+        names.sort();
+        for n in names {
+            let p = alloc::format!("{}/{}", CHAT_INBOX, n);
+            self.show_answer(&p);
+        }
+    }
+
     fn file_cmd(&mut self, what: &str, r: tweak_rt::Result<()>) {
         if let Err(e) = r {
             self.error(what, e);
@@ -1022,6 +1091,7 @@ impl Shell {
         let rest = &words[1..];
         match cmd {
             "help" | "?" => self.help(),
+            "inbox" => self.inbox(),
             "ls" | "dir" => self.ls(rest.first().copied()),
             "cd" => self.cd(rest.first().copied()),
             "pwd" => {
@@ -1448,4 +1518,16 @@ fn fmt_time(t: u64) -> String {
         secs / 3600,
         secs / 60 % 60
     )
+}
+
+const CHAT_OUTBOX: &str = "/TweakOS/Chat/outbox";
+const CHAT_INBOX: &str = "/TweakOS/Chat/inbox";
+
+fn chat_history(who: &str, text: &str) {
+    let entry = alloc::format!("{}: {}\n", who, text.trim_end());
+    let _ = fs::File::open_with(
+        "/TweakOS/Chat/history.txt",
+        tweak_rt::sys::OPEN_WRITE | tweak_rt::sys::OPEN_CREATE,
+    )
+    .and_then(|mut f| f.append(entry.as_bytes()));
 }
