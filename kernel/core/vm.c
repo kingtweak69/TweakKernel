@@ -976,10 +976,36 @@ int vm_unmap_section(VmSpace *vm, u64 base) {
 /* Frames this address space owns, by region kind (0.21.1 diagnostics):
  * out[kind] for VR_FIXED..VR_DEVICE. Shared zero and shared image frames
  * are not the process's and are not counted. */
+/* The busiest 16 MiB ranges of the last census (address >> 24, pages). */
+u64 g_census_top[8][2];
+
+static void census_note(u64 bucket, u64 *cur_bucket, u64 *cur_pages) {
+    if (bucket == *cur_bucket) {
+        (*cur_pages)++;
+        return;
+    }
+    if (*cur_pages) {
+        int min = 0;
+        for (int k = 1; k < 8; k++) {
+            if (g_census_top[k][1] < g_census_top[min][1]) {
+                min = k;
+            }
+        }
+        if (*cur_pages > g_census_top[min][1]) {
+            g_census_top[min][0] = *cur_bucket;
+            g_census_top[min][1] = *cur_pages;
+        }
+    }
+    *cur_bucket = bucket;
+    *cur_pages = 1;
+}
+
 void vm_census(VmSpace *vm, u64 out[6]) {
     for (int k = 0; k < 6; k++) {
         out[k] = 0;
     }
+    tweak_memset(g_census_top, 0, sizeof(g_census_top));
+    u64 cur_bucket = ~0ULL, cur_pages = 0;
     u64 zero = arch_zero_frame();
     for (u32 i = 0; i < vm->count; i++) {
         const VmRegion *r = &vm->r[i];
@@ -996,6 +1022,7 @@ void vm_census(VmSpace *vm, u64 out[6]) {
                               r->section->frames[(va - r->base) / PAGE] == phys);
                 if (!shared) {
                     out[r->kind]++;
+                    census_note(va >> 24, &cur_bucket, &cur_pages);
                 }
                 skip = PAGE;
             } else if (skip == 0) {
@@ -1004,6 +1031,7 @@ void vm_census(VmSpace *vm, u64 out[6]) {
             va = skip > end - va ? end : va + skip;
         }
     }
+    census_note(~1ULL, &cur_bucket, &cur_pages);
 }
 
 void vm_teardown(VmSpace *vm) {

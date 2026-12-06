@@ -666,6 +666,13 @@ void process_kill(Process *p, i64 status, u32 reason, u64 detail) {
         klog("mem: pid=%u %s pages=%u private=%u image=%u fixed=%u other=%u\n", (unsigned)p->pid, p->name,
              (unsigned)p->pages, (unsigned)c[VR_PRIVATE], (unsigned)c[VR_IMAGE], (unsigned)c[VR_FIXED],
              (unsigned)(p->pages - c[VR_PRIVATE] - c[VR_IMAGE] - c[VR_FIXED]));
+        extern u64 g_census_top[8][2];
+        for (int k = 0; k < 8; k++) {
+            if (g_census_top[k][1] >= 1024) {
+                klog("mem: pid=%u  %p+16M: %u pages\n", (unsigned)p->pid, (void *)(g_census_top[k][0] << 24),
+                     (unsigned)g_census_top[k][1]);
+            }
+        }
     }
     vm_teardown(&p->vm);
     pcidev_release_dma(p); /* 0.18.1: after bus mastering stopped and the mappings went */
