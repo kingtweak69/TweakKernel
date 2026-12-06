@@ -139,7 +139,8 @@
 #define TWEAK_SYS_KERNEL_UPDATE 108u /* 0.20.2: buffer, length (an x86-64 ELF kernel) -> 0; boots after REBOOT */
 #define TWEAK_SYS_REBOOT 109u        /* 0.20.2: flushes the disks and restarts the machine; does not return */
 #define TWEAK_SYS_MEM_INFO 110u      /* 0.20.3: u64 out[3] (usable, free, kernel heap pages) -> 0 */
-#define TWEAK_SYS_COUNT 111u
+#define TWEAK_SYS_HANDLE_DUP_FROM 111u /* 0.21.2: (process, id, rights; 0 = same) -> a copy of that process's handle here */
+#define TWEAK_SYS_COUNT 112u
 
 #define TWEAK_ABI_VERSION 2u
 

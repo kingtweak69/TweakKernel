@@ -539,6 +539,19 @@ static void test_dup(void) {
     HandleEnt qe;
     CHECK(in_q > 0 && handle_get(&q->handles, in_q, &qe) == 0 && qe.obj == o && qe.flags == HANDLE_RIGHT_WAIT);
     CHECK(o->refs == 3);
+    /* HANDLE_DUP_FROM: a copy here of a handle q holds, with MANAGE on q;
+     * q keeps its own. Rights are never widened. */
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP_FROM, (u64)qweak, (u64)in_q, HANDLE_RIGHT_WAIT, 0, 0, 0) == -TWEAK_ERR_PERM);
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP_FROM, (u64)qh, 0x7FFFFFFFULL, HANDLE_RIGHT_WAIT, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_HANDLE_DUP_FROM, (u64)qh, (u64)in_q, HANDLE_RIGHT_SIGNAL, 0, 0, 0) == -TWEAK_ERR_PERM);
+    i64 back = sys6(TWEAK_SYS_HANDLE_DUP_FROM, (u64)qh, (u64)in_q, HANDLE_RIGHT_WAIT, 0, 0, 0);
+    HandleEnt be;
+    CHECK(back > 0 && handle_get(&p->handles, back, &be) == 0 && be.obj == o && be.flags == HANDLE_RIGHT_WAIT);
+    CHECK(o->refs == 4 && handle_get(&q->handles, in_q, &qe) == 0);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, back) == 0 && o->refs == 3);
+    i64 same = sys6(TWEAK_SYS_HANDLE_DUP_FROM, (u64)qh, (u64)in_q, 0, 0, 0, 0);
+    CHECK(same > 0 && handle_get(&p->handles, same, &be) == 0 && be.flags == HANDLE_RIGHT_WAIT);
+    CHECK(SYS1(TWEAK_SYS_CLOSE, same) == 0 && o->refs == 3);
     /* Target table full: NOMEM, no reference leaked, nothing installed. */
     int filled = 0;
     while (handle_free_slots(&q->handles) > 0) {

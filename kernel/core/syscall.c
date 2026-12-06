@@ -415,6 +415,31 @@ static i64 sys_handle_dup(Process *p, i64 id, u64 rights, i64 target) {
     return dup_into(p, id, rights, dst, 0);
 }
 
+/* A copy, in this process, of a handle another process holds. The caller
+ * needs MANAGE on that process (its parent has it): Windows' DuplicateHandle
+ * from a child, which Chromium's IPC broker uses to take the handles its
+ * helpers send. The source handle stays where it is. */
+static i64 sys_handle_dup_from(Process *p, i64 proc, i64 id, u64 rights) {
+    HandleEnt pe;
+    int rc = lookup(p, proc, HANDLE_PROC, HANDLE_RIGHT_MANAGE, &pe);
+    if (rc) {
+        return rc;
+    }
+    Process *src = pe.obj;
+    if (!src || src->state != PSTATE_LIVE) {
+        return -TWEAK_ERR_STATE;
+    }
+    if (rights == 0) {
+        /* 0: the rights the source handle has (DUPLICATE_SAME_ACCESS). */
+        HandleEnt se;
+        if (handle_get(&src->handles, id, &se)) {
+            return -TWEAK_ERR_BADH;
+        }
+        rights = se.flags;
+    }
+    return dup_into(src, id, rights, p, 0);
+}
+
 static i64 sys_handle_info(Process *p, i64 id) {
     HandleEnt e;
     if (handle_get(&p->handles, id, &e)) {
@@ -2098,6 +2123,9 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_HANDLE_INFO:
         ret = sys_handle_info(p, (i64)a0);
+        break;
+    case TWEAK_SYS_HANDLE_DUP_FROM:
+        ret = sys_handle_dup_from(p, (i64)a0, (i64)a1, a2);
         break;
     case TWEAK_SYS_EXIT_INFO:
         ret = sys_exit_info(p, (i64)a0, a1, a2);
