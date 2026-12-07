@@ -741,11 +741,12 @@ static int ent_ok(const u8 *d, u32 off, DirEnt *e) {
 typedef int (*EntFn)(void *ctx, u64 blkidx, u32 off, const DirEnt *e, const u8 *name);
 
 /* Calls fn for every entry (live or free); stops on a nonzero return. */
-static int dir_walk(TfsVol *v, const TfsInode *dir, EntFn fn, void *ctx) {
+/* Walks the entries from block first_bi on (0: the whole directory). */
+static int dir_walk_from(TfsVol *v, const TfsInode *dir, u64 first_bi, EntFn fn, void *ctx) {
     if (dir->type != TFS_DIR || dir->size % BLK) {
         return TFS_E_CORRUPT;
     }
-    for (u64 bi = 0; bi < dir->size / BLK; bi++) {
+    for (u64 bi = first_bi; bi < dir->size / BLK; bi++) {
         u64 b = 0;
         int rc = file_map(v, dir, bi, &b);
         if (rc) {
@@ -781,6 +782,10 @@ static int dir_walk(TfsVol *v, const TfsInode *dir, EntFn fn, void *ctx) {
         }
     }
     return 0;
+}
+
+static int dir_walk(TfsVol *v, const TfsInode *dir, EntFn fn, void *ctx) {
+    return dir_walk_from(v, dir, 0, fn, ctx);
 }
 
 typedef struct {
@@ -1161,7 +1166,9 @@ int tfs_readdir_cookie(TfsVol *v, u32 dir_ino, u32 cookie, TfsStat *out, char *n
         return TFS_E_NOTDIR;
     }
     CookieCtx t = {cookie, 0, 0, name, cap};
-    rc = dir_walk(v, &dir, cookie_fn, &t);
+    /* Start at the cookie's block: a listing reads each block once instead
+     * of the whole directory per entry. */
+    rc = dir_walk_from(v, &dir, cookie / BLK, cookie_fn, &t);
     if (rc <= 0) {
         return rc;
     }
