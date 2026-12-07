@@ -1398,8 +1398,80 @@ static void deliver_pending(Thread *t) {
     t->frame->rax = t->pending_len;
 }
 
+/* CPU accounting: cycles between thread switches are charged to the thread
+ * that ran (its system calls included; the kernel is non-preemptible), or
+ * to idle. Every 10 s the log gets the busiest processes. */
+static u64 g_run_tsc, g_idle_tsc, g_idle_reported, g_cpu_report_tick;
+static int g_run_slot = -1;
+
+static inline u64 cpu_tsc(void) {
+    u32 lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
+static void cpu_report(void) {
+    u64 total = g_idle_tsc - g_idle_reported;
+    for (int i = 0; i < PROC_CAP; i++) {
+        if (g_proc[i].state != PSTATE_FREE) {
+            total += g_proc[i].cpu_tsc - g_proc[i].cpu_reported;
+        }
+    }
+    if (total == 0) {
+        return;
+    }
+    klog("cpu 10s: idle %u%%", (unsigned)((g_idle_tsc - g_idle_reported) * 100 / total));
+    g_idle_reported = g_idle_tsc;
+    /* The five busiest, at 1% or more. */
+    u8 shown[PROC_CAP] = {0};
+    for (int k = 0; k < 5; k++) {
+        int best = -1;
+        u64 best_d = 0;
+        for (int i = 0; i < PROC_CAP; i++) {
+            u64 d = g_proc[i].cpu_tsc - g_proc[i].cpu_reported;
+            if (g_proc[i].state != PSTATE_FREE && !shown[i] && d > best_d) {
+                best = i;
+                best_d = d;
+            }
+        }
+        if (best < 0 || best_d * 100 / total < 1) {
+            break;
+        }
+        shown[best] = 1;
+        klog(" | %s(%u) %u%%", g_proc[best].name, (unsigned)g_proc[best].pid, (unsigned)(best_d * 100 / total));
+    }
+    for (int i = 0; i < PROC_CAP; i++) {
+        g_proc[i].cpu_reported = g_proc[i].cpu_tsc;
+    }
+    klog("\n");
+}
+
+/* Charges the cycles since the last switch, then notes who runs next. */
+static void cpu_charge(int next_slot) {
+    u64 now = cpu_tsc();
+    if (g_run_tsc) {
+        u64 d = now - g_run_tsc;
+        Thread *t = g_run_slot >= 0 ? &g_thread[g_run_slot] : 0;
+        if (t && t->proc && t->proc->state != PSTATE_FREE) {
+            t->proc->cpu_tsc += d;
+        } else {
+            g_idle_tsc += d;
+        }
+    }
+    g_run_tsc = now;
+    g_run_slot = next_slot;
+    u64 tick = timer_ticks();
+    if (tick - g_cpu_report_tick >= 1000) {
+        if (g_cpu_report_tick) {
+            cpu_report();
+        }
+        g_cpu_report_tick = tick;
+    }
+}
+
 static InterruptFrame *adopt(int next) {
     Thread *t = &g_thread[next];
+    cpu_charge(next);
     g_cur = next;
     t->state = PROC_RUNNING;
     arch_load_cr3(t->proc->cr3);
@@ -1468,6 +1540,7 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
             halt_forever();
         }
         volume_flush_tick(1);
+        cpu_charge(-1);
         arch_idle_wait();
     }
 }

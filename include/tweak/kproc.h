@@ -73,6 +73,8 @@ typedef struct Process {
     u64 image_base; /* M7: base of the main PE image; M8: of a native ELF */
     u64 image_size; /* M8 */
     u64 stack_base; /* M8: native stack reservation */
+    u64 cpu_tsc;      /* CPU time (TSC cycles) its threads ran, kernel work included */
+    u64 cpu_reported; /* cpu_tsc at the last CPU report */
     u32 pages; /* leaf + table pages charged to this address space */
     u32 nthreads; /* non-terminated threads */
     int parent_slot;
