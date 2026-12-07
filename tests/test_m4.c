@@ -866,41 +866,6 @@ static KObject *obj_of(Process *p, i64 h) {
     return e.type == HANDLE_PORT ? port_object((int)e.base - 1) : (KObject *)e.obj;
 }
 
-/* A thread that finishes a wait runs right after the current slice ends,
- * ahead of threads that are only busy; it then rejoins the rotation. */
-static void test_wake_boost(void) {
-    Process *p = start("boost");
-    Thread *t0 = me();
-    Thread *a = thread_of_handle(p, spawn_thread());
-    Thread *b = thread_of_handle(p, spawn_thread());
-    Thread *c = thread_of_handle(p, spawn_thread());
-    CHECK(a->boost == 0 && b->boost == 0 && c->boost == 0);
-    i64 ev = SYS1(TWEAK_SYS_EVENT_CREATE, 0);
-    CHECK(run_as(c));
-    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
-    CHECK(c->state == PROC_BLOCKED);
-    CHECK(run_as(t0) && SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && c->state == PROC_READY && c->boost == 1);
-    tick();
-    CHECK(me() == c && t0->boost == 0);
-    tick();
-    CHECK(c->boost == 0 && me() != c);
-    /* c used a whole slice: its next wake brings no boost. */
-    CHECK(c->hog == 1);
-    CHECK(run_as(c));
-    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
-    CHECK(run_as(t0) && SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && c->state == PROC_READY && c->boost == 0 && c->hog == 0);
-    /* A short burst (blocked before the timer) earns it back. */
-    CHECK(run_as(c));
-    SYS2(TWEAK_SYS_WAIT_ONE, ev, INF);
-    CHECK(run_as(t0) && SYS1(TWEAK_SYS_EVENT_SET, ev) == 0 && c->boost == 1);
-    CHECK(run_as(t0));
-    /* Without a woken thread the timer keeps plain rotation. */
-    Thread *before = me();
-    tick();
-    CHECK(me() != before);
-    CHECK(run_as(t0));
-}
-
 static void test_review_waits(void) {
     Process *p = start("r-wait");
     Thread *t0 = me();
@@ -1267,7 +1232,6 @@ int main(void) {
     test_abi();
     test_unwind();
     test_review_waits();
-    test_wake_boost();
     test_review_types();
     test_review_sections();
     test_review_vm();

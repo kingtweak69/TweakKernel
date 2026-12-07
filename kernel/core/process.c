@@ -225,11 +225,6 @@ static void wait_finish(Thread *t, u64 result) {
         t->frame->rax = result;
     }
     t->state = PROC_READY;
-    /* Only threads that worked in short bursts get the boost; one that kept
-     * the CPU for a whole slice last time (a busy redraw loop woken by a
-     * timer) waits its turn like any busy thread. */
-    t->boost = !t->hog;
-    t->hog = 0;
     if (t->proc->verbose) {
         klog("proc: wake pid=%u\n", (unsigned)t->proc->pid);
     }
@@ -763,8 +758,6 @@ int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread *
     t->user_stack = rsp;
     arch_fpu_reset_image(t->fpu);
     wait_reset(t);
-    t->boost = 0;
-    t->hog = 0;
     t->state = PROC_READY;
     p->nthreads++;
     *out = t;
@@ -1416,7 +1409,7 @@ static InterruptFrame *adopt(int next) {
     return t->frame;
 }
 
-static int pick_from(int cur, int prefer_woke) {
+static int pick_from(int cur) {
     u8 state[THREAD_CAP];
     int count = 0;
     for (int i = 0; i < THREAD_CAP; i++) {
@@ -1428,29 +1421,7 @@ static int pick_from(int cur, int prefer_woke) {
             count = i + 1;
         }
     }
-    if (!count) {
-        return -1;
-    }
-    /* When the timer ends a slice, threads that just finished a wait (I/O, a
-     * lock, a message) go first, so a reply waits at most one slice instead
-     * of a turn of every busy thread. */
-    u8 woke[THREAD_CAP];
-    int any = 0;
-    for (int i = 0; i < count; i++) {
-        woke[i] = state[i];
-        if ((state[i] == PROC_READY || state[i] == PROC_RUNNING) && !g_thread[i].boost) {
-            woke[i] = PROC_BLOCKED;
-        } else if (state[i] == PROC_READY || state[i] == PROC_RUNNING) {
-            any = 1;
-        }
-    }
-    if (any && prefer_woke) {
-        int next = sched_pick(woke, count, cur);
-        if (next >= 0) {
-            return next;
-        }
-    }
-    return sched_pick(state, count, cur);
+    return count ? sched_pick(state, count, cur) : -1;
 }
 
 static int any_blocked(void) {
@@ -1469,9 +1440,6 @@ static void halt_forever(void) {
     }
 }
 
-/* Set by the timer path for the next pick: prefer threads that woke. */
-static int g_prefer_woke;
-
 static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_ready) {
     if (keep_ready && cur >= 0 && g_thread[cur].state == PROC_RUNNING) {
         g_thread[cur].state = PROC_READY;
@@ -1482,8 +1450,7 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
         wake_timeouts();
         reap_kstacks();
         volume_flush_tick(0);
-        int next = pick_from(cur, g_prefer_woke);
-        g_prefer_woke = 0;
+        int next = pick_from(cur);
         if (next >= 0) {
             Thread *n = &g_thread[next];
             if (n->apc_deliver && thread_deliver_apc(n, n->frame) != 0) {
@@ -1619,14 +1586,11 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
     if (frame->vector != 32) {
         return 0;
     }
-    t->boost = 0; /* used its whole slice: back in line with the others */
-    t->hog = 1;
-    int next = pick_from(g_cur, 1);
+    int next = pick_from(g_cur);
     if (next < 0 || next == g_cur) {
         return 0;
     }
     accept_preempt(t->proc->pid, g_thread[next].proc->pid, frame->rip);
-    g_prefer_woke = 1;
     InterruptFrame *resumed = switch_from(g_cur, frame, 1);
     accept_check();
     return resumed == frame ? 0 : resumed;
