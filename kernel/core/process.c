@@ -1401,6 +1401,7 @@ static void deliver_pending(Thread *t) {
 /* CPU accounting: cycles between thread switches are charged to the thread
  * that ran (its system calls included; the kernel is non-preemptible), or
  * to idle. Every 10 s the log gets the busiest processes. */
+void syscall_prof_report(u64 total); /* syscall.c */
 static u64 g_run_tsc, g_idle_tsc, g_idle_reported, g_cpu_report_tick;
 static int g_run_slot = -1;
 
@@ -1444,6 +1445,7 @@ static void cpu_report(void) {
         g_proc[i].cpu_reported = g_proc[i].cpu_tsc;
     }
     klog("\n");
+    syscall_prof_report(total);
 }
 
 /* Charges the cycles since the last switch, then notes who runs next. */

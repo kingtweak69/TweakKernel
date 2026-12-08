@@ -1985,7 +1985,7 @@ static InterruptFrame *end_process(Process *p, InterruptFrame *frame, u64 num, i
     return sched_switch(frame, 0);
 }
 
-InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
+static InterruptFrame *syscall_dispatch_inner(InterruptFrame *frame) {
     Thread *t = thread_current();
     if (!t || t->state != PROC_RUNNING) {
         panic("syscall without a running thread");
@@ -2570,4 +2570,56 @@ InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     }
     accept_check();
     return frame;
+}
+
+/* Per-system-call CPU time (TSC cycles of kernel work until the call
+ * returns or switches away), reported with the CPU report (process.c). */
+static u64 g_sys_tsc[TWEAK_SYS_COUNT], g_sys_n[TWEAK_SYS_COUNT];
+static u64 g_sys_tsc_rep[TWEAK_SYS_COUNT], g_sys_n_rep[TWEAK_SYS_COUNT];
+
+static inline u64 sys_tsc(void) {
+    u32 lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
+InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
+    u64 num = frame->rax;
+    u64 start = sys_tsc();
+    InterruptFrame *r = syscall_dispatch_inner(frame);
+    if (num < TWEAK_SYS_COUNT) {
+        g_sys_tsc[num] += sys_tsc() - start;
+        g_sys_n[num]++;
+    }
+    return r;
+}
+
+void syscall_prof_report(u64 total) {
+    if (!total) {
+        return;
+    }
+    klog("sys 10s:");
+    u8 shown[TWEAK_SYS_COUNT] = {0};
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+        u64 best_d = 0;
+        for (int i = 0; i < (int)TWEAK_SYS_COUNT; i++) {
+            u64 d = g_sys_tsc[i] - g_sys_tsc_rep[i];
+            if (!shown[i] && d > best_d) {
+                best = i;
+                best_d = d;
+            }
+        }
+        if (best < 0 || best_d * 100 / total < 1) {
+            break;
+        }
+        shown[best] = 1;
+        klog(" | #%u %u%% %u calls", (unsigned)best, (unsigned)(best_d * 100 / total),
+             (unsigned)(g_sys_n[best] - g_sys_n_rep[best]));
+    }
+    klog("\n");
+    for (int i = 0; i < (int)TWEAK_SYS_COUNT; i++) {
+        g_sys_tsc_rep[i] = g_sys_tsc[i];
+        g_sys_n_rep[i] = g_sys_n[i];
+    }
 }
