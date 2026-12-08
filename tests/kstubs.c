@@ -135,6 +135,7 @@ void arch_reset(void) {
     abort();
 }
 void arch_sti(void) {}
+void uart_flush(void) {}
 
 void arch_halt(void) {
     if (sim_halt_jmp) {

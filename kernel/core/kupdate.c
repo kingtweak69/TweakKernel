@@ -1,3 +1,4 @@
+#include "kernel/platform/pc/uart.h"
 #include "tweak/kupdate.h"
 
 #include "tweak/arch.h"
@@ -147,5 +148,6 @@ void machine_reboot(void) {
         }
     }
     klog("reboot: disks flushed, restarting\n");
+    uart_flush();
     arch_reset();
 }

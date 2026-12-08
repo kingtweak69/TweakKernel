@@ -1,3 +1,4 @@
+#include "kernel/platform/pc/uart.h"
 #include "tweak/panic.h"
 #include "tweak/arch.h"
 #include "tweak/console.h"
@@ -28,6 +29,7 @@ void panic_at(const char *file, int line, const char *msg) {
     arch_cli();
     if (g_panicking) {
         klog("PANIC: recursive panic\n");
+        uart_flush();
         for (;;) {
             arch_halt();
         }
@@ -39,6 +41,7 @@ void panic_at(const char *file, int line, const char *msg) {
          (unsigned)timer_ticks());
     arch_dump_state();
     stack_trace();
+    uart_flush();
     for (;;) {
         arch_halt();
     }

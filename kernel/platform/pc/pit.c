@@ -1,6 +1,7 @@
 #include "tweak/arch.h"
 #include "tweak/timer.h"
 #include "kernel/platform/pc/pic.h"
+#include "kernel/platform/pc/uart.h"
 
 #define PIT_CH0 0x40
 #define PIT_CMD 0x43
@@ -9,6 +10,7 @@
 static void pit_irq(u8 vector) {
     (void)vector;
     timer_on_tick();
+    uart_drain();
     pic_eoi(0);
 }
 
