@@ -396,6 +396,10 @@ struct Shell {
     stdin: i64,
     /// Input read while a program ran, not yet consumed.
     pending: Vec<u8>,
+    /// The stdin pipe reached its end: never wait on it again (a closed
+    /// pipe is always "ready", and waiting on it spun the CPU while a
+    /// program ran).
+    stdin_eof: bool,
     /// Key events read but not yet consumed: typed ahead of the current
     /// line's Enter, or while a program ran. They start the next line.
     pending_keys: Vec<KeyEvent>,
@@ -427,6 +431,7 @@ impl Shell {
             let mut hit = false;
             while let Ok(Some(n)) = pipe::try_read_raw(self.stdin, &mut buf) {
                 if n == 0 {
+                    self.stdin_eof = true;
                     break;
                 }
                 for &b in &buf[..n] {
@@ -518,6 +523,7 @@ impl Shell {
         // The debug log still mirrors the program's output line by line.
         let mut logline: Vec<u8> = Vec::new();
         loop {
+            let kh = if kh == self.stdin && self.stdin_eof { 0 } else { kh };
             let hs = [rd.0.raw(), kh];
             let n = if kh != 0 { 2 } else { 1 };
             match wait_any(&hs[..n], None) {
@@ -1483,6 +1489,7 @@ fn main() -> i32 {
         cwd: alloc::format!("{}:/", fs::root_volume()),
         stdin,
         pending: Vec::new(),
+        stdin_eof: false,
         pending_keys: Vec::new(),
         seen_key: false,
     };
