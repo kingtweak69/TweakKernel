@@ -63,6 +63,7 @@ KERNEL_SRCS := \
 	kernel/core/pcidev.c \
 	kernel/core/native.c \
 	kernel/core/tfs.c \
+	kernel/core/tfs_cache.c \
 	kernel/core/clock.c \
 	kernel/core/kupdate.c \
 	kernel/platform/uefi/memmap.c \

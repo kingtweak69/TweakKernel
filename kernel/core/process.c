@@ -1507,7 +1507,10 @@ static int any_blocked(void) {
     return 0;
 }
 
+void uart_flush(void); /* platform: the log reaches the serial port first */
+
 static void halt_forever(void) {
+    uart_flush();
     arch_cli();
     for (;;) {
         arch_halt();

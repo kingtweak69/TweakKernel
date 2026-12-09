@@ -106,15 +106,32 @@ static void list_clear(TfsList *l) {
 /* ---------------------------------------------------------- blocks */
 
 #define TFS_READ_RUN 64u /* blocks per device request on file reads */
-#define TFS_BC_SETS 512u
 #define TFS_BC_WAYS 4u
+
+/* Where the read cache's blocks live. The defaults use the kernel heap
+ * (8 MiB of cache); the kernel (tfs_cache.c) gives it free physical pages,
+ * up to 512 MiB, so programs read again (the Claude app's 100 MiB bundle)
+ * come from memory instead of a slow VPS disk. */
+__attribute__((weak)) u32 tfs_cache_blocks(void) {
+    return 2048;
+}
+__attribute__((weak)) void *tfs_cache_page_alloc(void) {
+    return kmalloc(TFS_BLOCK);
+}
+__attribute__((weak)) void tfs_cache_page_free(void *p) {
+    kfree(p);
+}
 
 static int dev_read_raw(TfsVol *v, u64 blk, void *buf) {
     return v->dev.read(v->dev.ctx, v->base + blk * TFS_SECTORS_PER_BLOCK, TFS_SECTORS_PER_BLOCK, buf) ? TFS_E_IO : 0;
 }
 
 static void bc_init(TfsVol *v) {
-    const u32 n = TFS_BC_SETS * TFS_BC_WAYS;
+    v->bc_sets = tfs_cache_blocks() / TFS_BC_WAYS;
+    if (v->bc_sets == 0) {
+        v->bc_sets = 1;
+    }
+    const u32 n = v->bc_sets * TFS_BC_WAYS;
     v->bc_blk = kmalloc(n * sizeof(u64));
     v->bc_data = kmalloc(n * sizeof(u8 *));
     v->bc_used = kmalloc(n * sizeof(u32));
@@ -137,8 +154,10 @@ static void bc_init(TfsVol *v) {
 
 static void bc_free(TfsVol *v) {
     if (v->bc_data) {
-        for (u32 i = 0; i < TFS_BC_SETS * TFS_BC_WAYS; i++) {
-            kfree(v->bc_data[i]);
+        for (u32 i = 0; i < v->bc_sets * TFS_BC_WAYS; i++) {
+            if (v->bc_data[i]) {
+                tfs_cache_page_free(v->bc_data[i]);
+            }
         }
     }
     kfree(v->bc_blk);
@@ -151,7 +170,7 @@ static void bc_free(TfsVol *v) {
 
 /* The way holding blk, or -1. */
 static int bc_find(TfsVol *v, u64 blk) {
-    u32 set = (u32)(blk % TFS_BC_SETS) * TFS_BC_WAYS;
+    u32 set = (u32)(blk % v->bc_sets) * TFS_BC_WAYS;
     for (u32 w = 0; w < TFS_BC_WAYS; w++) {
         if (v->bc_blk[set + w] == blk) {
             return (int)(set + w);
@@ -167,7 +186,7 @@ static void bc_put(TfsVol *v, u64 blk, const void *data) {
     }
     int at = bc_find(v, blk);
     if (at < 0) {
-        u32 set = (u32)(blk % TFS_BC_SETS) * TFS_BC_WAYS;
+        u32 set = (u32)(blk % v->bc_sets) * TFS_BC_WAYS;
         u32 pick = set;
         for (u32 w = 1; w < TFS_BC_WAYS; w++) {
             if (v->bc_used[set + w] < v->bc_used[pick]) {
@@ -175,7 +194,7 @@ static void bc_put(TfsVol *v, u64 blk, const void *data) {
             }
         }
         if (!v->bc_data[pick]) {
-            v->bc_data[pick] = kmalloc(BLK);
+            v->bc_data[pick] = tfs_cache_page_alloc();
             if (!v->bc_data[pick]) {
                 return;
             }
@@ -1058,6 +1077,11 @@ i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len) {
         }
         if (!b) {
             tweak_memset(out + done, 0, chunk);
+        } else if (chunk == BLK && !dirty_find(v, b) && v->bc_blk && bc_find(v, b) >= 0) {
+            /* A whole block already in the read cache. */
+            int at = bc_find(v, b);
+            tweak_memcpy(out + done, v->bc_data[at], BLK);
+            v->bc_used[at] = ++v->bc_clock;
         } else if (chunk == BLK && !dirty_find(v, b)) {
             /* Whole file blocks, past both caches: a run of them that lies
              * contiguous on the device is one request (0.20.2: was one per
@@ -1065,7 +1089,8 @@ i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len) {
             u64 run = 1;
             while (run < TFS_READ_RUN && done + (run + 1) * BLK <= len) {
                 u64 nb = 0;
-                if (file_map(v, &n, pos / BLK + run, &nb) || nb != b + run || dirty_find(v, nb)) {
+                if (file_map(v, &n, pos / BLK + run, &nb) || nb != b + run || dirty_find(v, nb) ||
+                    (v->bc_blk && bc_find(v, nb) >= 0)) {
                     break;
                 }
                 run++;
@@ -1076,6 +1101,9 @@ i64 tfs_read(TfsVol *v, u32 ino, u64 off, void *buf, u64 len) {
                      : 0;
             if (rc) {
                 return rc;
+            }
+            for (u64 k = 0; k < run; k++) {
+                bc_put(v, b + k, out + done + k * BLK); /* read again from memory */
             }
             done += run * BLK;
             continue;

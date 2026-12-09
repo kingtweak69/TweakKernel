@@ -31,53 +31,25 @@ static int uart_tx_ready(void) {
     return (arch_inb(COM1 + 5) & 0x20) != 0;
 }
 
-/* Output waits in a ring and goes to the port as fast as it takes it: when
- * the transmitter is empty, its 16-byte FIFO is filled; the timer tick and
- * each new character keep it going. The CPU never spins on the port (on a
- * VPS every port access is an emulated one, and a waiting serial console
- * used to cost a large share of the CPU). uart_flush waits it out (panic). */
-#define TX_RING 65536u
-static char g_tx[TX_RING];
-static u64 g_tx_head, g_tx_tail; /* head: next to send; tail: next free */
-
+/* Characters go straight to the port (a buffer lost output under floods,
+ * and on a VPS the port is ready at once: each character costs the same
+ * emulated accesses either way). QEMU's debug port is written only when
+ * it is there: on a VPS each write to it was a wasted emulated access. */
 void uart_drain(void) {
-    if (!g_present) {
-        g_tx_head = g_tx_tail;
-        return;
-    }
-    if (g_tx_head == g_tx_tail || !uart_tx_ready()) {
-        return;
-    }
-    for (int i = 0; i < 16 && g_tx_head != g_tx_tail; i++) {
-        arch_outb(COM1, (u8)g_tx[g_tx_head % TX_RING]);
-        g_tx_head++;
-    }
 }
 
 void uart_flush(void) {
-    for (u32 spins = 0; g_present && g_tx_head != g_tx_tail && spins < 10000000; spins++) {
-        if (uart_tx_ready()) {
-            uart_drain();
-        } else {
-            arch_pause();
-        }
-    }
 }
 
 void uart_putc(char c) {
+    if (g_present) {
+        for (u32 spins = 0; spins < 100000 && !uart_tx_ready(); spins++) {
+            arch_pause();
+        }
+        arch_outb(COM1, (u8)c);
+    }
     if (g_debugcon) {
         arch_outb(0xE9, (u8)c);
-    }
-    if (!g_present) {
-        return;
-    }
-    if (g_tx_tail - g_tx_head >= TX_RING) {
-        g_tx_head++; /* full: the oldest character goes */
-    }
-    g_tx[g_tx_tail % TX_RING] = c;
-    g_tx_tail++;
-    if (c == '\n' || g_tx_tail - g_tx_head >= 16) {
-        uart_drain();
     }
 }
 

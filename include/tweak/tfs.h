@@ -208,6 +208,7 @@ typedef struct {
     u8 **bc_data;
     u32 *bc_used;
     u32 bc_clock;
+    u32 bc_sets; /* the read cache: bc_sets sets of TFS_BC_WAYS blocks */
     u64 commits;
     /* the rollback this mount performed (scheduled or a failed trial): its
      * id and result; and whether this boot is a trial (boots left) */
