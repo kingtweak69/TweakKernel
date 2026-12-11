@@ -400,6 +400,8 @@ struct Shell {
     /// pipe is always "ready", and waiting on it spun the CPU while a
     /// program ran).
     stdin_eof: bool,
+    /// Programs started with a final "&", kept until the shell ends.
+    background: Vec<Child>,
     /// Key events read but not yet consumed: typed ahead of the current
     /// line's Enter, or while a program ran. They start the next line.
     pending_keys: Vec<KeyEvent>,
@@ -481,6 +483,11 @@ impl Shell {
     }
 
     fn run_native(&mut self, path: &str, args: &[&str]) {
+        // A last word "&": start it and go on without waiting (its output
+        // is dropped). The remote link starts a program this way and looks
+        // at the screen while it runs.
+        let background = args.last() == Some(&"&");
+        let args = if background { &args[..args.len() - 1] } else { args };
         let renv = root_env();
         let home = alloc::format!("HOME={}:/Users", fs::root_volume());
         let (rd, wr) = match pipe::pipe() {
@@ -500,6 +507,18 @@ impl Shell {
             .collect();
         for kv in &size {
             cmd.env(kv);
+        }
+        if background {
+            drop(wr);
+            drop(rd);
+            match cmd.spawn() {
+                Ok(c) => {
+                    self.con.line(&alloc::format!("[started in the background: handle {}]", c.handle()));
+                    self.background.push(c);
+                }
+                Err(e) => self.error(path, e),
+            }
+            return;
         }
         cmd.handle(1, wr.0.raw()).handle(2, wr.0.raw());
         if interactive {
@@ -1490,6 +1509,7 @@ fn main() -> i32 {
         stdin,
         pending: Vec::new(),
         stdin_eof: false,
+        background: Vec::new(),
         pending_keys: Vec::new(),
         seen_key: false,
     };
