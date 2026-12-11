@@ -658,7 +658,7 @@ static void test_sections(void) {
     Process *q = proc_create("t-sec2", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
     CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 4096, 2) == -TWEAK_ERR_INVAL); /* bit 0 is IMAGE since M5 */
-    CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, (4ULL << 20) + 1, 0) == -TWEAK_ERR_INVAL);
+    CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, SECTION_MAX_BYTES + 1, 0) == -TWEAK_ERR_INVAL);
     long frames = sim_live;
     sim_budget = 1;
     CHECK(SYS2(TWEAK_SYS_SECTION_CREATE, 3 * 4096, 0) == -TWEAK_ERR_NOMEM);
