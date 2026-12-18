@@ -24,7 +24,7 @@
  */
 
 #define PROC_CAP 32 /* accept.c keeps 32-bit slot masks */
-#define THREAD_CAP 512 /* 0.20.2: Node.js programs and their children (was 128) */
+#define THREAD_CAP 1024 /* Chromium (the Claude app): ~400 threads in its processes (was 512, before that 128) */
 #define PROC_THREAD_MAX 256 /* was 64 */
 _Static_assert(THREAD_CAP <= SCHED_SLOTS_MAX, "the scheduler takes the whole thread table");
 #define KSTACK_BYTES 16384u

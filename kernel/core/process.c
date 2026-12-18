@@ -53,7 +53,20 @@ _Static_assert(__builtin_offsetof(Thread, fpu) == 0 && sizeof(Thread) % 16 == 0,
  */
 
 static Process g_proc[PROC_CAP];
-static Thread g_thread[THREAD_CAP] TWEAK_ALIGN(64);
+/* The thread table lives on the kernel heap, allocated (zeroed, 64-byte
+ * aligned for the FPU save areas) on first use: as a static array it made
+ * the kernel image too large to load at 2 MiB once it grew to 1024
+ * threads. */
+static Thread *g_thread_tab;
+static Thread *threads_alloc(void) {
+    const u64 bytes = (u64)THREAD_CAP * sizeof(Thread) + 64;
+    u8 *raw = kmalloc(bytes);
+    if (!raw) panic("no memory for the thread table");
+    tweak_memset(raw, 0, bytes);
+    g_thread_tab = (Thread *)(((uptr)raw + 63) & ~(uptr)63);
+    return g_thread_tab;
+}
+#define g_thread (g_thread_tab ? g_thread_tab : threads_alloc())
 static int g_cur = -1;
 static int g_active;
 static u64 g_next_pid = 1;
@@ -916,10 +929,12 @@ Process *proc_create(const char *name, const void *image, u64 size, int spawned,
 Process *proc_create_image(const char *name, Section *exe, Section *ldr, int *err) {
     *err = -TWEAK_ERR_NOMEM;
     if (thread_records_live() >= THREAD_CAP) {
+        klog("proc: %s not started: all %d thread records in use\n", name, THREAD_CAP);
         return 0;
     }
     Process *p = proc_alloc(name, 1, -1);
     if (!p) {
+        klog("proc: %s not started: no process slot (%d)\n", name, PROC_CAP);
         return 0;
     }
     u64 exe_base = 0;
@@ -1067,10 +1082,12 @@ static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *siz
 Process *proc_create_elf(const char *name, KFile *f, int *err) {
     *err = -TWEAK_ERR_NOMEM;
     if (thread_records_live() >= THREAD_CAP) {
+        klog("proc: %s not started: all %d thread records in use\n", name, THREAD_CAP);
         return 0;
     }
     Process *p = proc_alloc(name, 1, -1);
     if (!p) {
+        klog("proc: %s not started: no process slot (%d)\n", name, PROC_CAP);
         return 0;
     }
     u64 base = 0, entry = 0, size = 0, stack = 0;

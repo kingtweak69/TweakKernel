@@ -1190,14 +1190,16 @@ static void test_unwind(void) {
         made++;
     }
     CHECK(r == -TWEAK_ERR_NOMEM && made == PROC_THREAD_MAX - 1 && thread_records_live() == PROC_THREAD_MAX + 2);
-    Thread *bt = 0;
-    for (int i = 0; i < THREAD_CAP; i++)
-        if (thread_slot(i)->proc == b) bt = thread_slot(i);
-    CHECK(run_as(bt));
-    made = 0;
-    while ((r = spawn_thread()) > 0) {
-        SYS1(TWEAK_SYS_CLOSE, r);
-        made++;
+    /* More processes, each with its most threads, until the table is full. */
+    Process *cur = b;
+    for (int round = 0; round < THREAD_CAP / PROC_THREAD_MAX + 2 && cur; round++) {
+        Thread *ct = 0;
+        for (int i = 0; i < THREAD_CAP; i++)
+            if (thread_slot(i)->proc == cur) ct = thread_slot(i);
+        CHECK(run_as(ct));
+        while ((r = spawn_thread()) > 0) SYS1(TWEAK_SYS_CLOSE, r);
+        if (thread_records_live() >= THREAD_CAP) break;
+        cur = proc_create("t-cap-n", user_m4_child_elf, user_m4_child_elf_len, 1, -1);
     }
     CHECK(r == -TWEAK_ERR_NOMEM && thread_records_live() == THREAD_CAP);
     reset_world("thread-cap");

@@ -644,10 +644,15 @@ static void test_malformed(void) {
     }
     CHECK(made == PROC_THREADS - 1); /* including this one */
     CHECK(tweak_sem_release(sem, (unsigned long)made) == 0);
-    tweak_sleep(3);
-    /* All exited: a new thread can be created again. */
+    /* All exit: a new thread can be created again (they take a few ticks:
+     * with the 1024-thread scheduler table, more than 3). */
     unsigned long st;
-    long again = m4_thread(block_worker, sem, 0, 0, &st);
+    unsigned long again_top = m4_stack(16384, &st);
+    long again = -1;
+    for (int tries = 0; tries < 200 && again <= 0; tries++) {
+        tweak_sleep(1);
+        again = tweak_thread_create((void *)block_worker, again_top, (unsigned long)sem, 0, 0, 0);
+    }
     CHECK(again > 0 && tweak_sem_release(sem, 1) == 0 && m4_join(again, st) == 0);
     CHECK(tweak_vm_release(sbase) == 0 && tweak_close(sem) == 0);
     say("m4: malformed and limits\n");
