@@ -17,7 +17,7 @@
  * after the dispatcher lock), as noted in ARCHITECTURE.md.
  */
 
-#define FILE_CAP 64 /* M9: was 16; a native root keeps more files open */
+#define FILE_CAP 1024 /* Chromium (the Claude app) keeps many cache and database files open (was 64; M9: 16) */
 #define FILE_MAX_BYTES (1ULL << 20) /* 1 MiB per RAM file */
 #define COMPLETION_CAP 64 /* 0.20.2: one per Node.js program and thread pool (was 16) */
 #define COMPLETION_Q 256 /* 0.20.2: a Node.js event loop gets bursts (was 32); TweakWin waits for room */
