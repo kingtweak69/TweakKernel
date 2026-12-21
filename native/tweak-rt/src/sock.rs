@@ -1,4 +1,4 @@
-//! TCP for any TweakOS program, through the network service.
+//! TCP and UDP for any TweakOS program, through the network service.
 //!
 //! The network service (`net service`) owns the network chip and the
 //! TCP/IP stack, so other programs reach the network through it: a named
@@ -26,7 +26,7 @@ use crate::time;
 pub const NAME: &str = "net.sockets";
 pub const MAGIC: u32 = u32::from_le_bytes(*b"TWSK");
 pub const VERSION: u32 = 1;
-pub const SLOTS: usize = 24;
+pub const SLOTS: usize = 64;
 pub const HDR: usize = 4096;
 pub const SLOT_HDR: usize = 512;
 pub const RX: usize = 64 * 1024;
@@ -41,6 +41,12 @@ pub const H_SLOTS: usize = 8;
 pub const H_SLOT_SIZE: usize = 12;
 /// Bumped by the service on every pass (it is alive).
 pub const H_BEAT: usize = 16;
+/// This machine's IPv4 address, gateway and DNS server (network order in
+/// memory, like S_ADDR); 0 while there is none.
+pub const H_ADDR: usize = 20;
+pub const H_GATEWAY: usize = 24;
+pub const H_DNS: usize = 28;
+pub const H_PREFIX: usize = 32;
 
 // Slot header.
 pub const S_STATE: usize = 0;
@@ -74,6 +80,20 @@ pub const CLOSING: u32 = 7; // the client let go; the service frees it
 // Ops.
 pub const OP_CONNECT: u32 = 1;
 pub const OP_RESOLVE: u32 = 2;
+/// A UDP socket on S_PORT (0: any free port; the service writes the real
+/// one). The rings then hold datagrams, each a DGRAM_HDR-byte header
+/// (length, IPv4 address, port, all u32) and the data, padded to 4 bytes.
+pub const OP_UDP: u32 = 3;
+
+pub const DGRAM_HDR: usize = 12;
+/// The most one datagram carries: an Ethernet frame's worth (no IP
+/// fragments).
+pub const DGRAM_MAX: usize = 1472;
+
+/// The ring space a datagram of `len` bytes takes.
+pub fn dgram_size(len: usize) -> usize {
+    DGRAM_HDR + len.next_multiple_of(4)
+}
 
 // Flags.
 pub const F_RX_EOF: u32 = 1; // the peer finished sending
@@ -94,6 +114,89 @@ pub fn rx_data(slot: *mut u8) -> *mut u8 {
 
 pub fn tx_data(slot: *mut u8) -> *mut u8 {
     unsafe { slot.add(SLOT_HDR + RX) }
+}
+
+/// Copies into a ring of `size` bytes at position `at`, wrapping.
+pub fn ring_put(ring: *mut u8, size: usize, at: u32, data: &[u8]) {
+    let at = at as usize % size;
+    let first = data.len().min(size - at);
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), ring.add(at), first);
+        core::ptr::copy_nonoverlapping(data[first..].as_ptr(), ring, data.len() - first);
+    }
+}
+
+/// Copies out of a ring.
+pub fn ring_get(ring: *mut u8, size: usize, at: u32, out: &mut [u8]) {
+    let at = at as usize % size;
+    let first = out.len().min(size - at);
+    let rest = out.len() - first;
+    unsafe {
+        core::ptr::copy_nonoverlapping(ring.add(at), out.as_mut_ptr(), first);
+        core::ptr::copy_nonoverlapping(ring, out.as_mut_ptr().add(first), rest);
+    }
+}
+
+/// Puts one datagram in a ring; false when there is no room for it.
+pub fn dgram_put(
+    ring: *mut u8,
+    size: usize,
+    head: &AtomicU32,
+    tail: &AtomicU32,
+    addr: [u8; 4],
+    port: u16,
+    data: &[u8],
+) -> bool {
+    let h = head.load(Ordering::Acquire);
+    let used = h.wrapping_sub(tail.load(Ordering::Acquire)) as usize;
+    let need = dgram_size(data.len());
+    if data.len() > DGRAM_MAX || used > size || size - used < need {
+        return false;
+    }
+    let mut hdr = [0u8; DGRAM_HDR];
+    hdr[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    hdr[4..8].copy_from_slice(&addr);
+    hdr[8..].copy_from_slice(&(port as u32).to_le_bytes());
+    ring_put(ring, size, h, &hdr);
+    ring_put(ring, size, h.wrapping_add(DGRAM_HDR as u32), data);
+    head.store(h.wrapping_add(need as u32), Ordering::Release);
+    true
+}
+
+/// Takes one datagram out of a ring: its length, sender (or receiver) and
+/// port. Ok(None) when the ring is empty; Err when what is there is not a
+/// datagram (the other side is a broken program).
+#[allow(clippy::type_complexity, clippy::result_unit_err)]
+pub fn dgram_take(
+    ring: *mut u8,
+    size: usize,
+    head: &AtomicU32,
+    tail: &AtomicU32,
+    out: &mut [u8; DGRAM_MAX],
+) -> Result<Option<(usize, [u8; 4], u16)>, ()> {
+    let t = tail.load(Ordering::Acquire);
+    let have = head.load(Ordering::Acquire).wrapping_sub(t) as usize;
+    if have == 0 {
+        return Ok(None);
+    }
+    if have < DGRAM_HDR || have > size {
+        return Err(());
+    }
+    let mut hdr = [0u8; DGRAM_HDR];
+    ring_get(ring, size, t, &mut hdr);
+    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if len > DGRAM_MAX || dgram_size(len) > have {
+        return Err(());
+    }
+    ring_get(
+        ring,
+        size,
+        t.wrapping_add(DGRAM_HDR as u32),
+        &mut out[..len],
+    );
+    tail.store(t.wrapping_add(dgram_size(len) as u32), Ordering::Release);
+    let addr = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    Ok(Some((len, addr, u16::from_le_bytes([hdr[8], hdr[9]]))))
 }
 
 /// The slot's error message.
@@ -196,7 +299,7 @@ fn submit(op: u32, host: &str, port: u16) -> Result<usize, String> {
         field(s, S_STATE).store(REQUEST, Ordering::Release);
         return Ok(i);
     }
-    Err("no free socket (all 24 in use)".into())
+    Err(format!("no free socket (all {} in use)", SLOTS))
 }
 
 /// Waits while the slot is REQUEST or BUSY; the state it ends in.
@@ -329,6 +432,71 @@ impl TcpStream {
 }
 
 impl Drop for TcpStream {
+    fn drop(&mut self) {
+        field(self.slot, S_STATE).store(CLOSING, Ordering::Release);
+    }
+}
+
+/// This machine's IPv4 address, when the network is up.
+pub fn local_address() -> Option<[u8; 4]> {
+    let a = field(section().ok()?, H_ADDR).load(Ordering::Acquire);
+    (a != 0).then(|| a.to_le_bytes())
+}
+
+/// A UDP socket.
+pub struct UdpSocket {
+    slot: *mut u8,
+}
+
+impl UdpSocket {
+    /// Listens on `port` (0: any free one). Datagrams to 127.0.0.1 and to
+    /// this machine's own address reach other UDP sockets here.
+    pub fn bind(port: u16) -> Result<UdpSocket, String> {
+        let i = submit(OP_UDP, "0.0.0.0", port)?;
+        let s = slot_base(section()?, i);
+        let u = UdpSocket { slot: s };
+        match settle(s, 5 * time::HZ) {
+            OPEN => Ok(u),
+            FAILED => Err(message(s)),
+            _ => Err("udp: no answer from the network service".into()),
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        field(self.slot, S_PORT).load(Ordering::Acquire) as u16
+    }
+
+    /// Sends one datagram (at most DGRAM_MAX bytes); false when the send
+    /// ring is full.
+    pub fn send_to(&mut self, data: &[u8], addr: [u8; 4], port: u16) -> Result<bool, String> {
+        let s = self.slot;
+        if data.len() > DGRAM_MAX {
+            return Err(format!("udp: at most {} bytes at once", DGRAM_MAX));
+        }
+        if field(s, S_STATE).load(Ordering::Acquire) != OPEN {
+            return Err(message(s));
+        }
+        let (h, t) = (field(s, S_TX_HEAD), field(s, S_TX_TAIL));
+        Ok(dgram_put(tx_data(s), TX, h, t, addr, port, data))
+    }
+
+    /// The next datagram, if one has arrived: its length and sender.
+    #[allow(clippy::type_complexity)]
+    pub fn try_recv(
+        &mut self,
+        buf: &mut [u8; DGRAM_MAX],
+    ) -> Result<Option<(usize, [u8; 4], u16)>, String> {
+        let s = self.slot;
+        let (h, t) = (field(s, S_RX_HEAD), field(s, S_RX_TAIL));
+        match dgram_take(rx_data(s), RX, h, t, buf) {
+            Ok(None) if field(s, S_STATE).load(Ordering::Acquire) == FAILED => Err(message(s)),
+            Ok(r) => Ok(r),
+            Err(()) => Err("udp: the receive ring is damaged".into()),
+        }
+    }
+}
+
+impl Drop for UdpSocket {
     fn drop(&mut self) {
         field(self.slot, S_STATE).store(CLOSING, Ordering::Release);
     }

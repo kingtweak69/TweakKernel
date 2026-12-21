@@ -1,5 +1,5 @@
 //! The network service's side of `net.sockets` (tweak_rt::sock): runs the
-//! TCP connections and name lookups other programs ask for.
+//! TCP connections, UDP sockets and name lookups other programs ask for.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::wire::{IpAddress, IpEndpoint};
 use tweak_rt::shm::{Mutex, Shared};
 use tweak_rt::sock::*;
@@ -17,6 +17,8 @@ use tweak_rt::time;
 const CONNECT_TICKS: u64 = 20 * time::HZ;
 const LIFE_CHECK_TICKS: u64 = time::HZ;
 const LINGER_TICKS: u64 = 5 * time::HZ;
+/// Datagrams waiting inside the stack, each way.
+const UDP_QUEUE: usize = 64;
 
 pub struct Sockd {
     _shm: Shared,
@@ -24,6 +26,9 @@ pub struct Sockd {
     conn: [Option<SocketHandle>; SLOTS],
     deadline: [u64; SLOTS],
     shut_sent: [bool; SLOTS],
+    /// UDP sockets: the handle and the port.
+    udp: [Option<(SocketHandle, u16)>; SLOTS],
+    closing_udp: Vec<(SocketHandle, u64)>,
     /// Connections the clients let go of, closing politely (FIN) first.
     closing: Vec<(SocketHandle, u64)>,
     next_life: u64,
@@ -44,6 +49,8 @@ impl Sockd {
             conn: [None; SLOTS],
             deadline: [0; SLOTS],
             shut_sent: [false; SLOTS],
+            udp: [None; SLOTS],
+            closing_udp: Vec::new(),
             closing: Vec::new(),
             next_life: 0,
         })
@@ -59,12 +66,17 @@ impl Sockd {
     pub fn network_lost(&mut self) {
         for i in 0..SLOTS {
             self.conn[i] = None;
+            self.udp[i] = None;
             let st = field(slot_base(self.base, i), S_STATE).load(Ordering::Acquire);
             if st == BUSY || st == OPEN {
                 self.fail(i, "the network connection was lost");
             }
         }
         self.closing.clear();
+        self.closing_udp.clear();
+        for f in [H_ADDR, H_GATEWAY, H_DNS, H_PREFIX] {
+            field(self.base, f).store(0, Ordering::Release);
+        }
     }
 
     /// One pass over the slots.
@@ -73,6 +85,7 @@ impl Sockd {
         let check_life = time::ticks() >= self.next_life;
         if check_life {
             self.next_life = time::ticks() + LIFE_CHECK_TICKS;
+            self.publish_addresses(n);
         }
         for i in 0..SLOTS {
             let s = slot_base(self.base, i);
@@ -90,8 +103,16 @@ impl Sockd {
             match st {
                 REQUEST => self.start(n, i),
                 BUSY => self.connecting(n, i),
+                OPEN if self.udp[i].is_some() => self.pump_udp(n, i),
                 OPEN => self.pump(n, i),
                 CLOSING => {
+                    if self.udp[i].is_some() {
+                        // What was sent just before closing still goes out.
+                        self.pump_udp(n, i);
+                    }
+                    if let Some((h, _)) = self.udp[i].take() {
+                        self.closing_udp.push((h, time::ticks() + time::HZ));
+                    }
                     if let Some(h) = self.conn[i].take() {
                         n.sockets.get_mut::<tcp::Socket>(h).close();
                         self.closing.push((h, time::ticks() + LINGER_TICKS));
@@ -103,6 +124,13 @@ impl Sockd {
         }
         // Closed connections leave the socket set once their FIN is done.
         let now = time::ticks();
+        self.closing_udp.retain(|&(h, until)| {
+            let done = n.sockets.get::<udp::Socket>(h).send_queue() == 0 || now >= until;
+            if done {
+                n.sockets.remove(h);
+            }
+            !done
+        });
         self.closing.retain(|&(h, until)| {
             let st = n.sockets.get::<tcp::Socket>(h).state();
             if st == tcp::State::Closed || st == tcp::State::TimeWait || now >= until {
@@ -118,6 +146,9 @@ impl Sockd {
     fn start(&mut self, n: &mut crate::Net, i: usize) {
         let s = slot_base(self.base, i);
         field(s, S_STATE).store(BUSY, Ordering::Release);
+        if field(s, S_OP).load(Ordering::Acquire) == OP_UDP {
+            return self.start_udp(n, i);
+        }
         let len = (field(s, S_HOST_LEN).load(Ordering::Acquire) as usize).min(HOST_MAX);
         let host =
             String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(s.add(S_HOST), len) })
@@ -151,6 +182,111 @@ impl Sockd {
                 self.shut_sent[i] = false;
             }
             _ => self.fail(i, "unknown request"),
+        }
+    }
+
+    /// The machine's addresses, for programs that list network adapters.
+    fn publish_addresses(&self, n: &crate::Net) {
+        let v =
+            |a: Option<smoltcp::wire::Ipv4Address>| a.map_or(0, |a| u32::from_le_bytes(a.octets()));
+        let prefix = n.iface.ip_addrs().first().map_or(0, |c| c.prefix_len());
+        field(self.base, H_ADDR).store(v(n.iface.ipv4_addr()), Ordering::Release);
+        field(self.base, H_GATEWAY).store(v(n.gateway), Ordering::Release);
+        field(self.base, H_DNS).store(v(n.dns_servers.first().copied()), Ordering::Release);
+        field(self.base, H_PREFIX).store(prefix as u32, Ordering::Release);
+    }
+
+    fn udp_port_used(&self, port: u16) -> bool {
+        self.udp.iter().flatten().any(|&(_, p)| p == port)
+    }
+
+    fn start_udp(&mut self, n: &mut crate::Net, i: usize) {
+        let s = slot_base(self.base, i);
+        let mut port = field(s, S_PORT).load(Ordering::Acquire) as u16;
+        if port == 0 {
+            let mut r = [0u8; 2];
+            let _ = getrandom::getrandom(&mut r);
+            let at = u16::from_le_bytes(r) % 16384;
+            // 64 slots, 16384 ports: one is free.
+            port = (0..SLOTS as u16 + 1)
+                .map(|k| 49152 + (at + k) % 16384)
+                .find(|&p| !self.udp_port_used(p))
+                .unwrap_or(49152);
+        } else if self.udp_port_used(port) {
+            return self.fail(i, &format!("udp port {}: address in use", port));
+        }
+        let buf = || {
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_QUEUE],
+                vec![0; UDP_QUEUE * 1024],
+            )
+        };
+        let mut sock = udp::Socket::new(buf(), buf());
+        if let Err(e) = sock.bind(port) {
+            return self.fail(i, &format!("udp port {}: {:?}", port, e));
+        }
+        self.udp[i] = Some((n.sockets.add(sock), port));
+        field(s, S_PORT).store(port as u32, Ordering::Release);
+        field(s, S_ADDR).store(
+            field(self.base, H_ADDR).load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        field(s, S_STATE).store(OPEN, Ordering::Release);
+    }
+
+    /// Hands a datagram to a socket on this machine; whether one has the port.
+    fn deliver_local(&self, from: [u8; 4], from_port: u16, port: u16, data: &[u8]) {
+        for (i, u) in self.udp.iter().enumerate() {
+            if u.is_some_and(|(_, p)| p == port) {
+                let s = slot_base(self.base, i);
+                let (h, t) = (field(s, S_RX_HEAD), field(s, S_RX_TAIL));
+                dgram_put(rx_data(s), RX, h, t, from, from_port, data);
+            }
+        }
+    }
+
+    fn pump_udp(&mut self, n: &mut crate::Net, i: usize) {
+        let Some((h, my_port)) = self.udp[i] else {
+            return;
+        };
+        let s = slot_base(self.base, i);
+        let me = field(self.base, H_ADDR)
+            .load(Ordering::Acquire)
+            .to_le_bytes();
+        let mut buf = [0u8; DGRAM_MAX];
+        // Client -> network (or another socket here).
+        while n.sockets.get::<udp::Socket>(h).can_send() {
+            let (th, tt) = (field(s, S_TX_HEAD), field(s, S_TX_TAIL));
+            match dgram_take(tx_data(s), TX, th, tt, &mut buf) {
+                Ok(None) => break,
+                Err(()) => {
+                    if let Some((h, _)) = self.udp[i].take() {
+                        n.sockets.remove(h);
+                    }
+                    return self.fail(i, "the send ring is damaged");
+                }
+                Ok(Some((len, to, port))) => {
+                    if to[0] == 127 || (to == me && me != [0; 4]) {
+                        let from = if to[0] == 127 { [127, 0, 0, 1] } else { me };
+                        self.deliver_local(from, my_port, port, &buf[..len]);
+                        continue;
+                    }
+                    let end = IpEndpoint::new(IpAddress::v4(to[0], to[1], to[2], to[3]), port);
+                    // Unsendable (no route, port 0) or no room: lost, as UDP
+                    // allows.
+                    let _ = n
+                        .sockets
+                        .get_mut::<udp::Socket>(h)
+                        .send_slice(&buf[..len], end);
+                }
+            }
+        }
+        // Network -> client. A full ring drops the datagram.
+        let sk = n.sockets.get_mut::<udp::Socket>(h);
+        while let Ok((data, meta)) = sk.recv() {
+            let IpAddress::Ipv4(a) = meta.endpoint.addr;
+            let (rh, rt) = (field(s, S_RX_HEAD), field(s, S_RX_TAIL));
+            dgram_put(rx_data(s), RX, rh, rt, a.octets(), meta.endpoint.port, data);
         }
     }
 

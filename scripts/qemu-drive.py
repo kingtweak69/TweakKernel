@@ -252,6 +252,9 @@ VPS = [
     ('nc 10.0.2.2 18080 "GET /tweakos.txt HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n"',
      ["tsh| nc: connected to 10.0.2.2:18080", "tsh| HTTP/1.1 200 OK", "tsh| hello from the QEMU host", "bytes received"]),
     ("nc 10.0.2.2 1", "tsh| nc: 10.0.2.2:1: connection refused"),
+    # UDP: between two sockets here, then to the host's echo server and back.
+    ("nc -ut", "tsh| nc: udp: 200 datagrams, 147100 bytes, all correct"),
+    ("nc -u 10.0.2.2 18081 over-udp", "bytes from 10.0.2.2:18081: echo over-udp"),
     ("net config dhcp", "tsh| net: DHCP from now on"),
     # 0.20.0: the VNC console's mouse is a PS/2 mouse (with a wheel).
     ("mouse", "tsh| move the mouse and click"),

@@ -142,6 +142,16 @@ def dns_server(s):
             s.sendto(r, peer)
 
 
+def udp_echo():
+    """Answers each datagram with "echo " and the datagram (nc -u's test)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", HTTP_PORT + 1))
+    while True:
+        q, peer = s.recvfrom(2048)
+        s.sendto(b"echo " + q, peer)
+
+
 def main():
     certs = tempfile.mkdtemp(prefix="tweakos-tls-")
     make_certs(certs)
@@ -156,6 +166,7 @@ def main():
     tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
     for target in (plain.serve_forever, tls.serve_forever):
         threading.Thread(target=target, daemon=True).start()
+    threading.Thread(target=udp_echo, daemon=True).start()
     dns = dns_socket()
     if dns:
         threading.Thread(target=dns_server, args=(dns,), daemon=True).start()
