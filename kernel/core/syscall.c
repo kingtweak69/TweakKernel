@@ -2252,6 +2252,16 @@ static InterruptFrame *syscall_dispatch_inner(InterruptFrame *frame) {
     case TWEAK_SYS_MUTEX_RELEASE:
         ret = sys_mutex_release(t, (i64)a0);
         break;
+    case TWEAK_SYS_THREAD_URGENT: {
+        Thread *target = t;
+        ret = a1 > 1 ? -TWEAK_ERR_INVAL : a0 ? thread_handle(p, (i64)a0, HANDLE_RIGHT_SUSPEND, &target) : 0;
+        if (ret == 0) {
+            ret = target->urgent;
+            target->urgent = (u8)a1;
+            target->urgent_ticks = 0;
+        }
+        break;
+    }
     case TWEAK_SYS_THREAD_SUSPEND:
     case TWEAK_SYS_THREAD_RESUME: {
         Thread *target = 0;

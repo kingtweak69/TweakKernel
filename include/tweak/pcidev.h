@@ -17,7 +17,7 @@ struct Process;
  * Pure apart from config-space access, which goes through PciOps so the
  * host tests can simulate devices. */
 
-#define PCIDEV_MAX 8
+#define PCIDEV_MAX 16
 
 #define TWEAK_PCIDEV_CLAIMABLE 1u /* not the screen: a driver may own it */
 #define TWEAK_PCIDEV_CLAIMED 2u   /* a process owns it */

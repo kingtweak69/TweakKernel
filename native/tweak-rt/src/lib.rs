@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod audio;
 pub mod display;
 pub mod error;
 pub mod fs;

@@ -653,7 +653,11 @@ static void test_malformed(void) {
         tweak_sleep(1);
         again = tweak_thread_create((void *)block_worker, again_top, (unsigned long)sem, 0, 0, 0);
     }
-    CHECK(again > 0 && tweak_sem_release(sem, 1) == 0 && m4_join(again, st) == 0);
+    CHECK(again > 0);
+    /* Returns the count before: more than 0 while some of the workers have
+     * not come round to taking theirs (they have not all run yet). */
+    CHECK(tweak_sem_release(sem, 1) >= 0);
+    CHECK(m4_join(again, st) == 0);
     CHECK(tweak_vm_release(sbase) == 0 && tweak_close(sem) == 0);
     say("m4: malformed and limits\n");
 }

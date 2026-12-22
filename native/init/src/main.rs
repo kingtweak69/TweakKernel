@@ -214,6 +214,22 @@ fn main() -> i32 {
             Err(e) => log!("init: network service: {}", e.as_str()),
         }
     }
+    // A sound chip: the audio service owns it and mixes what programs play.
+    // (Without one, the service starts when a program first wants sound.)
+    let sound = tweak_rt::pci::list().unwrap_or_default().iter().any(|(_, d)| {
+        d.class_code == 0x04 && d.subclass == 0x03 && d.flags & tweak_rt::pci::CLAIMABLE != 0
+    });
+    if sound {
+        let root = tweak_rt::fs::root_volume();
+        match Command::new(&alloc::format!("{}:/TweakOS/System/audio", root))
+            .arg("service")
+            .env(&alloc::format!("TWEAKOS_ROOT={}", root))
+            .spawn()
+        {
+            Ok(_) => log!("init: audio service started"),
+            Err(e) => log!("init: audio service: {}", e.as_str()),
+        }
+    }
     let config = alloc::format!("{}:/TweakOS/Config/session", tweak_rt::fs::root_volume());
     let setting = tweak_rt::fs::read_to_string(&config).unwrap_or_default();
     let mut words = setting.lines().next().unwrap_or("").split_whitespace();

@@ -36,6 +36,20 @@ static int power_state(const PciFunc *f) {
     return -1;
 }
 
+/* Writes D0 to the power management capability. */
+static void power_on(const PciFunc *f) {
+    u8 at = (u8)(pci_read32(f->bus, f->dev, f->fn, 0x34) & 0xFC);
+    for (int guard = 0; at && guard < 48; guard++) {
+        const u32 cap = pci_read32(f->bus, f->dev, f->fn, at);
+        if ((cap & 0xFF) == 0x01) {
+            const u32 csr = pci_read32(f->bus, f->dev, f->fn, (u8)(at + 4));
+            pci_write32(f->bus, f->dev, f->fn, (u8)(at + 4), csr & ~0x8003u); /* D0; PME status kept */
+            return;
+        }
+        at = (u8)((cap >> 8) & 0xFC);
+    }
+}
+
 static void log_bars(const PciFunc *f) {
     for (u32 bar = 0; bar < 6; bar++) {
         u32 lo = pci_read32(f->bus, f->dev, f->fn, (u8)(0x10 + bar * 4));
@@ -262,6 +276,33 @@ static int add_net(const PciFunc *f, void *ctx) {
     return 0;
 }
 
+/* Sound controllers (class 04): Intel HD Audio is 0403. A driver program
+ * claims them (native/audio). One the firmware left in a sleep state is
+ * brought back to D0 first: its registers do not answer below that. */
+static int add_sound(const PciFunc *f, void *ctx) {
+    (void)ctx;
+    if (f->class_code != 0x04 || f->subclass == 0x00) {
+        return 0;
+    }
+    const u32 sub = pci_read32(f->bus, f->dev, f->fn, 0x2C);
+    const int state = power_state(f);
+    klog("sound: %x:%x.%u %04x:%04x class 04%02x %s subsystem %04x:%04x power D%d\n", (u64)f->bus, (u64)f->dev,
+         (u64)f->fn, (u64)f->vendor, (u64)f->device, (u64)f->subclass,
+         f->subclass == 0x03 ? "HD Audio" : f->subclass == 0x01 ? "audio" : "multimedia", (u64)(sub & 0xFFFF),
+         (u64)(sub >> 16), state < 0 ? 0 : state);
+    if (f->subclass != 0x03) {
+        return 0;
+    }
+    if (state > 0) {
+        power_on(f);
+    }
+    const int idx = pcidev_add(f->bus, f->dev, f->fn, 1);
+    if (idx >= 0) {
+        klog("sound: device %d can be claimed by a driver\n", idx);
+    }
+    return 0;
+}
+
 u32 gpu_survey(u64 fb_phys) {
     pci_scan(log_net, 0);
     Found found = {0};
@@ -321,5 +362,6 @@ u32 gpu_survey(u64 fb_phys) {
     }
     /* 0.19.0: network controllers too, for a network driver program. */
     pci_scan(add_net, 0);
+    pci_scan(add_sound, 0);
     return found.n;
 }

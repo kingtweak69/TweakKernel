@@ -101,7 +101,7 @@ typedef struct TWEAK_ALIGN(64) Thread {
      * and the record is not an IPC message); 0: a pipe/port receive (the
      * syscall returns the length and the message may carry handles). */
     u8 pending_is_completion;
-    u8 pad;
+    u8 urgent; /* THREAD_URGENT: picked before the others when it can run */
     Process *proc;
     u8 *kstack;
     u64 kstack_top;
@@ -121,9 +121,13 @@ typedef struct TWEAK_ALIGN(64) Thread {
     u8 apc_head;
     u8 apc_count;
     u8 apc_deliver; /* build an APC frame at the next return to user mode */
-    u8 pad2;
+    u8 urgent_ticks; /* ticks an urgent thread has run since it last waited */
     ApcEntry apc[THREAD_APC_MAX]; /* user APC ring: plain values, no references */
 } Thread;
+
+/* An urgent thread that runs this many ticks without waiting takes turns with
+ * the others until it waits: it cannot keep the machine to itself. */
+#define URGENT_TICKS_MAX 5u
 
 /* Accessors. */
 Process *proc_current(void);

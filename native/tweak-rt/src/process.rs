@@ -223,3 +223,12 @@ impl Image {
         })
     }
 }
+
+/// Whether this thread runs before the others whenever it wakes (for work
+/// that must not be late, such as sound). It loses that for a while if it
+/// runs more than 50 ms without waiting. Ignored by kernels before 0.22.
+pub fn set_urgent(on: bool) {
+    unsafe {
+        crate::sys::call(crate::sys::THREAD_URGENT, 0, on as u64, 0);
+    }
+}

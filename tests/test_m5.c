@@ -578,6 +578,49 @@ static int ran_ever(Thread *t) {
     return 0;
 }
 
+/* An urgent thread runs before the others when it wakes, and takes turns
+ * with them once it has run URGENT_TICKS_MAX ticks without waiting. */
+static void test_urgent(void) {
+    Process *p = start("urgent");
+    Thread *main_t = me();
+    i64 h[3];
+    Thread *w[3];
+    for (int i = 0; i < 3; i++) {
+        h[i] = spawn_thread();
+        w[i] = thread_of_handle(p, h[i]);
+    }
+    CHECK(sys6(TWEAK_SYS_THREAD_URGENT, (u64)h[2], 2, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_THREAD_URGENT, 0x7777, 1, 0, 0, 0, 0) == -TWEAK_ERR_BADH);
+    CHECK(sys6(TWEAK_SYS_THREAD_URGENT, 0, 1, 0, 0, 0, 0) == 0 && main_t->urgent);
+    CHECK(sys6(TWEAK_SYS_THREAD_URGENT, 0, 0, 0, 0, 0, 0) == 1 && !main_t->urgent);
+    CHECK(sys6(TWEAK_SYS_THREAD_URGENT, (u64)h[2], 1, 0, 0, 0, 0) == 0 && w[2]->urgent);
+    /* It is ready: the next pick is it, not the next in line. */
+    tick();
+    CHECK(thread_current() == w[2]);
+    /* Asleep, the others take turns; the tick that wakes it runs it. */
+    SYS1(TWEAK_SYS_SLEEP, 3);
+    CHECK(thread_current() != w[2]);
+    tick();
+    CHECK(thread_current() != w[2]);
+    tick();
+    CHECK(thread_current() != w[2]);
+    tick();
+    CHECK(thread_current() == w[2]);
+    /* It keeps running, but not for ever. */
+    int kept = 0;
+    while (kept < 50 && thread_current() == w[2]) {
+        tick();
+        kept++;
+    }
+    CHECK(kept == (int)URGENT_TICKS_MAX);
+    CHECK(run_as(w[2]));
+    SYS1(TWEAK_SYS_SLEEP, 1);
+    CHECK(thread_current() != w[2]);
+    tick();
+    CHECK(thread_current() == w[2]);
+    reset_world("urgent");
+}
+
 static void test_suspend(void) {
     Process *p = start("suspend");
     Thread *t0 = me();
@@ -1560,6 +1603,7 @@ int main(void) {
     test_mutex_wait_all();
     test_mutex_process_death();
     test_suspend();
+    test_urgent();
     test_terminate();
     test_context();
     test_context_avx();

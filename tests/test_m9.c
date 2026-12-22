@@ -147,7 +147,7 @@ static void test_syscalls(void) {
     TweakDirEntry de;
     memcpy(g_path, "TweakOS/System", 14);
     while (sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 14, n, (u64)(uptr)out, sizeof(de)) == 1) n++;
-    CHECK(n == 9); /* init tsh hello gpu net nc claude tkldr.dll version.txt */
+    CHECK(n == 10); /* init tsh hello gpu net nc claude audio tkldr.dll version.txt */
     memcpy(&de, out, sizeof(de));
     memcpy(g_path, "TweakOS/System/init", 19);
     CHECK(sys6(TWEAK_SYS_FS_READDIR, ROOT, (u64)(uptr)g_path, 19, 0, (u64)(uptr)out, sizeof(de)) == -TWEAK_ERR_INVAL);
@@ -325,7 +325,7 @@ static void test_syscalls(void) {
     clock_set_boot(0);
     CHECK(sys6(TWEAK_SYS_CLOCK_ADJUST, 60, 0, 0, 0, 0, 0) == -TWEAK_ERR_STATE);
     clock_set_boot(1761436800ULL);
-    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 112);
+    CHECK(sys6(TWEAK_SYS_ABI_INFO, 1, 0, 0, 0, 0, 0) == 113);
     /* INPUT_INFO: the input drivers' counters (none in the simulation). */
     TweakInputInfo ii;
     CHECK(sys6(TWEAK_SYS_INPUT_INFO, (u64)(uptr)out, sizeof(ii), 0, 0, 0, 0) == 0);

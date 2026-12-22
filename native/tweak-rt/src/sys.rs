@@ -15,6 +15,7 @@ pub const PROCESS_SELF: u64 = 34;
 pub const PROCESS_TERMINATE: u64 = 35;
 pub const TERMINATE_TREE: u64 = 1;
 pub const MEM_INFO: u64 = 110;
+pub const THREAD_URGENT: u64 = 112;
 pub const VM_RESERVE: u64 = 36;
 pub const VM_COMMIT: u64 = 37;
 pub const VM_PROTECT: u64 = 40;

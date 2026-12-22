@@ -230,6 +230,27 @@ VENTOYRAM = [
 
 # 0.20.0: a KVM VPS (Contabo's kind): PC BIOS, the image on virtio-scsi, a
 # virtio-net card.
+# Sound (scripts/qemu-audio.sh, which then checks what was played and
+# recorded): QEMU's HD Audio controller and codec.
+AUDIO = [
+    ("audio", ["tsh| audio: output Speakers (QEMU)", "tsh| audio: input Microphone (QEMU)", "tsh| audio: volume 70"]),
+    ("audio codec", "tsh| path Speakers:"),
+    ("audio volume 100", "tsh| audio: volume 100"),
+    ("audio tone 1000 3", ["tsh| audio: 1000 Hz for 3 s", "tsh| audio: done, 0 frames late"]),
+    ("audio record /Users/rec.wav 3", ["tsh| audio: recording 3 s", "tsh| audio: saved /Users/rec.wav: 144000 frames"]),
+    # Two programs at once.
+    ("audio tone 500 3 &", None),
+    ("audio tone 3000 2", "tsh| audio: done, 0 frames late"),
+    ("sleep 2", None),
+    ("audio play /Users/rec.wav", "tsh| audio: done, 0 frames late"),
+    ("audio mute", None),
+    ("audio", "tsh| audio: volume 100, muted"),
+    ("audio unmute", None),
+    ("audio stop", "audio: service stopped"),
+    # Started again by the first program that wants it, volume kept.
+    ("audio", ["tsh| audio: output Speakers (QEMU)", "tsh| audio: volume 100"]),
+]
+
 VPS = [
     ("vols", ["tweakfs  TWEAKOS", "rw  (root)"]),
     ("echo written on the vps > /Users/vps.txt", None),
@@ -296,6 +317,7 @@ SCRIPTS = {
     "ventoy": ("tsh: ready", VENTOY),
     "ventoyram": ("tsh: ready", VENTOYRAM),
     "vps": ("tsh: ready", VPS),
+    "audio": ("tsh: ready", AUDIO),
 }
 
 KEYS = {

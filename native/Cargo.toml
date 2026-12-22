@@ -3,7 +3,7 @@
 # static PIE executables, which TweakKernel's PROCESS_SPAWN loads.
 [workspace]
 resolver = "3"
-members = ["tweak-rt", "init", "tsh", "hello", "nvfw", "gpu", "net", "mtfw", "nc", "claude"]
+members = ["tweak-rt", "init", "tsh", "hello", "nvfw", "gpu", "net", "mtfw", "nc", "claude", "audio"]
 # TweakBrowser's window on TweakOS Native: built from the TweakBrowser
 # checkout next to this one (TweakDesktop's usb.sh), so not a member.
 exclude = ["tweakbrowser"]

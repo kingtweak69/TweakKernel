@@ -245,6 +245,7 @@ static void wait_finish(Thread *t, u64 result) {
 
 static void block(Thread *t, InterruptFrame *frame, const char *reason) {
     t->state = PROC_BLOCKED;
+    t->urgent_ticks = 0;
     t->frame = frame;
     if (t->proc->verbose) {
         klog("proc: block pid=%u reason=%s\n", (unsigned)t->proc->pid, reason);
@@ -1500,9 +1501,14 @@ static InterruptFrame *adopt(int next) {
     return t->frame;
 }
 
+static int urgent_now(const Thread *t) {
+    return t->urgent && t->urgent_ticks < URGENT_TICKS_MAX;
+}
+
 static int pick_from(int cur) {
     u8 state[THREAD_CAP];
     int count = 0;
+    int urgent = 0;
     for (int i = 0; i < THREAD_CAP; i++) {
         state[i] = g_thread[i].state;
         if (g_thread[i].suspend && (state[i] == PROC_READY || state[i] == PROC_RUNNING)) {
@@ -1510,6 +1516,17 @@ static int pick_from(int cur) {
         }
         if (state[i] != PROC_UNUSED) {
             count = i + 1;
+        }
+        if ((state[i] == PROC_READY || state[i] == PROC_RUNNING) && urgent_now(&g_thread[i])) {
+            urgent = 1;
+        }
+    }
+    if (urgent) {
+        /* Only among the urgent ones, in turn. */
+        for (int i = 0; i < count; i++) {
+            if ((state[i] == PROC_READY || state[i] == PROC_RUNNING) && !urgent_now(&g_thread[i])) {
+                state[i] = PROC_BLOCKED;
+            }
         }
     }
     return count ? sched_pick(state, count, cur) : -1;
@@ -1680,6 +1697,9 @@ InterruptFrame *process_resume_frame(InterruptFrame *frame) {
     }
     if (frame->vector != 32) {
         return 0;
+    }
+    if (t->urgent && t->urgent_ticks < URGENT_TICKS_MAX) {
+        t->urgent_ticks++;
     }
     int next = pick_from(g_cur);
     if (next < 0 || next == g_cur) {
