@@ -3,6 +3,7 @@
 
 usage: audiocheck.py make IN.raw        a 700 Hz tone, 48 kHz stereo s16
        audiocheck.py check OUT.raw REC.wav
+       audiocheck.py win OUT.wav REC.wav   the same for qemu-winaudio.sh
 check: OUT.raw holds the tones the guest played, clean and unbroken; REC.wav
 the tone its microphone heard.
 """
@@ -53,7 +54,31 @@ def tone(name, x, freqs, amp, tol=0.02):
     return good
 
 
+def samples(path):
+    """The left channel or only channel of a 16-bit WAV with a plain header."""
+    b = open(path, "rb").read()
+    a = array.array("h", b[44 : len(b) // 4 * 4])
+    return [v / 32768 for v in a[:: b[22]]]
+
+
+def check_win(out, rec):
+    x = samples(out)
+    s = sounds(x)
+    print("audiocheck: played", [(round(b / RATE, 2), round((e - b) / RATE, 3)) for b, e in s])
+    if len(s) != 2:
+        print("audiocheck: two sounds were played")
+        return 1
+    ok = True
+    for (b, e), name, f, secs in zip(s, ("WASAPI", "waveOut"), (1000, 500), (6, 1)):
+        ok &= abs((e - b) / RATE - secs) < 0.01 and tone(name, x[b + 480 : e - 480], [f], 0.25)
+    r = samples(rec)
+    ok &= len(r) == 2 * RATE and tone("microphone", r[RATE // 10 :], [700], 0.25)
+    return 0 if ok else 1
+
+
 def main():
+    if sys.argv[1] == "win":
+        return check_win(sys.argv[2], sys.argv[3])
     if sys.argv[1] == "make":
         a = array.array("h")
         for i in range(RATE * 60):

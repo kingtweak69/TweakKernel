@@ -83,3 +83,7 @@ speaker amplifiers that need their own setup over I2C.
 
 `scripts/qemu-audio.sh` boots the USB image in QEMU with an HD Audio chip,
 plays and records, and checks the samples on both sides.
+
+`scripts/qemu-winaudio.sh TWEAKWIN SOUND.exe` does the same for a Windows
+program (tweakwin's tests/pe/sound.c): WASAPI and waveOut playback, and a
+WASAPI recording.

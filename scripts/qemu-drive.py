@@ -251,6 +251,11 @@ AUDIO = [
     ("audio", ["tsh| audio: output Speakers (QEMU)", "tsh| audio: volume 100"]),
 ]
 
+WINAUDIO = [
+    ("audio volume 100", "tsh| audio: volume 100"),
+    ("tweakwin run /Users/sound.exe C:/Users/rec.wav", ["sound: plays on Speakers", "sound: records from Microphone", "sound: WASAPI", "sound: done"]),
+]
+
 VPS = [
     ("vols", ["tweakfs  TWEAKOS", "rw  (root)"]),
     ("echo written on the vps > /Users/vps.txt", None),
@@ -318,6 +323,7 @@ SCRIPTS = {
     "ventoyram": ("tsh: ready", VENTOYRAM),
     "vps": ("tsh: ready", VPS),
     "audio": ("tsh: ready", AUDIO),
+    "winaudio": ("tsh: ready", WINAUDIO),
 }
 
 KEYS = {
