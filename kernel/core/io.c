@@ -26,7 +26,7 @@ static u8 *bounce(u64 *cap) {
     *cap = g_bounce_big ? BOUNCE_BYTES : sizeof(g_bounce_small);
     return g_bounce_big ? g_bounce_big : g_bounce_small;
 }
-static KCompletion g_completion[COMPLETION_CAP];
+static KPool g_completions = {.size = sizeof(KCompletion), .per = COMPLETION_CAP / KPOOL_CHUNKS, .cap = COMPLETION_CAP};
 
 /* --------------------------------------------------------------- files */
 
@@ -323,7 +323,7 @@ static void completion_destroy(KObject *o) {
     if (o->wait_head) {
         panic("completion queue destroyed with waiters");
     }
-    tweak_memset(o, 0, sizeof(KCompletion));
+    kpool_give(&g_completions, o);
 }
 
 /* Level-triggered and non-consuming for the generic wait layer, exactly like
@@ -336,17 +336,9 @@ static int completion_signaled(const KObject *o, const struct Thread *t) {
 static const KObjectOps g_completion_ops = {completion_destroy, completion_signaled, 0};
 
 KCompletion *completion_create(int *err) {
-    *err = -TWEAK_ERR_NOMEM;
-    for (int i = 0; i < COMPLETION_CAP; i++) {
-        KCompletion *c = &g_completion[i];
-        if (c->obj.refs == 0) {
-            tweak_memset(c, 0, sizeof(*c));
-            kobj_init(&c->obj, KOBJ_COMPLETION, &g_completion_ops, KOBJ_REF_MAX);
-            *err = 0;
-            return c;
-        }
-    }
-    return 0;
+    KCompletion *c = kpool_take(&g_completions, KOBJ_COMPLETION, &g_completion_ops);
+    *err = c ? 0 : -TWEAK_ERR_NOMEM;
+    return c;
 }
 
 int completion_post(KCompletion *c, u64 key, i64 status, u64 info) {
@@ -374,9 +366,5 @@ int completion_dequeue(KCompletion *c, IoCompletion *out) {
 }
 
 u32 completion_live_count(void) {
-    u32 n = 0;
-    for (int i = 0; i < COMPLETION_CAP; i++) {
-        n += g_completion[i].obj.refs != 0;
-    }
-    return n;
+    return g_completions.live;
 }

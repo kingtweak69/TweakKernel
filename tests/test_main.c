@@ -83,6 +83,22 @@ static void test_pmm(void) {
     if (a) {
         pmm_free(a);
     }
+    /* RAM above 4 GiB: programs' pages come from there first, the rest never. */
+    static u64 bits[2];
+    const u64 g4 = 4ULL << 30, low = pmm_free_pages();
+    pmm_high_init(bits, g4 + 100 * 4096);
+    expect(pmm_free_pages() == low && pmm_alloc_any() < g4, "pmm high: nothing added yet");
+    pmm_high_add(g4 + 10 * 4096, 3 * 4096);
+    pmm_high_add(g4 + 99 * 4096, 4096 + 100);
+    pmm_reserve(g4 + 11 * 4096, 1);
+    expect(pmm_free_pages() == low - 1 + 3, "pmm high: counted");
+    u64 h[3];
+    for (int i = 0; i < 3; i++) h[i] = pmm_alloc_any();
+    expect(h[0] == g4 + 10 * 4096 && h[1] == g4 + 12 * 4096 && h[2] == g4 + 99 * 4096, "pmm high: the pages added");
+    expect(pmm_alloc() < g4 && pmm_alloc_any() < g4, "pmm high: then the low ones");
+    pmm_free(h[1]);
+    expect(pmm_alloc() < g4 && pmm_alloc_contig(2) < g4 && pmm_alloc_any() == h[1], "pmm high: freed and taken again");
+    expect(pmm_free_pages() == low - 6, "pmm high: count at the end");
 }
 
 static void test_heap(void) {

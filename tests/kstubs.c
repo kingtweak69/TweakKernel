@@ -49,6 +49,8 @@ u64 pmm_alloc(void) {
     return 0;
 }
 
+u64 pmm_alloc_any(void) { return pmm_alloc(); }
+
 u64 pmm_alloc_contig(u64 n) {
     if (sim_budget == 0 || n == 0) {
         return 0;

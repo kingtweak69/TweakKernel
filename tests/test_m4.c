@@ -410,7 +410,11 @@ static void test_waits(void) {
     ids[1] = ev2;
     CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, 2, 0) == 1 && SYS3(TWEAK_SYS_WAIT_ANY, ids, 2, 0) == 1);
     CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, 0, 0) == -TWEAK_ERR_INVAL);
-    CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, 9, 0) == -TWEAK_ERR_INVAL);
+    CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, TWEAK_WAIT_MAX + 1, 0) == -TWEAK_ERR_INVAL);
+    for (int i = 0; i < 63; i++) ids[i] = sem;
+    ids[63] = ev2;
+    CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, 64, 0) == 63);
+    ids[1] = ev2;
     CHECK(SYS3(TWEAK_SYS_WAIT_ANY, ids, 1ULL << 62, 0) == -TWEAK_ERR_INVAL);
     CHECK(SYS3(TWEAK_SYS_WAIT_ANY, buf + 4090, 2, 0) == -TWEAK_ERR_FAULT);
     CHECK(SYS3(TWEAK_SYS_WAIT_ANY, TWEAK_KERNEL_VMA, 1, 0) == -TWEAK_ERR_FAULT);
@@ -440,7 +444,7 @@ static void test_waits(void) {
     CHECK(n == 16 && SYS1(TWEAK_SYS_EVENT_CREATE, 0) == -TWEAK_ERR_NOMEM && sync_live_events() == 16);
     /* Pool exhaustion with free handle slots: NOMEM and no handle installed. */
     CHECK(SYS1(TWEAK_SYS_CLOSE, hs[15]) == 0);
-    KEvent *direct[EVENT_CAP];
+    static KEvent *direct[EVENT_CAP];
     int d = 0;
     while (d < EVENT_CAP && (direct[d] = event_create(0, 0)) != 0) d++;
     CHECK(sync_live_events() == EVENT_CAP && handle_free_slots(&p->handles) == 1);

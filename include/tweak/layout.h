@@ -10,7 +10,9 @@
 #define TWEAK_KERNEL_VMA 0xFFFFFFFF80000000ULL
 #define TWEAK_KERNEL_LMA 0x0000000000200000ULL
 #define TWEAK_HHDM_BASE 0xFFFF800000000000ULL
-#define TWEAK_HHDM_SIZE (4ULL << 30)
+#define TWEAK_HHDM_SIZE (4ULL << 30) /* always mapped, RAM or not */
+/* RAM above 4 GiB: direct-mapped after it, only where there is RAM. */
+#define TWEAK_HHDM_MAX (256ULL << 30)
 #define TWEAK_HEAP_BASE 0xFFFF808000000000ULL
 #define TWEAK_HEAP_SIZE (64ULL << 20)
 /* M7: uncached device-register window (PML4[258]). Populated at boot, before
@@ -28,6 +30,9 @@
 #define TWEAK_RAMDISK_BASE 0xFFFF820000000000ULL
 #define TWEAK_RAMDISK_SIZE (4ULL << 30)
 #define TWEAK_IDENT_LIMIT (4ULL << 30)
+/* RAM below this: page tables, the kernel heap and everything devices reach
+ * (pmm_alloc, pmm_alloc_contig). RAM above it: programs' pages and the file
+ * cache (pmm_alloc_any). */
 #define TWEAK_PMM_MAX_PHYS (4ULL << 30)
 
 #define TWEAK_VMM_PRESENT (1ULL << 0)

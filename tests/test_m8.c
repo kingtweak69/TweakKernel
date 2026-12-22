@@ -1413,7 +1413,7 @@ int main(int argc, char **argv) {
     test_elf_fuzz();
     test_ps2();
 
-    static u8 arena[16 << 20] __attribute__((aligned(16)));
+    static u8 arena[48 << 20] __attribute__((aligned(16)));
     heap_init(arena, sizeof(arena), sizeof(arena), 0);
     u64 kernel = pmm_alloc();
     memset(arch_page_pointer(kernel, 0), 0, 4096);

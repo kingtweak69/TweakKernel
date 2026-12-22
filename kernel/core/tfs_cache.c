@@ -27,12 +27,9 @@ u32 tfs_cache_blocks(void) {
 
 void *tfs_cache_page_alloc(void) {
     if (pmm_free_pages() > TFS_CACHE_RESERVE_PAGES) {
-        u64 phys = pmm_alloc();
-        if (phys && phys < TWEAK_HHDM_SIZE) {
-            return (void *)(uptr)(TWEAK_HHDM_BASE + phys);
-        }
+        u64 phys = pmm_alloc_any();
         if (phys) {
-            pmm_free(phys);
+            return (void *)(uptr)(TWEAK_HHDM_BASE + phys);
         }
     }
     /* Memory is short: the heap, as before, up to its old 8 MiB. */
@@ -51,7 +48,7 @@ void tfs_cache_page_free(void *p) {
         return;
     }
     u64 a = (u64)(uptr)p;
-    if (a >= TWEAK_HHDM_BASE && a < TWEAK_HHDM_BASE + TWEAK_HHDM_SIZE) {
+    if (a >= TWEAK_HHDM_BASE && a < TWEAK_HHDM_BASE + TWEAK_HHDM_MAX) {
         pmm_free(a - TWEAK_HHDM_BASE);
     } else {
         kfree(p);

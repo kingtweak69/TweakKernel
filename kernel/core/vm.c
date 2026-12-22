@@ -446,7 +446,7 @@ static Section *section_alloc(u64 size, int image, u64 max, int *err) {
         return 0;
     }
     for (u32 i = 0; i < pages; i++) {
-        frames[i] = pmm_alloc();
+        frames[i] = pmm_alloc_any();
         if (!frames[i]) {
             for (u32 j = 0; j < i; j++) {
                 pmm_free(frames[j]);
@@ -577,13 +577,17 @@ int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot
             break;
         }
         arch_user_charge(vm->pages);
-        int bad = arch_user_map4k(vm->root, at + i * PAGE, frames[i], flags);
+        const int zero = frames[i] == VM_FRAME_ZERO;
+        int bad = zero ? arch_user_map_zero(vm->root, at + i * PAGE, flags)
+                       : arch_user_map4k(vm->root, at + i * PAGE, frames[i], flags);
         arch_user_charge(0);
         if (bad) {
             rc = -TWEAK_ERR_NOMEM;
             break;
         }
-        (*vm->pages)++;
+        if (!zero) {
+            (*vm->pages)++; /* a zero page is counted at its first write */
+        }
         frames[i] = 0; /* owned by the address space now */
     }
     VmRegion nr = {at, size, VR_IMAGE, 0, 0, 0};
@@ -596,7 +600,9 @@ int vm_install_image(VmSpace *vm, u64 at, u64 size, u64 *frames, const u32 *prot
         decommit_range(vm, at, mapped * PAGE);
         for (u64 i = 0; i < n; i++) {
             if (frames[i]) {
-                pmm_free(frames[i]);
+                if (frames[i] != VM_FRAME_ZERO) {
+                    pmm_free(frames[i]);
+                }
                 frames[i] = 0;
             }
         }
@@ -652,7 +658,7 @@ static int image_privatize(VmSpace *vm, const VmRegion *r, u64 addr, u64 size) {
         }
         u64 leaf = 0;
         arch_user_probe(vm->root, va, &leaf, 0);
-        u64 copy = pmm_alloc();
+        u64 copy = pmm_alloc_any();
         if (!copy) {
             return -TWEAK_ERR_NOMEM;
         }
@@ -703,7 +709,7 @@ int vm_map_image(VmSpace *vm, Section *s, u64 base, u64 *out) {
             shared++;
             continue;
         }
-        fs.frames[i] = pmm_alloc();
+        fs.frames[i] = pmm_alloc_any();
         if (!fs.frames[i]) {
             rc = -TWEAK_ERR_NOMEM;
         } else {

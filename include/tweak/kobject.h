@@ -72,7 +72,7 @@ typedef struct KObject {
     u32 refs;
     u32 ref_max;
     u16 name_slot; /* 1-based namespace entry, 0 = unnamed (weak back-link) */
-    u16 pad;
+    u16 pool_slot; /* where in its KPool */
     WaitBlock *wait_head;
     WaitBlock *wait_tail;
 } KObject;
@@ -83,7 +83,7 @@ static inline void kobj_init(KObject *o, u32 type, const KObjectOps *ops, u32 re
     o->refs = 1;
     o->ref_max = ref_max;
     o->name_slot = 0;
-    o->pad = 0;
+    o->pool_slot = 0;
     o->wait_head = 0;
     o->wait_tail = 0;
 }
@@ -157,8 +157,24 @@ typedef struct {
     u32 max;
 } KSemaphore;
 
-#define EVENT_CAP 1024 /* 0.20.2: Node.js events are kernel events (was 32) */
-#define SEMAPHORE_CAP 256 /* was 16 */
+/* Objects of one kind, cap at most. Their memory comes from the kernel heap,
+ * `per` objects at a time, and is kept for reuse: in the kernel's image it
+ * would have to find room with the firmware at boot. */
+#define KPOOL_CHUNKS 64
+typedef struct {
+    u32 size, per, cap; /* cap <= KPOOL_CHUNKS * per */
+    u32 from;           /* every slot below is in use */
+    u32 live;
+    u8 *chunk[KPOOL_CHUNKS];
+} KPool;
+/* A zeroed object (its KObject first, initialized), or 0. */
+void *kpool_take(KPool *p, u32 type, const KObjectOps *ops);
+void kpool_give(KPool *p, void *obj);
+
+/* System-wide. One browser-based program is seven processes with hundreds
+ * of events each while a page loads (these were 1024 and 256). */
+#define EVENT_CAP 16384
+#define SEMAPHORE_CAP 4096
 
 KEvent *event_create(int manual, int initial);
 /* Both return the previous state. */
@@ -174,7 +190,7 @@ u32 sync_live_semaphores(void);
  * count; signaled when unowned (or, for its owner, always). Only the owner
  * can release. A thread that terminates while owning a mutex abandons it:
  * ownership is cleared and the next acquirer is told (WAIT_ABANDONED). */
-#define MUTEX_CAP 256 /* was 32 */
+#define MUTEX_CAP 2048 /* was 256 */
 #define MUTEX_RECURSION_MAX 0xFFFFu
 typedef struct KMutex {
     KObject obj;
@@ -200,7 +216,7 @@ u32 sync_live_mutexes(void);
  * namespace_forget runs from an object's destroy so the entry disappears
  * exactly when the object does. Lookups are therefore never stale and an id
  * can never be resurrected. */
-#define NAMESPACE_CAP 1536 /* 0.20.2: inherited sections and every named event (was 64) */
+#define NAMESPACE_CAP 2048 /* inherited sections, mapped files, named events (was 1536) */
 #define NAME_MAX 64
 /* Registers o under name (NUL-terminated, already validated) if free. 0 and
  * the slot, -1 on a full table. */

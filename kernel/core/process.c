@@ -779,7 +779,7 @@ int thread_spawn(Process *p, u64 rip, u64 rsp, u64 arg, u64 fs, u64 gs, Thread *
 }
 
 u64 proc_map_page(Process *p, u64 virt, u64 flags) {
-    u64 phys = pmm_alloc();
+    u64 phys = pmm_alloc_any();
     if (phys == 0) {
         return 0;
     }
@@ -1040,7 +1040,7 @@ static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *siz
         for (u64 i = 0; i < n && rc == 0; i++) {
             prot[i] = elfexe_page_prot(e, i);
             if (prot[i]) {
-                fs.frames[i] = pmm_alloc();
+                fs.frames[i] = pmm_alloc_any();
                 if (!fs.frames[i]) {
                     rc = -TWEAK_ERR_NOMEM;
                 } else {
@@ -1059,12 +1059,27 @@ static int map_elf(Process *p, KFile *f, u64 *base_out, u64 *entry_out, u64 *siz
             rc = fc.err ? fc.err : elfexe_errno(lrc);
         }
     }
+    /* Writable pages that are still all zero (.bss, mostly) take no memory
+     * until they are written: 16 MB for each running TweakWin. */
+    for (u64 i = 0; rc == 0 && i < n; i++) {
+        if (fs.frames[i] && (prot[i] & TWEAK_PROT_WRITE)) {
+            const u64 *w = arch_page_pointer(fs.frames[i], 1);
+            u64 any = 0;
+            for (u32 k = 0; k < TWEAK_PAGE_SIZE / 8 && !any; k++) {
+                any = w[k];
+            }
+            if (!any) {
+                pmm_free(fs.frames[i]);
+                fs.frames[i] = VM_FRAME_ZERO;
+            }
+        }
+    }
     if (rc == 0) {
         rc = vm_install_image(&p->vm, at, size, fs.frames, prot);
     }
     if (fs.frames) {
         for (u64 i = 0; i < n; i++) {
-            if (fs.frames[i]) {
+            if (fs.frames[i] && fs.frames[i] != VM_FRAME_ZERO) {
                 pmm_free(fs.frames[i]);
             }
         }

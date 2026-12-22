@@ -100,6 +100,9 @@ int vm_unmap_section(VmSpace *vm, u64 base);
 void vm_teardown(VmSpace *vm);
 void vm_census(VmSpace *vm, u64 out[6]);
 
+/* In vm_install_image's frames: a page of zeros, given memory at its first write. */
+#define VM_FRAME_ZERO 1ULL
+
 /* image != 0 creates an image section (per-page W^X; see above). */
 Section *section_create(u64 size, int image, int *err);
 /* M7: an image section sized for a PE (up to PE_IMAGE_MAX) that takes

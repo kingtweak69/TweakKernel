@@ -72,7 +72,7 @@ Chosen for this kernel, not copied from Linux.
 | Region | Base | Slot | Notes |
 |---|---|---|---|
 | Identity | `0` .. 4 GiB | low PML4 | Kept in M0 so firmware pointers still work |
-| HHDM | `0xFFFF800000000000` | PML4[256] | 4 GiB, 2 MiB pages, writable |
+| HHDM | `0xFFFF800000000000` | PML4[256] | 4 GiB, 2 MiB pages, writable; RAM above it is added at boot |
 | Heap window | `0xFFFF808000000000` | PML4[257] | 64 MiB virtual; pages mapped on demand |
 | Kernel image | `0xFFFFFFFF80000000` | PML4[511], PDPT[510] | Small code model |
 
@@ -102,6 +102,13 @@ The physical allocator is a bitmap, one bit per 4 KiB frame, capped at 4 GiB.
 Page 0 is never a successful allocation: the low 1 MiB is reserved, and a
 zero return means failure. First-fit starts from a hint. The M0 self-test
 allocates a page, frees it, and checks that the same page comes back.
+
+RAM above 4 GiB (up to 256 GiB) joins after paging is up: `vmm_high_ram` maps
+it in the HHDM and gives it to a second bitmap. `pmm_alloc_any` prefers it and
+serves program memory, sections and the file cache; `pmm_alloc` and
+`pmm_alloc_contig` stay below 4 GiB for drivers, page tables and the heap.
+A native program's writable pages that are all zero (.bss) take a frame at
+their first write.
 
 ## Heap
 
@@ -510,7 +517,7 @@ load (CR4.FSGSBASE is clear, so WRFSBASE/WRGSBASE do not exist).
 
 ### Waits
 
-Blocking is object-based. A thread waits on up to 8 objects
+Blocking is object-based. A thread waits on up to 64 objects
 (`TWEAK_WAIT_MAX`), each through a `WaitBlock` that is linked FIFO on the
 object and owns a reference to it. Signalling follows the NT dispatcher
 model: `kobj_signal` satisfies waiters in FIFO order while the object is

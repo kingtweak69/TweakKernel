@@ -1,5 +1,6 @@
 #include "tweak/vmm.h"
 #include "tweak/arch.h"
+#include "tweak/console.h"
 #include "tweak/layout.h"
 #include "tweak/panic.h"
 #include "tweak/pmm.h"
@@ -15,6 +16,53 @@ void vmm_init(u64 pml4_phys) {
         }
     }
     arch_paging_use_hhdm();
+}
+
+void vmm_high_ram(const TweakHandoff *h) {
+    const u64 big = 2ULL << 20;
+    u64 top = 0;
+    for (u32 i = 0; i < h->mem_count; i++) {
+        const u64 end = h->mem[i].base + h->mem[i].length;
+        if (h->mem[i].kind == TWEAK_MEM_USABLE && end > top) {
+            top = end;
+        }
+    }
+    top = (top > TWEAK_HHDM_MAX ? TWEAK_HHDM_MAX : top) & ~(big - 1);
+    if (top <= TWEAK_PMM_MAX_PHYS) {
+        return;
+    }
+    const u64 bytes = (top - TWEAK_PMM_MAX_PHYS) / TWEAK_PAGE_SIZE / 8;
+    const u64 bitmap = pmm_alloc_contig((bytes + TWEAK_PAGE_SIZE - 1) / TWEAK_PAGE_SIZE);
+    if (!bitmap) {
+        klog("vmm: no room for the map of RAM above 4 GiB\n");
+        return;
+    }
+    pmm_high_init((void *)(uptr)vmm_hhdm(bitmap), top);
+    const u64 before = pmm_free_pages();
+    for (u32 i = 0; i < h->mem_count; i++) {
+        /* Whole 2 MiB pages of RAM only: the rest of one could be a device. */
+        u64 at = (h->mem[i].base + big - 1) & ~(big - 1);
+        u64 end = (h->mem[i].base + h->mem[i].length) & ~(big - 1);
+        at = at < TWEAK_PMM_MAX_PHYS ? TWEAK_PMM_MAX_PHYS : at;
+        end = end > top ? top : end;
+        if (h->mem[i].kind != TWEAK_MEM_USABLE) {
+            continue;
+        }
+        for (; at < end; at += big) {
+            if (arch_map2m(TWEAK_HHDM_BASE + at, at, TWEAK_VMM_WRITE) != 0) {
+                klog("vmm: RAM above %p stays unused\n", (void *)at);
+                break;
+            }
+            pmm_high_add(at, big);
+        }
+    }
+    for (u32 i = 0; i < h->reserve_count; i++) {
+        pmm_reserve(h->reserve[i].base, h->reserve[i].length);
+    }
+    if (h->fb.base && h->fb.size) {
+        pmm_reserve(h->fb.base, h->fb.size);
+    }
+    klog("vmm: %u MiB of RAM above 4 GiB\n", (unsigned)((pmm_free_pages() - before) / 256));
 }
 
 u64 vmm_hhdm(u64 phys) {

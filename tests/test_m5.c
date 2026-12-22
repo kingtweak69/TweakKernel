@@ -268,7 +268,7 @@ static void test_wait_all(void) {
     }
     /* Argument validation. */
     CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, 0, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
-    CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, 9, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, TWEAK_WAIT_MAX + 1, 0, 1, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids, 1, 0, 4, 0, 0) == -TWEAK_ERR_INVAL);
     CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, TWEAK_KERNEL_VMA, 1, 0, 1, 0, 0) == -TWEAK_ERR_FAULT);
     CHECK(sys6(TWEAK_SYS_WAIT_MULTIPLE, (u64)(uptr)g_ids + 4090, 2, 0, 1, 0, 0) == -TWEAK_ERR_FAULT);
@@ -1182,11 +1182,13 @@ static void test_namespace_shared(void) {
 }
 
 /* Namespace table exhaustion rolls back the just-created object. The table
- * is filled with a mix of types (every event, every mutex, sections for the
- * rest) so a section pool slot is still free: the next create fails in the
+ * is filled with a mix of types so a section pool slot is still free: the next create fails in the
  * namespace, not the object pool, exercising the rollback path. */
-#define NS_FULL_SECTIONS (NAMESPACE_CAP - EVENT_CAP - MUTEX_CAP)
-_Static_assert(NS_FULL_SECTIONS > 0 && NS_FULL_SECTIONS < SECTION_CAP, "namespace-full plan");
+#define NS_FULL_EVENTS (NAMESPACE_CAP / 2)
+#define NS_FULL_MUTEXES (NAMESPACE_CAP / 4)
+#define NS_FULL_SECTIONS (NAMESPACE_CAP - NS_FULL_EVENTS - NS_FULL_MUTEXES)
+_Static_assert(NS_FULL_EVENTS < EVENT_CAP && NS_FULL_MUTEXES < MUTEX_CAP && NS_FULL_SECTIONS < SECTION_CAP,
+               "namespace-full plan");
 static void test_namespace_full(void) {
     Process *p = start("ns-full");
     g_ids = (i64 *)ubuf(p, 4096);
@@ -1196,8 +1198,8 @@ static void test_namespace_full(void) {
     char nm[8];
     nm[5] = 0;
     struct { u64 cls; int n; u64 a0, a1; } plan[] = {
-        {TWEAK_NS_EVENT, EVENT_CAP, 0, 0}, {TWEAK_NS_SECTION, NS_FULL_SECTIONS, 4096, 0},
-        {TWEAK_NS_MUTEX, MUTEX_CAP, 0, 0}};
+        {TWEAK_NS_EVENT, NS_FULL_EVENTS, 0, 0}, {TWEAK_NS_SECTION, NS_FULL_SECTIONS, 4096, 0},
+        {TWEAK_NS_MUTEX, NS_FULL_MUTEXES, 0, 0}};
     for (int g = 0; g < 3; g++) {
         for (int i = 0; i < plan[g].n; i++) {
             nm[0] = 'f';
@@ -1211,8 +1213,8 @@ static void test_namespace_full(void) {
         }
     }
     CHECK(made == NAMESPACE_CAP && namespace_live() == NAMESPACE_CAP);
-    CHECK(sync_live_events() == EVENT_CAP && section_live_count() == NS_FULL_SECTIONS &&
-          sync_live_mutexes() == MUTEX_CAP);
+    CHECK(sync_live_events() == NS_FULL_EVENTS && section_live_count() == NS_FULL_SECTIONS &&
+          sync_live_mutexes() == NS_FULL_MUTEXES);
     /* A section pool slot is free, but the namespace is full: NOMEM, rolled back. */
     i64 r = ns_create(p, "overflow", TWEAK_NS_SECTION, 0, 4096, 0);
     CHECK(r == -TWEAK_ERR_NOMEM && section_live_count() == NS_FULL_SECTIONS && namespace_live() == NAMESPACE_CAP);

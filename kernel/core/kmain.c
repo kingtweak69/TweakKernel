@@ -179,6 +179,7 @@ void kmain(TweakHandoff *handoff) {
         panic("vmm self-test failed");
     }
     klog("vmm: self-test ok hhdm=%p\n", (void *)TWEAK_HHDM_BASE);
+    vmm_high_ram(handoff);
     if (fbcon_ready()) {
         if (fbcon_map_window(TWEAK_FBWIN_BASE, TWEAK_FBWIN_SIZE) == 0) {
             klog("fb: window %p -> phys %p\n", (void *)TWEAK_FBWIN_BASE, (void *)handoff->fb.base);

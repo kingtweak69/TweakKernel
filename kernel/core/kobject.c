@@ -1,3 +1,4 @@
+#include "tweak/heap.h"
 #include "tweak/kobject.h"
 #include "tweak/kproc.h"
 #include "tweak/panic.h"
@@ -65,16 +66,48 @@ void kobj_signal(KObject *o) {
     kobj_unref(o);
 }
 
-/* Events and semaphores live in bounded static pools. */
-static KEvent g_event[EVENT_CAP];
-static KSemaphore g_sem[SEMAPHORE_CAP];
+void *kpool_take(KPool *p, u32 type, const KObjectOps *ops) {
+    for (u32 i = p->from; i < p->cap; i++) {
+        u8 **chunk = &p->chunk[i / p->per];
+        if (*chunk == 0) {
+            *chunk = kmalloc((u64)p->per * p->size);
+            if (*chunk == 0) {
+                return 0;
+            }
+            tweak_memset(*chunk, 0, (u64)p->per * p->size);
+        }
+        KObject *o = (KObject *)(void *)(*chunk + (u64)(i % p->per) * p->size);
+        if (o->refs != 0) {
+            continue;
+        }
+        p->from = i + 1;
+        p->live++;
+        tweak_memset(o, 0, p->size);
+        kobj_init(o, type, ops, KOBJ_REF_MAX);
+        o->pool_slot = (u16)i;
+        return o;
+    }
+    return 0;
+}
+
+void kpool_give(KPool *p, void *obj) {
+    u32 i = ((KObject *)obj)->pool_slot;
+    tweak_memset(obj, 0, p->size);
+    p->live--;
+    if (i < p->from) {
+        p->from = i;
+    }
+}
+
+static KPool g_events = {.size = sizeof(KEvent), .per = EVENT_CAP / KPOOL_CHUNKS, .cap = EVENT_CAP};
+static KPool g_sems = {.size = sizeof(KSemaphore), .per = SEMAPHORE_CAP / KPOOL_CHUNKS, .cap = SEMAPHORE_CAP};
 
 static void event_destroy(KObject *o) {
     if (o->wait_head) {
         panic("event destroyed with waiters");
     }
     namespace_forget(o);
-    tweak_memset(o, 0, sizeof(KEvent));
+    kpool_give(&g_events, o);
 }
 
 static int event_signaled(const KObject *o, const Thread *t) {
@@ -94,18 +127,13 @@ static int event_consume(KObject *o, Thread *t) {
 static const KObjectOps g_event_ops = {event_destroy, event_signaled, event_consume};
 
 KEvent *event_create(int manual, int initial) {
-    for (int i = 0; i < EVENT_CAP; i++) {
-        KEvent *e = &g_event[i];
-        if (e->obj.refs != 0) {
-            continue;
-        }
-        tweak_memset(e, 0, sizeof(*e));
-        kobj_init(&e->obj, KOBJ_EVENT, &g_event_ops, KOBJ_REF_MAX);
-        e->manual = manual ? 1 : 0;
-        e->state = initial ? 1 : 0;
-        return e;
+    KEvent *e = kpool_take(&g_events, KOBJ_EVENT, &g_event_ops);
+    if (e == 0) {
+        return 0;
     }
-    return 0;
+    e->manual = manual ? 1 : 0;
+    e->state = initial ? 1 : 0;
+    return e;
 }
 
 int event_set(KEvent *e) {
@@ -126,7 +154,7 @@ static void sem_destroy(KObject *o) {
         panic("semaphore destroyed with waiters");
     }
     namespace_forget(o);
-    tweak_memset(o, 0, sizeof(KSemaphore));
+    kpool_give(&g_sems, o);
 }
 
 static int sem_signaled(const KObject *o, const Thread *t) {
@@ -150,18 +178,13 @@ KSemaphore *semaphore_create(u32 initial, u32 max) {
     if (max == 0 || initial > max) {
         return 0;
     }
-    for (int i = 0; i < SEMAPHORE_CAP; i++) {
-        KSemaphore *s = &g_sem[i];
-        if (s->obj.refs != 0) {
-            continue;
-        }
-        tweak_memset(s, 0, sizeof(*s));
-        kobj_init(&s->obj, KOBJ_SEMAPHORE, &g_sem_ops, KOBJ_REF_MAX);
-        s->count = initial;
-        s->max = max;
-        return s;
+    KSemaphore *s = kpool_take(&g_sems, KOBJ_SEMAPHORE, &g_sem_ops);
+    if (s == 0) {
+        return 0;
     }
-    return 0;
+    s->count = initial;
+    s->max = max;
+    return s;
 }
 
 int semaphore_release(KSemaphore *s, u32 count, u32 *prev) {
@@ -177,24 +200,16 @@ int semaphore_release(KSemaphore *s, u32 count, u32 *prev) {
 }
 
 u32 sync_live_events(void) {
-    u32 n = 0;
-    for (int i = 0; i < EVENT_CAP; i++) {
-        n += g_event[i].obj.refs != 0;
-    }
-    return n;
+    return g_events.live;
 }
 
 u32 sync_live_semaphores(void) {
-    u32 n = 0;
-    for (int i = 0; i < SEMAPHORE_CAP; i++) {
-        n += g_sem[i].obj.refs != 0;
-    }
-    return n;
+    return g_sems.live;
 }
 
 /* ----------------------------------------------------------------- mutex */
 
-static KMutex g_mutex[MUTEX_CAP];
+static KPool g_mutexes = {.size = sizeof(KMutex), .per = MUTEX_CAP / KPOOL_CHUNKS, .cap = MUTEX_CAP};
 
 static void owned_unlink(KMutex *m) {
     Thread *t = m->owner;
@@ -230,7 +245,7 @@ static void mutex_destroy(KObject *o) {
     KMutex *m = (KMutex *)o;
     namespace_forget(o);
     owned_unlink(m);
-    tweak_memset(m, 0, sizeof(*m));
+    kpool_give(&g_mutexes, o);
 }
 
 static int mutex_signaled(const KObject *o, const Thread *t) {
@@ -259,19 +274,14 @@ static int mutex_consume(KObject *o, Thread *t) {
 static const KObjectOps g_mutex_ops = {mutex_destroy, mutex_signaled, mutex_consume};
 
 KMutex *mutex_create(Thread *initial_owner) {
-    for (int i = 0; i < MUTEX_CAP; i++) {
-        KMutex *m = &g_mutex[i];
-        if (m->obj.refs != 0) {
-            continue;
-        }
-        tweak_memset(m, 0, sizeof(*m));
-        kobj_init(&m->obj, KOBJ_MUTEX, &g_mutex_ops, KOBJ_REF_MAX);
-        if (initial_owner) {
-            owned_link(m, initial_owner);
-        }
-        return m;
+    KMutex *m = kpool_take(&g_mutexes, KOBJ_MUTEX, &g_mutex_ops);
+    if (m == 0) {
+        return 0;
     }
-    return 0;
+    if (initial_owner) {
+        owned_link(m, initial_owner);
+    }
+    return m;
 }
 
 int mutex_release(KMutex *m, Thread *t, u32 *prev) {
@@ -306,9 +316,5 @@ int mutex_at_limit(const KObject *o, const Thread *t) {
 }
 
 u32 sync_live_mutexes(void) {
-    u32 n = 0;
-    for (int i = 0; i < MUTEX_CAP; i++) {
-        n += g_mutex[i].obj.refs != 0;
-    }
-    return n;
+    return g_mutexes.live;
 }

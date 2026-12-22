@@ -50,3 +50,8 @@ SECTIONS
   kernel_vma_start = ADDR(.text);
   kernel_vma_end = .;
 }
+
+/* The boot loader asks the firmware for exactly this memory, and firmware
+ * uses memory of its own from 8 MiB on (QEMU's does): a larger kernel does
+ * not start. Large tables belong on the kernel heap. */
+ASSERT(LOADADDR(.bss) + SIZEOF(.bss) <= 0x780000, "kernel image too large to load")

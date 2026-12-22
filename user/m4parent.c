@@ -294,7 +294,7 @@ static void test_events(void) {
     CHECK(tweak_wait_any(set, 2, 0) == 1);
     CHECK(tweak_wait_any(set, 2, 2) == TWEAK_WAIT_TIMEOUT);
     CHECK(tweak_event_set(ev) == 0 && tweak_wait_any(set, 2, 0) == 0);
-    CHECK(tweak_wait_any(set, 0, 0) == -TWEAK_ERR_INVAL && tweak_wait_any(set, 9, 0) == -TWEAK_ERR_INVAL);
+    CHECK(tweak_wait_any(set, 0, 0) == -TWEAK_ERR_INVAL && tweak_wait_any(set, 65, 0) == -TWEAK_ERR_INVAL);
     CHECK(tweak_wait_any((const long *)0x10, 1, 0) == -TWEAK_ERR_FAULT);
     long bad[2] = {ev, 12345};
     CHECK(tweak_wait_any(bad, 2, 0) == -TWEAK_ERR_BADH);

@@ -386,9 +386,9 @@ static int user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags, u64 phys_lim
     return user_map4k_c(pml4_phys, virt, phys, flags, phys_limit, 0);
 }
 
-/* RAM the kernel manages (below TWEAK_PMM_MAX_PHYS). */
+/* RAM the kernel manages (in the direct map). */
 int arch_user_map4k(u64 pml4_phys, u64 virt, u64 phys, u64 flags) {
-    return user_map4k(pml4_phys, virt, phys, flags, TWEAK_PMM_MAX_PHYS);
+    return user_map4k(pml4_phys, virt, phys, flags, TWEAK_HHDM_MAX);
 }
 
 /* Device memory (the framebuffer), anywhere the CPU can address: laptop
@@ -669,7 +669,7 @@ int arch_user_zcow_break(u64 root_phys, u64 virt, u32 *counter) {
         !(leaf & TWEAK_VMM_ZCOW) || !is_zero_leaf(leaf)) {
         return 0;
     }
-    u64 phys = pmm_alloc();
+    u64 phys = pmm_alloc_any();
     if (!phys) {
         return -1;
     }

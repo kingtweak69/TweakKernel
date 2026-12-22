@@ -21,6 +21,7 @@ u64 pmm_alloc(void) {
     }
     return 0;
 }
+u64 pmm_alloc_any(void) { return pmm_alloc(); }
 void pmm_free(u64 phys) {
     if (!phys || phys % 4096 || phys / 4096 >= PAGES || !used[phys / 4096]) abort();
     used[phys / 4096] = 0; live--;

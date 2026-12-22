@@ -214,7 +214,7 @@
 /* M5: added to the result when the acquisition was an abandoned mutex. */
 #define TWEAK_WAIT_ABANDONED 0x80
 #define TWEAK_WAIT_INFINITE (~0ULL)
-#define TWEAK_WAIT_MAX 8u
+#define TWEAK_WAIT_MAX 64u /* as many as Win32's MAXIMUM_WAIT_OBJECTS; was 8 */
 
 /* WAIT_MULTIPLE flags. ALERTABLE also allows count 0 (an alertable sleep). */
 #define TWEAK_WAIT_ALL 1u

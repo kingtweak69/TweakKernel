@@ -210,7 +210,7 @@ returns through IRETQ with every other register preserved.
 | 22 | `TLS_SET` | which (0 FS, 1 GS), base | 0 |
 | 23 | `TLS_GET` | which | current base |
 | 24 | `WAIT_ONE` | handle, timeout ticks | 0, or `TWEAK_WAIT_TIMEOUT` (0x102) |
-| 25 | `WAIT_ANY` | pointer to i64 handles, count 1..8, timeout | index of the satisfying handle, or 0x102 |
+| 25 | `WAIT_ANY` | pointer to i64 handles, count 1..64, timeout | index of the satisfying handle, or 0x102 |
 | 26 | `EVENT_CREATE` | flags (1 manual-reset, 2 initially set) | event handle (WAIT, SIGNAL, QUERY) |
 | 27 | `EVENT_SET` | event | previous state (0/1) |
 | 28 | `EVENT_RESET` | event | previous state |
@@ -385,7 +385,7 @@ alertable wait ended to deliver a user APC).
 | Number | Name | Arguments | Result |
 |---|---|---|---|
 | 48 | `HANDLE_LIMIT` | new limit or 0 to query | previous limit |
-| 49 | `WAIT_MULTIPLE` | i64 handles, count 0..8, timeout, flags (1 ALL, 2 ALERTABLE) | index, 0 for wait-all, `0x102`, or `0xC0` |
+| 49 | `WAIT_MULTIPLE` | i64 handles, count 0..64, timeout, flags (1 ALL, 2 ALERTABLE) | index, 0 for wait-all, `0x102`, or `0xC0` |
 | 50 | `MUTEX_CREATE` | flags (1 = create owned) | mutex handle (WAIT, QUERY) |
 | 51 | `MUTEX_RELEASE` | mutex | previous recursion count; PERM if not the owner |
 | 52 | `THREAD_SUSPEND` | thread handle | previous suspend count |
@@ -603,7 +603,7 @@ typedef struct { u32 size, version, width, height, pitch, format; u64 bytes; } T
   `rights[i]` (0 = the same rights; wider is PERM); 0 leaves slot `i` empty
   (the child sees 0). By convention slots 0, 1 and 2 are stdin, stdout and
   stderr. Every handle is validated before the process is created.
-* **Pipes.** 16 KiB ring, 32 pipes. Calls never block; wait on the end
+* **Pipes.** 16 KiB ring, 1024 pipes. Calls never block; wait on the end
   (`WAIT_ONE`/`WAIT_MULTIPLE`) and retry. The read end is signaled while
   data is buffered or no writer is left; the write end while space is free or
   no reader is left. Closing the last handle to an end wakes the other one.
