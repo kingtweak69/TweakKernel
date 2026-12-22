@@ -2593,13 +2593,43 @@ static inline u64 sys_tsc(void) {
     return ((u64)hi << 32) | lo;
 }
 
+/* A call that held the processor for 50 ms or more held up everything else
+ * (sound first): the log names it, at most once a second. */
+#define SLOW_CALL_TICKS 5u
+static void note_slow(u64 num, u64 cycles, u64 now, const char *who) {
+    static u64 tsc0, tick0, told;
+    const u64 tick = timer_ticks();
+    if (!tsc0) {
+        tsc0 = now;
+        tick0 = tick;
+    }
+    if (tick - tick0 < 100) {
+        return;
+    }
+    const u64 per_tick = (now - tsc0) / (tick - tick0);
+    if (cycles > per_tick * SLOW_CALL_TICKS && tick - told >= 100) {
+        told = tick;
+        klog("sys: call #%u of %s held the processor %u ms\n", (unsigned)num, who, (unsigned)(cycles * 10 / per_tick));
+    }
+}
+
 InterruptFrame *syscall_dispatch(InterruptFrame *frame) {
     u64 num = frame->rax;
     u64 start = sys_tsc();
+    char who[sizeof(((Process *)0)->name)];
+    const u64 idles = sched_idles();
+    const Process *p = proc_current();
+    if (p) {
+        tweak_memcpy(who, p->name, sizeof(who)); /* it may be gone afterwards */
+    }
     InterruptFrame *r = syscall_dispatch_inner(frame);
     if (num < TWEAK_SYS_COUNT) {
-        g_sys_tsc[num] += sys_tsc() - start;
+        const u64 now = sys_tsc();
+        g_sys_tsc[num] += now - start;
         g_sys_n[num]++;
+        if (p && sched_idles() == idles) { /* else it waited for something */
+            note_slow(num, now - start, now, who);
+        }
     }
     return r;
 }

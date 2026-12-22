@@ -1501,6 +1501,12 @@ static InterruptFrame *adopt(int next) {
     return t->frame;
 }
 
+static u64 g_idles;
+/* How often the processor has gone idle. */
+u64 sched_idles(void) {
+    return g_idles;
+}
+
 static int urgent_now(const Thread *t) {
     return t->urgent && t->urgent_ticks < URGENT_TICKS_MAX;
 }
@@ -1580,6 +1586,7 @@ static InterruptFrame *switch_from(int cur, InterruptFrame *frame, int keep_read
         }
         volume_flush_tick(1);
         cpu_charge(-1);
+        g_idles++;
         arch_idle_wait();
     }
 }

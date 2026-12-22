@@ -130,6 +130,7 @@ typedef struct TWEAK_ALIGN(64) Thread {
 #define URGENT_TICKS_MAX 5u
 
 /* Accessors. */
+u64 sched_idles(void);
 Process *proc_current(void);
 Thread *thread_current(void);
 Process *proc_slot(int slot);
