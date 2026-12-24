@@ -388,7 +388,8 @@ _Static_assert(sizeof(TweakIoRequest) == 64, "TweakIoRequest v1 is 64 bytes");
 #define TWEAK_FS_FAT16 16u
 #define TWEAK_FS_FAT32 32u
 #define TWEAK_FS_TWEAKFS 0x7F5u /* M9 */
-typedef struct {            /* VOLUME_INFO, 64 bytes, version 1 */
+typedef struct {            /* VOLUME_INFO, 64 bytes, version 1; with a size of 72
+                             * or more, a u64 of free bytes follows */
     u32 size;
     u32 version;
     u32 fs_type;            /* TWEAK_FS_* */

@@ -1276,15 +1276,23 @@ static i64 sys_volume_info(Process *p, u64 index, u64 ptr, u64 size) {
     if (!v) {
         return -TWEAK_ERR_NOENT;
     }
+    /* A caller with room for it also gets the free bytes (0 on FAT). */
+    struct {
+        TweakVolumeInfo v;
+        u64 free_bytes;
+    } out;
+    tweak_memset(&out, 0, sizeof(out));
+    const u64 n = size >= sizeof(out) ? sizeof(out) : sizeof(TweakVolumeInfo);
     TweakVolumeInfo info;
     tweak_memset(&info, 0, sizeof(info));
-    info.size = sizeof(info);
+    info.size = (u32)n;
     info.version = TWEAK_VOLUME_VERSION;
     if (v->kind == VOL_TFS) {
         info.fs_type = TWEAK_FS_TWEAKFS;
         info.flags = volume_writable(v) ? 0 : TWEAK_VOLUME_READONLY;
         info.sectors = v->tfs->blocks * TFS_SECTORS_PER_BLOCK;
         info.cluster_bytes = TFS_BLOCK;
+        out.free_bytes = v->tfs->committed.free_blocks * TFS_BLOCK;
         tweak_strcpy(info.label, v->tfs->sb.label, sizeof(info.label));
     } else {
         info.fs_type = v->fat.type;
@@ -1295,7 +1303,8 @@ static i64 sys_volume_info(Process *p, u64 index, u64 ptr, u64 size) {
     }
     info.device = v->dev_index;
     info.partition = v->part.index;
-    return copy_to_user(p->cr3, ptr, &info, sizeof(info)) ? -TWEAK_ERR_FAULT : 0;
+    out.v = info;
+    return copy_to_user(p->cr3, ptr, &out, n) ? -TWEAK_ERR_FAULT : 0;
 }
 
 /* Copies a path (0..TWEAK_FS_PATH_MAX bytes, no NUL) into buf. */

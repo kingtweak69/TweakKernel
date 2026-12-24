@@ -475,7 +475,7 @@ numbers and contracts. `ABI_INFO(1)` returns 79, and `ABI_INFO(2)` adds
 
 | Number | Name | Arguments | Result |
 |---|---|---|---|
-| 71 | `VOLUME_INFO` | volume index, buffer, size (≥ 64) | 0; writes `TweakVolumeInfo`; NOENT past the last volume |
+| 71 | `VOLUME_INFO` | volume index, buffer, size (≥ 64) | 0; writes `TweakVolumeInfo`, then (size ≥ 72) the free bytes as a u64, 0 on FAT; NOENT past the last volume |
 | 72 | `FS_OPEN` | volume, path, length (1..260), flags (0) | file handle (READ, QUERY); INVAL for a directory |
 | 73 | `FS_READDIR` | volume, directory path, length (0..260, 0 = root), index, buffer, size (≥ 272) | 1 and writes `TweakDirEntry`; 0 past the end |
 | 74 | `IMAGE_CREATE` | file handle (READ), from either backend | image section handle (READ, EXEC, QUERY) |
