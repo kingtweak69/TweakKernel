@@ -2,21 +2,19 @@
 
 #include "tweak/timer.h"
 
-#define HZ 100u
-
 static u64 g_boot_epoch;
-static u64 g_boot_ticks;
+static u64 g_boot_ns; /* timer_now_ns() then */
 
 void clock_set_boot(u64 epoch_seconds) {
     g_boot_epoch = epoch_seconds;
-    g_boot_ticks = timer_ticks();
+    g_boot_ns = timer_now_ns();
 }
 
 u64 clock_now_ns(void) {
     if (!g_boot_epoch) {
         return 0;
     }
-    return g_boot_epoch * 1000000000ull + (timer_ticks() - g_boot_ticks) * (1000000000ull / HZ);
+    return g_boot_epoch * 1000000000ull + (timer_now_ns() - g_boot_ns);
 }
 
 int clock_adjust(i64 delta) {
@@ -28,5 +26,5 @@ int clock_adjust(i64 delta) {
 }
 
 u64 clock_now(void) {
-    return g_boot_epoch ? g_boot_epoch + (timer_ticks() - g_boot_ticks) / HZ : 0;
+    return g_boot_epoch ? g_boot_epoch + (timer_now_ns() - g_boot_ns) / 1000000000ull : 0;
 }

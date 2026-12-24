@@ -1107,6 +1107,26 @@ static i64 sys_ns_open(Process *p, u64 ptr, u64 len, u64 cls, u64 want_rights) {
     return publish(p, htype, o, ns_length(o, htype), (u32)want_rights);
 }
 
+/* Names an existing object, so a program can create it first and share it
+ * when the name turns out to be free. */
+static i64 sys_ns_publish(Process *p, i64 id, u64 ptr, u64 len) {
+    HandleEnt e;
+    static const u32 types[] = {HANDLE_EVENT, HANDLE_SEMAPHORE, HANDLE_MUTEX, HANDLE_SECTION};
+    int rc = -TWEAK_ERR_BADH;
+    for (u32 i = 0; i < 4 && rc == -TWEAK_ERR_BADH; i++) {
+        rc = lookup(p, id, types[i], HANDLE_RIGHT_QUERY, &e);
+    }
+    char name[NAME_MAX];
+    if (rc || (rc = ns_copy_name(p, ptr, len, name)) != 0) {
+        return rc;
+    }
+    KObject *o = (KObject *)e.obj;
+    if (o->name_slot || namespace_type_at(name) != KOBJ_NONE) {
+        return -TWEAK_ERR_STATE;
+    }
+    return namespace_insert(o, name) < 0 ? -TWEAK_ERR_NOMEM : 0;
+}
+
 /* --------------------------------------------------------------- I/O */
 
 static KFile *file_of(const HandleEnt *e) {
@@ -2035,7 +2055,10 @@ static InterruptFrame *syscall_dispatch_inner(InterruptFrame *frame) {
         ret = sys_handle(p, a0);
         break;
     case TWEAK_SYS_TICKS:
-        ret = (i64)timer_ticks();
+        ret = (i64)(timer_now_ns() / 10000000ull); /* one time base with CLOCK_NS */
+        break;
+    case TWEAK_SYS_CLOCK_NS:
+        ret = (i64)timer_now_ns();
         break;
     case TWEAK_SYS_SLEEP:
         if (a0 > 1000) {
@@ -2346,6 +2369,9 @@ static InterruptFrame *syscall_dispatch_inner(InterruptFrame *frame) {
         break;
     case TWEAK_SYS_NS_CREATE:
         ret = sys_ns_create(p, a0, a1, a2, a3, a4, a5);
+        break;
+    case TWEAK_SYS_NS_PUBLISH:
+        ret = sys_ns_publish(p, (i64)a0, a1, a2);
         break;
     case TWEAK_SYS_NS_OPEN:
         ret = sys_ns_open(p, a0, a1, a2, a3);

@@ -186,6 +186,7 @@ void arch_fpu_set_ymm_hi(void *area, const u8 *in256) {
 u32 tweak_cpu_count(void) { return 1; }
 
 u64 timer_ticks(void) { return sim_ticks; }
+u64 timer_now_ns(void) { return sim_ticks * 10000000ull; }
 
 void fbcon_use_hhdm(u64 hhdm) { (void)hhdm; }
 void fbcon_suspend(int on) {

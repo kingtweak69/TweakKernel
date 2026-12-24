@@ -210,6 +210,7 @@ void kmain(TweakHandoff *handoff) {
         panic("timer did not tick");
     }
     klog("timer: self-test ok ticks=%u source=pit\n", (unsigned)timer_ticks());
+    klog("timer: clock from the processor's counter, %u MHz\n", (unsigned)timer_calibrate());
 
     task_init();
     task_spawn("m0-worker", m0_worker);

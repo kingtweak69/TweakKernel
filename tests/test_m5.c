@@ -1116,6 +1116,19 @@ static void test_namespace(void) {
     /* OPEN_IF_EXISTS returns a second handle to the same object. */
     i64 e2 = ns_create(p, "evt", TWEAK_NS_EVENT, TWEAK_NS_OPEN_IF_EXISTS, 0, 0);
     CHECK(e2 > 0 && e2 != e && obj_of(p, e2) == eo && eo->refs == 2 && namespace_live() == 1);
+    /* NS_PUBLISH: an unnamed object gets a free name, once. */
+    i64 un = SYS2(TWEAK_SYS_EVENT_CREATE, TWEAK_EVENT_MANUAL, 0);
+    char *nb = (char *)g_ids;
+    nb[0] = 'e', nb[1] = 'v', nb[2] = 't';
+    CHECK(un > 0 && sys6(TWEAK_SYS_NS_PUBLISH, (u64)un, (u64)(uptr)nb, 3, 0, 0, 0) == -TWEAK_ERR_STATE);
+    nb[2] = 'x';
+    CHECK(sys6(TWEAK_SYS_NS_PUBLISH, (u64)un, (u64)(uptr)nb, 0, 0, 0, 0) == -TWEAK_ERR_INVAL);
+    CHECK(sys6(TWEAK_SYS_NS_PUBLISH, (u64)un, (u64)(uptr)nb, 3, 0, 0, 0) == 0 && namespace_live() == 2);
+    CHECK(sys6(TWEAK_SYS_NS_PUBLISH, (u64)un, (u64)(uptr)nb, 2, 0, 0, 0) == -TWEAK_ERR_STATE);
+    CHECK(sys6(TWEAK_SYS_NS_PUBLISH, 0x7fffffff, (u64)(uptr)nb, 2, 0, 0, 0) == -TWEAK_ERR_BADH);
+    i64 un2 = ns_open(p, "evx", TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT);
+    CHECK(un2 > 0 && obj_of(p, un2) == obj_of(p, un));
+    CHECK(SYS1(TWEAK_SYS_CLOSE, un2) == 0 && SYS1(TWEAK_SYS_CLOSE, un) == 0 && namespace_live() == 1);
     /* NS_OPEN of a present object with narrowed rights. */
     i64 e3 = ns_open(p, "evt", TWEAK_NS_EVENT, HANDLE_RIGHT_WAIT);
     CHECK(e3 > 0 && obj_of(p, e3) == eo && eo->refs == 3 &&

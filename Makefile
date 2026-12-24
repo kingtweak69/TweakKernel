@@ -339,6 +339,13 @@ test-m4: $(BUILD)/m4-host-tests
 	$(BUILD)/m4-host-tests
 test: test-m4
 
+$(BUILD)/timer-host-tests: tests/test_timer.c kernel/core/timer.c include/tweak/timer.h | $(BUILD)
+	$(CC) $(HOST_CFLAGS) -o $@ tests/test_timer.c
+.PHONY: test-timer
+test-timer: $(BUILD)/timer-host-tests
+	$(BUILD)/timer-host-tests
+test: test-timer
+
 # ASan/UBSan builds of every host binary (same sources, sanitizer flags added).
 SAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 HOST_MAIN_SRCS := tests/test_main.c tests/stubs.c kernel/core/string.c kernel/core/pmm.c kernel/core/heap.c \

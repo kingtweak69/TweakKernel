@@ -104,7 +104,7 @@ void input_key(u16 usage, int pressed) {
     e->usage = usage;
     e->pressed = (u8)(pressed != 0);
     e->mods = g_in.mods;
-    e->time = (u32)timer_ticks();
+    e->time = (u32)(timer_now_ns() / 10000000ull);
     g_in.count++;
     kobj_signal(&g_in.obj);
 }
@@ -128,7 +128,7 @@ void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons) {
             last->dy = clamp_add(last->dy, dy);
             last->wheel = (i16)(last->wheel + wheel > 32767 ? 32767 : last->wheel + wheel < -32767 ? -32767
                                                                                                  : last->wheel + wheel);
-            last->time = (u32)timer_ticks();
+            last->time = (u32)(timer_now_ns() / 10000000ull);
             kobj_signal(&g_ptr.obj);
             return;
         }
@@ -143,7 +143,7 @@ void input_pointer(i32 dx, i32 dy, i32 wheel, u8 buttons) {
     e->dy = dy;
     e->wheel = (i16)(wheel > 32767 ? 32767 : wheel < -32767 ? -32767 : wheel);
     e->buttons = buttons;
-    e->time = (u32)timer_ticks();
+    e->time = (u32)(timer_now_ns() / 10000000ull);
     g_ptr.count++;
     kobj_signal(&g_ptr.obj);
 }
@@ -163,7 +163,7 @@ void input_pointer_abs(u32 x, u32 y, i32 wheel, u8 buttons) {
             last->dy = (i32)y;
             last->wheel = (i16)(last->wheel + wheel > 32767 ? 32767 : last->wheel + wheel < -32767 ? -32767
                                                                                                  : last->wheel + wheel);
-            last->time = (u32)timer_ticks();
+            last->time = (u32)(timer_now_ns() / 10000000ull);
             kobj_signal(&g_ptr.obj);
             return;
         }
@@ -179,7 +179,7 @@ void input_pointer_abs(u32 x, u32 y, i32 wheel, u8 buttons) {
     e->wheel = (i16)(wheel > 32767 ? 32767 : wheel < -32767 ? -32767 : wheel);
     e->buttons = buttons;
     e->flags = TWEAK_POINTER_ABSOLUTE;
-    e->time = (u32)timer_ticks();
+    e->time = (u32)(timer_now_ns() / 10000000ull);
     g_ptr.count++;
     kobj_signal(&g_ptr.obj);
 }

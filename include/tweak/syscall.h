@@ -141,7 +141,9 @@
 #define TWEAK_SYS_MEM_INFO 110u      /* 0.20.3: u64 out[3] (usable, free, kernel heap pages) -> 0 */
 #define TWEAK_SYS_HANDLE_DUP_FROM 111u /* 0.21.2: (process, id, rights; 0 = same) -> a copy of that process's handle here */
 #define TWEAK_SYS_THREAD_URGENT 112u /* 0.22.0: (thread or 0 = this one, 0/1) -> what it was; an urgent thread runs first when it wakes (sound) */
-#define TWEAK_SYS_COUNT 113u
+#define TWEAK_SYS_CLOCK_NS 113u      /* 0.22.1: () -> nanoseconds since boot, fine steps; TICKS is this / 10 ms */
+#define TWEAK_SYS_NS_PUBLISH 114u    /* 0.22.1: (handle, name, len) -> 0: names an unnamed event, semaphore, mutex or section */
+#define TWEAK_SYS_COUNT 115u
 
 #define TWEAK_ABI_VERSION 2u
 

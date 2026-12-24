@@ -52,7 +52,7 @@ for the kernel window. User RFLAGS, including IF, are restored.
 | 2 | `TWEAK_SYS_EXIT` | `rdi` status | does not return |
 | 3 | `TWEAK_SYS_MAP` | `rdi` length, at most 1 MiB | map handle, read and write rights |
 | 4 | `TWEAK_SYS_HANDLE` | `rdi` map handle | user virtual base of that mapping |
-| 5 | `TWEAK_SYS_TICKS` | none | PIT tick counter |
+| 5 | `TWEAK_SYS_TICKS` | none | time since boot in 10 ms units (since 0.22.1 from `CLOCK_NS`) |
 | 6 | `TWEAK_SYS_SLEEP` | `rdi` ticks, 0..1000 | 0. Zero returns immediately. Otherwise the task blocks |
 | 7 | `TWEAK_SYS_SPAWN` | `rdi` name, `rsi` length, `rdx` port handle or 0 | process handle with wait right |
 | 8 | `TWEAK_SYS_WAIT` | `rdi` process handle | child status. Blocks if the child is still alive |
@@ -397,6 +397,7 @@ alertable wait ended to deliver a user APC).
 | 58 | `APC_QUEUE` | thread (ALERT), routine, arg0, arg1, arg2 | 0 |
 | 59 | `APC_RETURN` | record pointer | resumes the interrupted context |
 | 60 | `NS_CREATE` | name, len, class, flags (1 OPEN_IF_EXISTS), a0, a1 | handle; STATE on collision |
+| 114 | `NS_PUBLISH` | handle (event, semaphore, mutex, section; QUERY), name, len | 0: the unnamed object now has that name; STATE if it or the name is taken (0.22.1) |
 | 61 | `NS_OPEN` | name, len, class, rights | handle; BADH if absent/wrong class |
 | 62 | `FILE_CREATE` | initial size, capacity (≤ 1 MiB) | file handle (READ, WRITE, QUERY) |
 | 63 | `FILE_READ` | file (READ), buffer, len, offset | bytes read (0 at/after EOF) |
@@ -754,7 +755,9 @@ Call 97 is appended. `ABI_INFO(1)` returns 98 and `ABI_INFO(2)` adds
 
 The value is the RTC reading taken at boot plus elapsed ticks, so it has
 tick resolution (10 ms). It moves forward with the tick and is never set
-from user mode. `TICKS` remains the monotonic clock.
+from user mode. `TICKS` remains the monotonic clock;
+`CLOCK_NS` (113, 0.22.1) is the same clock in nanoseconds, from the
+processor's time-stamp counter calibrated against the PIT.
 
 ## 0.16.5 additive extension (still ABI 2)
 
